@@ -1,0 +1,16 @@
+//! `blood-mcp`: MCP JSON-RPC 2.0 protocol types, policy enforcement, `blood-store` recording,
+//! stdio proxy, and Streamable-HTTP proxy with hermetic VCR replay.
+
+pub mod error;
+pub mod http;
+pub mod protocol;
+pub mod stdio;
+
+pub use error::{McpError, Result};
+pub use http::{HttpMcpProxy, HttpMcpProxyConfig, HttpMcpProxyHandle, MCP_SESSION_ID_HEADER};
+pub use protocol::{
+    JSONRPC_VERSION, JsonRpcErrorObject, JsonRpcId, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, MCP_ARTIFACT_KIND, McpCassette, McpExchange, McpMethod, PolicyDecision,
+    evaluate_policy, mask_response_secrets, record_mcp_call_step, record_mcp_result_step,
+};
+pub use stdio::{StdioProxyConfig, StdioProxyStats, proxy_stdio_streams, run_stdio_child_proxy};

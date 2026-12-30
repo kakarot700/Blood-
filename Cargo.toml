@@ -4,9 +4,9 @@ members = [
     "crates/blood-core",
     "crates/blood-store",
     "crates/blood-cli",
-    # Planned Phases 2-4 crates:
-    # "crates/blood-proxy",
-    # "crates/blood-mcp",
+    "crates/blood-proxy",
+    "crates/blood-mcp",
+    # Planned Phases 3-4 crates:
     # "crates/blood-exec",
     # "crates/blood-verify",
 ]
@@ -29,6 +29,7 @@ expect_used = "deny"
 [workspace.dependencies]
 blood-core = { path = "crates/blood-core" }
 blood-store = { path = "crates/blood-store" }
+blood-proxy = { path = "crates/blood-proxy" }
 
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 blake3 = "1.8.9"
@@ -42,6 +43,15 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.23", features = ["full"] }
+http-body-util = "0.1"
+bytes = "1"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
+aho-corasick = "1.1.5"
 
 [profile.release]
 lto = "thin"

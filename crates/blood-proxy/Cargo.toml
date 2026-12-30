@@ -1,0 +1,31 @@
+[package]
+name = "blood-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "HTTP/HTTPS MITM proxy, ephemeral ECDSA P-256 CA, zero-buffer SSE tee, Phantom Secret Vault, and hermetic VCR replay for blood"
+
+[lints]
+workspace = true
+
+[dependencies]
+blood-core.workspace = true
+blood-store.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+aho-corasick.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

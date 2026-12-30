@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const BLOOD_DIR: &str = ".blood";
 const DB_FILE: &str = "blood.db";
@@ -89,6 +92,20 @@ pub struct DoctorCheck {
 pub struct DoctorReport {
     pub healthy: bool,
     pub checks: Vec<DoctorCheck>,
+}
+
+/// Stored artifact record linked to CAS and optionally to a causal step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub session_id: SessionId,
+    pub step_id: Option<StepId>,
+    pub kind: String,
+    pub name: String,
+    pub blob_hash: BlobHash,
+    pub size: u64,
+    pub created_at_ms: i64,
+    pub metadata_json: Option<String>,
 }
 
 /// Primary storage handle for a `blood`-tracked workspace.
@@ -1032,6 +1049,99 @@ impl BloodStore {
         Ok(DoctorReport { healthy, checks })
     }
 
+    /// Stores a binary artifact in CAS and records it in the `artifacts` table.
+    pub fn put_artifact(
+        &mut self,
+        step_id: Option<&StepId>,
+        kind: &str,
+        name: &str,
+        data: &[u8],
+        metadata_json: Option<&str>,
+    ) -> Result<ArtifactRecord> {
+        let session = self.active_session()?;
+        let (blob_hash, _) = self.cas.put_bytes(data)?;
+        let ts = now_ms();
+        let seq = ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = format!("art_{}_{}_{}", ts, seq, &blob_hash.as_str()[..12]);
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+
+        self.conn
+            .execute(
+                "INSERT INTO artifacts
+                 (id, session_id, step_id, kind, name, blob_hash, size, created_at_ms, metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    &id,
+                    session.id.as_str(),
+                    step_id.map(StepId::as_str),
+                    kind,
+                    name,
+                    blob_hash.as_str(),
+                    i64::try_from(size).unwrap_or(i64::MAX),
+                    ts,
+                    metadata_json,
+                ],
+            )
+            .map_err(|e| BloodError::Storage(format!("failed to insert artifact: {e}")))?;
+
+        Ok(ArtifactRecord {
+            id,
+            session_id: session.id,
+            step_id: step_id.cloned(),
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            blob_hash,
+            size,
+            created_at_ms: ts,
+            metadata_json: metadata_json.map(str::to_owned),
+        })
+    }
+
+    /// Lists artifacts in the active session, optionally filtered by `kind`.
+    pub fn list_artifacts(&self, kind: Option<&str>) -> Result<Vec<ArtifactRecord>> {
+        let session = self.active_session()?;
+        let mut records = Vec::new();
+        if let Some(k) = kind {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, session_id, step_id, kind, name, blob_hash, size, created_at_ms, metadata_json
+                     FROM artifacts
+                     WHERE session_id = ?1 AND kind = ?2
+                     ORDER BY created_at_ms ASC, rowid ASC",
+                )
+                .map_err(|e| BloodError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![session.id.as_str(), k], row_to_artifact)
+                .map_err(|e| BloodError::Storage(e.to_string()))?;
+            for row in rows {
+                records.push(row.map_err(|e| BloodError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, session_id, step_id, kind, name, blob_hash, size, created_at_ms, metadata_json
+                     FROM artifacts
+                     WHERE session_id = ?1
+                     ORDER BY created_at_ms ASC, rowid ASC",
+                )
+                .map_err(|e| BloodError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![session.id.as_str()], row_to_artifact)
+                .map_err(|e| BloodError::Storage(e.to_string()))?;
+            for row in rows {
+                records.push(row.map_err(|e| BloodError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(records)
+    }
+
+    /// Reads raw artifact bytes from CAS by blob hash.
+    pub fn get_artifact_bytes(&self, blob_hash: &BlobHash) -> Result<Vec<u8>> {
+        self.cas.get_bytes(blob_hash)
+    }
+
     // ---- Internal helpers ----
 
     fn get_branch_by_id(&self, branch_id: &BranchId) -> Result<Branch> {
@@ -1285,6 +1395,40 @@ fn update_branch_head_tx(
     )
     .map_err(|e| BloodError::Storage(format!("failed to update session timestamp: {e}")))?;
     Ok(())
+}
+
+fn row_to_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRecord> {
+    let id: String = row.get(0)?;
+    let session_str: String = row.get(1)?;
+    let step_str: Option<String> = row.get(2)?;
+    let kind: String = row.get(3)?;
+    let name: String = row.get(4)?;
+    let blob_str: String = row.get(5)?;
+    let size: i64 = row.get(6)?;
+    let created_at_ms: i64 = row.get(7)?;
+    let metadata_json: Option<String> = row.get(8)?;
+
+    let session_id = SessionId::new(session_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let step_id = step_str.map(StepId::new).transpose().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let blob_hash = BlobHash::parse(blob_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(ArtifactRecord {
+        id,
+        session_id,
+        step_id,
+        kind,
+        name,
+        blob_hash,
+        size: u64::try_from(size).unwrap_or(0),
+        created_at_ms,
+        metadata_json,
+    })
 }
 
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {

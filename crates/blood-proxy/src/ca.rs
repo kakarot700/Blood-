@@ -1,0 +1,303 @@
+//! Ephemeral ECDSA P-256 Certificate Authority with a zero-unsafe bounded LRU
+//! leaf-certificate cache returning `Arc<rustls::ServerConfig>`.
+
+use crate::error::{ProxyError, Result};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{RootCertStore, ServerConfig};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Default bounded LRU cache capacity for per-host TLS `ServerConfig`s.
+pub const DEFAULT_CERT_CACHE_CAPACITY: usize = 512;
+
+/// Returns the `ring` rustls `CryptoProvider` (explicitly avoiding `aws-lc-rs`/`nasm`).
+#[must_use]
+#[allow(deprecated)]
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Installs the `ring` rustls crypto provider as process default if not already installed.
+pub fn ensure_ring_provider() {
+    let _ = ring_crypto_provider().install_default();
+}
+
+/// Simple zero-unsafe bounded LRU cache optimized for fast hit paths (`<5 µs`).
+#[derive(Debug)]
+struct BoundedLru<V> {
+    capacity: usize,
+    entries: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V: Clone> BoundedLru<V> {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<V> {
+        let val = self.entries.get(key)?.clone();
+        // Move to back only if not already MRU to keep hot hits minimal.
+        if self.order.back().map(String::as_str) != Some(key)
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+        {
+            self.order.remove(pos);
+            self.order.push_back(key.to_owned());
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), value);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Ephemeral ECDSA P-256 root CA that mints and caches per-host leaf certificates on demand.
+pub struct EphemeralCa {
+    ca_cert_pem: String,
+    ca_cert_der: Vec<u8>,
+    issuer: Issuer<'static, KeyPair>,
+    cache: Mutex<BoundedLru<Arc<ServerConfig>>>,
+}
+
+impl EphemeralCa {
+    /// Generates a fresh ephemeral ECDSA P-256 root CA with default LRU capacity.
+    pub fn generate() -> Result<Self> {
+        Self::generate_with_capacity(DEFAULT_CERT_CACHE_CAPACITY)
+    }
+
+    /// Generates a fresh ephemeral ECDSA P-256 root CA with a custom bounded LRU capacity.
+    pub fn generate_with_capacity(cache_capacity: usize) -> Result<Self> {
+        ensure_ring_provider();
+
+        let mut ca_params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "Blood Ephemeral MITM Root CA");
+        dn.push(DnType::OrganizationName, "Blood Flight Recorder");
+        ca_params.distinguished_name = dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| ProxyError::Ca(format!("failed to generate ECDSA P-256 CA key: {e}")))?;
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .map_err(|e| ProxyError::Ca(format!("failed to self-sign CA cert: {e}")))?;
+
+        let ca_cert_pem = ca_cert.pem();
+        let ca_cert_der = ca_cert.der().to_vec();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        Ok(Self {
+            ca_cert_pem,
+            ca_cert_der,
+            issuer,
+            cache: Mutex::new(BoundedLru::new(cache_capacity)),
+        })
+    }
+
+    /// Returns the root CA certificate in PEM format for `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`.
+    #[must_use]
+    pub fn ca_cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    /// Returns the root CA certificate in DER format.
+    #[must_use]
+    pub fn ca_cert_der(&self) -> &[u8] {
+        &self.ca_cert_der
+    }
+
+    /// Writes the root CA PEM certificate to `path`.
+    pub fn write_ca_pem(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.ca_cert_pem.as_bytes())?;
+        Ok(())
+    }
+
+    /// Builds a `rustls::RootCertStore` trusting this ephemeral root CA.
+    pub fn client_root_store(&self) -> Result<RootCertStore> {
+        let mut store = RootCertStore::empty();
+        store
+            .add(CertificateDer::from(self.ca_cert_der.clone()))
+            .map_err(|e| {
+                ProxyError::Tls(format!("failed to add ephemeral CA to root store: {e}"))
+            })?;
+        Ok(store)
+    }
+
+    /// Returns the number of cached per-host TLS configurations.
+    pub fn cached_host_count(&self) -> Result<usize> {
+        let guard = self
+            .cache
+            .lock()
+            .map_err(|_| ProxyError::Ca("cert cache lock poisoned".to_owned()))?;
+        Ok(guard.len())
+    }
+
+    /// Returns a cached (or freshly minted) `Arc<rustls::ServerConfig>` for `host`.
+    pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        let normalized = normalize_host(host);
+        if normalized.is_empty() {
+            return Err(ProxyError::Ca(
+                "cannot mint certificate for empty host".to_owned(),
+            ));
+        }
+
+        // Fast LRU hit path.
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| ProxyError::Ca("cert cache lock poisoned".to_owned()))?;
+            if let Some(cfg) = guard.get(&normalized) {
+                return Ok(cfg);
+            }
+        }
+
+        // Cache miss: mint an ECDSA P-256 leaf certificate signed by our ephemeral CA.
+        let cfg = Arc::new(self.mint_server_config(&normalized)?);
+
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| ProxyError::Ca("cert cache lock poisoned".to_owned()))?;
+            guard.insert(normalized, Arc::clone(&cfg));
+        }
+
+        Ok(cfg)
+    }
+
+    /// Mints a standalone leaf `(CertificateDer, PrivateKeyDer)` pair for `host` (useful for tests
+    /// and local TLS endpoints).
+    pub fn mint_leaf_cert(
+        &self,
+        host: &str,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        let normalized = normalize_host(host);
+        let mut leaf_params = CertificateParams::new(vec![normalized.clone()])
+            .map_err(|e| ProxyError::Ca(format!("invalid SAN '{normalized}': {e}")))?;
+
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, normalized);
+        leaf_params.distinguished_name = dn;
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| ProxyError::Ca(format!("failed to generate leaf key: {e}")))?;
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &self.issuer)
+            .map_err(|e| ProxyError::Ca(format!("failed to sign leaf cert: {e}")))?;
+
+        let cert_chain = vec![
+            CertificateDer::from(leaf_cert.der().to_vec()),
+            CertificateDer::from(self.ca_cert_der.clone()),
+        ];
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        Ok((cert_chain, key_der))
+    }
+
+    fn mint_server_config(&self, host: &str) -> Result<ServerConfig> {
+        let (cert_chain, key_der) = self.mint_leaf_cert(host)?;
+        let provider = Arc::new(ring_crypto_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ProxyError::Tls(format!("failed to select TLS versions: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .map_err(|e| ProxyError::Tls(format!("failed to build server config: {e}")))?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(config)
+    }
+}
+
+/// Normalizes a hostname or authority string by stripping port and IPv6 brackets and lowercasing.
+#[must_use]
+pub fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return rest[..end].to_ascii_lowercase();
+    }
+    // Split host:port for non-IPv6 inputs.
+    if trimmed.matches(':').count() == 1
+        && let Some((host, _port)) = trimmed.split_once(':')
+    {
+        return host.to_ascii_lowercase();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn ca_mints_and_caches_host_certs_with_bounded_lru() -> Result<()> {
+        let ca = EphemeralCa::generate_with_capacity(2)?;
+        assert!(ca.ca_cert_pem().contains("BEGIN CERTIFICATE"));
+
+        let cfg1 = ca.server_config_for_host("api.anthropic.com:443")?;
+        let t0 = Instant::now();
+        let cfg1_hit = ca.server_config_for_host("API.ANTHROPIC.COM")?;
+        let hit_elapsed = t0.elapsed();
+        assert!(Arc::ptr_eq(&cfg1, &cfg1_hit));
+        assert!(
+            hit_elapsed.as_micros() < 500,
+            "cache hit should be very fast, took {:?}",
+            hit_elapsed
+        );
+
+        let _cfg2 = ca.server_config_for_host("127.0.0.1")?;
+        assert_eq!(ca.cached_host_count()?, 2);
+
+        // Touch api.anthropic.com so 127.0.0.1 becomes LRU, then insert a third host.
+        let _ = ca.server_config_for_host("api.anthropic.com")?;
+        let _cfg3 = ca.server_config_for_host("api.openai.com")?;
+        assert_eq!(ca.cached_host_count()?, 2);
+
+        let cfg1_still = ca.server_config_for_host("api.anthropic.com")?;
+        assert!(Arc::ptr_eq(&cfg1, &cfg1_still));
+        Ok(())
+    }
+}
