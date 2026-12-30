@@ -1205,7 +1205,8 @@ impl BloodStore {
         Ok(None)
     }
 
-    fn load_manifest_for_step(&self, step_id: &StepId) -> Result<Option<TreeManifest>> {
+    /// Resolves and loads the `TreeManifest` associated with `step_id` (walking ancestor steps if needed).
+    pub fn load_manifest_for_step(&self, step_id: &StepId) -> Result<Option<TreeManifest>> {
         let Some(tree_hash) = self.resolve_tree_blob_for_step(step_id)? else {
             return Ok(None);
         };

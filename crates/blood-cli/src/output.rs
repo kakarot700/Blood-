@@ -1,9 +1,21 @@
 //! Human-readable and structured `--json` output renderers for `blood`.
 
+use crate::exec_cmd::{ReplayOutput, RunOutput};
+use crate::verify_cmd::VerifyOutput;
 use anyhow::Result;
 use blood_core::{Branch, FileChange, LineProvenance, Step};
+use blood_exec::IsolationCapabilities;
 use blood_store::{DoctorReport, GcReport, RewindResult, StepDetails, WorkspaceStatus};
 use serde::Serialize;
+
+/// Extended `blood doctor` payload preserving `DoctorReport` fields at top level.
+#[derive(Debug, Serialize)]
+pub struct DoctorOutput {
+    #[serde(flatten)]
+    pub report: DoctorReport,
+    pub isolation: IsolationCapabilities,
+    pub mcp_jsonrpc_version: &'static str,
+}
 
 /// Serializes `value` as pretty JSON when `json` is enabled, or calls `render_human`.
 pub fn emit<T: Serialize>(
@@ -31,6 +43,69 @@ pub fn format_init(status: &WorkspaceStatus) -> String {
         "Initialized blood workspace at {}\n  session: {}\n  branch:  {}\n  head:    {}\n",
         status.workspace_root, status.session.id, status.active_branch.name, head
     )
+}
+
+/// Renders `blood run` output.
+#[must_use]
+pub fn format_run(res: &RunOutput) -> String {
+    let mut out = String::new();
+    if !res.output.is_empty() {
+        out.push_str(&res.output);
+        if !res.output.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "Run finished (exit={}, {} ms, tier={:?}, files_changed={}, vcr_recorded={})\n",
+        res.exit_code,
+        res.duration_ms,
+        res.isolation_tier,
+        res.files_changed,
+        res.vcr_exchanges_recorded
+    ));
+    out
+}
+
+/// Renders `blood replay` output.
+#[must_use]
+pub fn format_replay(res: &ReplayOutput) -> String {
+    let mut out = String::new();
+    if !res.output.is_empty() {
+        out.push_str(&res.output);
+        if !res.output.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "Replay '{}' finished (exit={}, {} ms, loaded_vcr={}, replayed_vcr={})\n",
+        res.target, res.exit_code, res.duration_ms, res.loaded_exchanges, res.replayed_exchanges
+    ));
+    out
+}
+
+/// Renders `blood verify` output.
+#[must_use]
+pub fn format_verify(res: &VerifyOutput) -> String {
+    let status = if res.report.passed { "PASS" } else { "FAIL" };
+    let mut out = format!(
+        "Verification {status} (step={}, files={}, hunks={}, findings={})\n",
+        res.step_id,
+        res.report.files_analyzed,
+        res.report.hunks_analyzed,
+        res.report.findings.len()
+    );
+    for f in &res.report.findings {
+        out.push_str(&format!(
+            "  [{:6}] {}  {}:{}-{}  {}\n",
+            f.severity.as_str(),
+            f.rule_id,
+            f.file_path,
+            f.start_line,
+            f.end_line,
+            f.rationale
+        ));
+    }
+    out
 }
 
 /// Renders `blood checkpoint` output.
@@ -188,15 +263,26 @@ pub fn format_gc(report: &GcReport) -> String {
     )
 }
 
-/// Renders `blood doctor` output.
+/// Renders `blood doctor` output including Linux isolation tier diagnostics.
 #[must_use]
-pub fn format_doctor(report: &DoctorReport) -> String {
+pub fn format_doctor(doc: &DoctorOutput) -> String {
     let mut out = String::new();
-    for check in &report.checks {
+    for check in &doc.report.checks {
         let status = if check.passed { "PASS" } else { "FAIL" };
         out.push_str(&format!("[{status}] {:22} {}\n", check.name, check.details));
     }
-    out.push_str(if report.healthy {
+    out.push_str(&format!(
+        "Isolation: {} (os={}, arch={}, seccomp={}, bpf={}, userns={}, mountns={}, pdeathsig={})\n",
+        doc.isolation.recommended_tier,
+        doc.isolation.os,
+        doc.isolation.arch,
+        doc.isolation.seccomp_available,
+        doc.isolation.seccomp_bpf_compiled,
+        doc.isolation.user_namespaces_available,
+        doc.isolation.mount_namespaces_available,
+        doc.isolation.pdeathsig_available,
+    ));
+    out.push_str(if doc.report.healthy {
         "Overall: HEALTHY\n"
     } else {
         "Overall: UNHEALTHY\n"
