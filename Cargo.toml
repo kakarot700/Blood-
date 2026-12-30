@@ -6,8 +6,8 @@ members = [
     "crates/blood-cli",
     "crates/blood-proxy",
     "crates/blood-mcp",
-    # Planned Phases 3-4 crates:
-    # "crates/blood-exec",
+    "crates/blood-exec",
+    # Planned Phase 4 crate:
     # "crates/blood-verify",
 ]
 
@@ -52,6 +52,12 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 aho-corasick = "1.1.5"
+portable-pty = "0.9.0"
+tree-sitter = "0.27.3"
+tree-sitter-language = "0.1.9"
+tree-sitter-bash = "0.25.1"
+seccompiler = "0.5.0"
+nix = { version = "0.32.0", features = ["process", "signal", "sched", "fs"] }
 
 [profile.release]
 lto = "thin"
