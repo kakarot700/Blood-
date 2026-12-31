@@ -33,6 +33,7 @@ pub struct McpHttpOptions {
     pub vcr_replay: Option<String>,
     pub secrets: Vec<String>,
     pub secret_envs: Vec<String>,
+    pub auth_token: Option<String>,
 }
 
 /// Structured output emitted by `blood mcp http` on startup / shutdown.
@@ -125,6 +126,12 @@ pub fn execute_mcp_http(root: &Path, opts: McpHttpOptions, json: bool) -> Result
     let store_arc = Arc::new(Mutex::new(store));
     let vault_arc = Arc::new(Mutex::new(vault));
 
+    let auth_token = opts.auth_token.or_else(|| {
+        std::env::var("BLOOD_MCP_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+
     let cfg = HttpMcpProxyConfig {
         listen_addr,
         upstream_url: opts.upstream,
@@ -134,6 +141,7 @@ pub fn execute_mcp_http(root: &Path, opts: McpHttpOptions, json: bool) -> Result
         store: Some(Arc::clone(&store_arc)),
         vault: Some(Arc::clone(&vault_arc)),
         upstream_tls_roots: None,
+        auth_token,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -146,6 +154,7 @@ pub fn execute_mcp_http(root: &Path, opts: McpHttpOptions, json: bool) -> Result
         let url = handle.endpoint_url();
         if !json {
             eprintln!("blood mcp http listening on {url} (Ctrl-C to stop)");
+            eprintln!("Authorization: Bearer {}", handle.auth_token());
         }
         wait_for_shutdown_signal().await;
         handle.shutdown().await;

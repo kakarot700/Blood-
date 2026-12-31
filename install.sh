@@ -9,6 +9,27 @@ REPO="${BLOOD_REPO:-kakarot700/Blood-}"
 INSTALL_DIR="${BLOOD_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${BLOOD_VERSION:-latest}"
 
+# Validate REPO (owner/name) and VERSION strictly to prevent URL injection/traversal.
+case "${REPO}" in
+  */*)
+    if ! printf '%s\n' "${REPO}" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+      echo "error: invalid BLOOD_REPO '${REPO}'" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "error: invalid BLOOD_REPO '${REPO}' (expected owner/repo)" >&2
+    exit 1
+    ;;
+esac
+
+if [ "${VERSION}" != "latest" ]; then
+  if ! printf '%s\n' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+    echo "error: invalid BLOOD_VERSION '${VERSION}' (expected 'latest' or semver tag like v0.2.0)" >&2
+    exit 1
+  fi
+fi
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
@@ -61,29 +82,44 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
+  rc=$?
   rm -rf "${TMP_DIR}"
+  trap - EXIT INT TERM
+  exit "$rc"
 }
 trap cleanup EXIT INT TERM
 
 echo "Fetching SHA256SUMS.txt from ${BASE_URL}..."
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
-ENTRY="$(grep -E "blood-.*${TARGET}\.tar\.gz$" "${TMP_DIR}/SHA256SUMS.txt" | head -n 1 || true)"
+ENTRY="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?blood-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?-${TARGET}\.tar\.gz$" "${TMP_DIR}/SHA256SUMS.txt" | head -n 1 || true)"
 if [ -z "${ENTRY}" ]; then
-  echo "error: no release asset found for ${TARGET} in SHA256SUMS.txt" >&2
+  echo "error: no valid release asset entry found for ${TARGET} in SHA256SUMS.txt" >&2
   exit 1
 fi
 
-EXPECTED_SHA="$(printf '%s\n' "${ENTRY}" | awk '{print $1}')"
+EXPECTED_SHA="$(printf '%s\n' "${ENTRY}" | awk '{print tolower($1)}')"
 ASSET_NAME="$(printf '%s\n' "${ENTRY}" | awk '{print $2}' | sed 's/^\*//')"
 
+if ! printf '%s\n' "${EXPECTED_SHA}" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "error: malformed SHA256 digest in SHA256SUMS.txt" >&2
+  exit 1
+fi
+
+case "${ASSET_NAME}" in
+  */*|*\\*|*..*|*\?*|*\#*|*[[:space:]]*)
+    echo "error: unsafe asset filename '${ASSET_NAME}' in SHA256SUMS.txt" >&2
+    exit 1
+    ;;
+esac
+
 echo "Downloading ${ASSET_NAME}..."
-curl -fsSL "${BASE_URL}/${ASSET_NAME}" -o "${TMP_DIR}/${ASSET_NAME}"
+curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ASSET_NAME}" -o "${TMP_DIR}/${ASSET_NAME}"
 
 if [ "${SHA_TOOL}" = "sha256sum" ]; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET_NAME}" | awk '{print $1}')"
+  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET_NAME}" | awk '{print tolower($1)}')"
 else
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET_NAME}" | awk '{print $1}')"
+  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET_NAME}" | awk '{print tolower($1)}')"
 fi
 
 if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
@@ -109,7 +145,7 @@ mv "${INSTALL_DIR}/blood.tmp.$$" "${INSTALL_DIR}/blood"
 
 echo ""
 echo "Installed blood to ${INSTALL_DIR}/blood"
-case ":${PATH}:" in
+case ":${PATH:-}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
     echo "Add ${INSTALL_DIR} to your PATH:"

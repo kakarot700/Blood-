@@ -75,6 +75,9 @@ pub struct ExecRequest {
     pub apply_seccomp: bool,
     /// Configurable seccomp-bpf syscall filtering profile (`Agent` default, `Strict`, or `Off`).
     pub seccomp_profile: SeccompProfile,
+    /// When `true` (or when `seccomp_profile == SeccompProfile::Strict`), fail closed with
+    /// [`ExecError::Isolation`] if `seccomp-bpf` cannot be enforced instead of degrading.
+    pub strict_isolation: bool,
     /// When `true`, writes masked output chunks live to `stdout` as they arrive.
     pub stream_stdout: bool,
     /// When `true` in `ExecMode::Pty`, forwards parent `stdin` (or `stdin_rx`) to the PTY master.
@@ -108,6 +111,7 @@ impl ExecRequest {
             pty_cols: 120,
             apply_seccomp: cfg!(target_os = "linux"),
             seccomp_profile: SeccompProfile::Agent,
+            strict_isolation: false,
             stream_stdout: false,
             forward_stdin: false,
             stdin_rx: None,
@@ -148,6 +152,59 @@ impl ExecRequest {
         self.mode = mode;
         self
     }
+
+    /// Enables or disables strict fail-closed isolation enforcement.
+    #[must_use]
+    pub const fn with_strict_isolation(mut self, strict: bool) -> Self {
+        self.strict_isolation = strict;
+        self
+    }
+}
+
+/// Outcome of evaluating seccomp-bpf installation against host probed capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeccompEnforcementOutcome {
+    pub probed_tier: IsolationTier,
+    pub enforced_tier: IsolationTier,
+    pub degraded: bool,
+    pub warning: Option<String>,
+}
+
+/// Evaluates whether seccomp-bpf installation succeeded, degraded gracefully, or must fail closed.
+///
+/// Never reports `SeccompOnly` when filter installation failed. When `strict` is `true`, any
+/// installation failure returns `Err(ExecError::Isolation(...))`.
+pub fn evaluate_seccomp_install_result(
+    probed_tier: IsolationTier,
+    requested_tier: IsolationTier,
+    strict: bool,
+    install_error: Option<&str>,
+) -> Result<SeccompEnforcementOutcome> {
+    match install_error {
+        None => Ok(SeccompEnforcementOutcome {
+            probed_tier,
+            enforced_tier: requested_tier,
+            degraded: false,
+            warning: None,
+        }),
+        Some(reason) => {
+            if strict {
+                Err(ExecError::Isolation(format!(
+                    "strict isolation requested but seccomp-bpf filter installation failed: {reason}"
+                )))
+            } else {
+                Ok(SeccompEnforcementOutcome {
+                    probed_tier,
+                    enforced_tier: IsolationTier::ProcessGroupOnly,
+                    degraded: true,
+                    warning: Some(format!(
+                        "seccomp-bpf filter installation failed ({reason}); degraded from {requested_tier} to {}",
+                        IsolationTier::ProcessGroupOnly
+                    )),
+                })
+            }
+        }
+    }
 }
 
 /// Captured outcome of a supervised command execution.
@@ -157,7 +214,17 @@ pub struct ExecOutcome {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub output: String,
+    /// Actual enforced isolation tier (alias of `enforced_tier` for compatibility).
     pub isolation_tier: IsolationTier,
+    /// Host kernel capability tier reported by [`probe_capabilities`].
+    pub probed_tier: IsolationTier,
+    /// Actual isolation tier enforced for this child execution.
+    pub enforced_tier: IsolationTier,
+    /// `true` when isolation degraded below the requested tier (e.g. seccomp install failed).
+    pub isolation_degraded: bool,
+    /// Diagnostic warning when isolation degraded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation_warning: Option<String>,
     pub pgid: Option<u32>,
     pub step_id: Option<String>,
 }
@@ -263,13 +330,26 @@ impl CommandSupervisor {
 
         // 3. Execute in PTY or Piped mode with guaranteed PGID teardown.
         let started = Instant::now();
-        let (exit_code, raw_masked_output, pgid, enforced_tier) = match request.mode {
+        let probed_tier = self.isolation_tier;
+        let (exit_code, raw_masked_output, pgid, enforcement) = match request.mode {
             ExecMode::Pty => {
+                if request.strict_isolation {
+                    return Err(ExecError::Isolation(
+                        "strict isolation requested but PTY mode cannot enforce seccomp-bpf; use piped mode"
+                            .to_owned(),
+                    ));
+                }
                 let (code, out, pgid) = self.run_pty(request, started)?;
                 // PTY mode does not install seccomp-bpf or namespaces.
-                (code, out, pgid, IsolationTier::ProcessGroupOnly)
+                let outcome = SeccompEnforcementOutcome {
+                    probed_tier,
+                    enforced_tier: IsolationTier::ProcessGroupOnly,
+                    degraded: false,
+                    warning: None,
+                };
+                (code, out, pgid, outcome)
             }
-            ExecMode::Piped => self.run_piped(request, started)?,
+            ExecMode::Piped => self.run_piped(request, started, probed_tier)?,
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -288,7 +368,11 @@ impl CommandSupervisor {
             exit_code,
             duration_ms,
             output: raw_masked_output,
-            isolation_tier: enforced_tier,
+            isolation_tier: enforcement.enforced_tier,
+            probed_tier: enforcement.probed_tier,
+            enforced_tier: enforcement.enforced_tier,
+            isolation_degraded: enforcement.degraded,
+            isolation_warning: enforcement.warning,
             pgid,
             step_id,
         })
@@ -465,20 +549,72 @@ impl CommandSupervisor {
         &self,
         request: &ExecRequest,
         started: Instant,
-    ) -> Result<(i32, String, Option<u32>, IsolationTier)> {
+        probed_tier: IsolationTier,
+    ) -> Result<(i32, String, Option<u32>, SeccompEnforcementOutcome)> {
         let mut cmd = build_std_command(request);
         cmd.current_dir(&request.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        #[cfg(unix)]
-        let enforced_tier =
-            configure_unix_child_hooks(&mut cmd, request.apply_seccomp, request.seccomp_profile)?;
-        #[cfg(not(unix))]
-        let enforced_tier = IsolationTier::ProcessGroupOnly;
+        let strict_mode =
+            request.strict_isolation || request.seccomp_profile == SeccompProfile::Strict;
 
-        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        let (requested_tier, mut seccomp_status_rx) = configure_unix_child_hooks(
+            &mut cmd,
+            request.apply_seccomp,
+            request.seccomp_profile,
+            strict_mode,
+        )?;
+        #[cfg(not(unix))]
+        let (requested_tier, mut seccomp_status_rx): (
+            IsolationTier,
+            Option<std::io::PipeReader>,
+        ) = {
+            if strict_mode {
+                return Err(ExecError::Isolation(
+                    "strict isolation requested but seccomp-bpf is only supported on Linux"
+                        .to_owned(),
+                ));
+            }
+            (IsolationTier::ProcessGroupOnly, None)
+        };
+
+        let spawn_result = cmd.spawn();
+        // Drop `cmd` immediately so the parent's copy of the status pipe write-end (owned by the
+        // `pre_exec` closure) is closed before we read from `seccomp_status_rx`.
+        drop(cmd);
+
+        let mut seccomp_err_code = Vec::new();
+        if let Some(ref mut rx) = seccomp_status_rx {
+            let _ = rx.read_to_end(&mut seccomp_err_code);
+        }
+
+        let seccomp_failure_reason: Option<&str> = match seccomp_err_code.first().copied() {
+            Some(b'S') => Some("seccomp-bpf apply_filter failed in child (strict fail-closed)"),
+            Some(b'E') => Some("seccomp-bpf apply_filter failed in child"),
+            _ => None,
+        };
+
+        let mut child = match spawn_result {
+            Ok(c) => c,
+            Err(io_err) => {
+                if let Some(reason) = seccomp_failure_reason {
+                    return Err(ExecError::Isolation(format!(
+                        "strict isolation requested but seccomp-bpf filter installation failed: {reason} ({io_err})"
+                    )));
+                }
+                return Err(ExecError::Io(io_err));
+            }
+        };
+
+        let enforcement = evaluate_seccomp_install_result(
+            probed_tier,
+            requested_tier,
+            strict_mode,
+            seccomp_failure_reason,
+        )?;
         let child_pid = Some(child.id());
         let mut pgid_guard =
             ProcessGroupGuard::new(child_pid, Duration::from_millis(request.kill_grace_ms));
@@ -559,7 +695,7 @@ impl CommandSupervisor {
         let output = String::from_utf8_lossy(&combined).into_owned();
         let exit_code = exit_status.code().unwrap_or(1);
 
-        Ok((exit_code, output, child_pid, enforced_tier))
+        Ok((exit_code, output, child_pid, enforcement))
     }
 }
 
@@ -652,34 +788,53 @@ fn configure_unix_child_hooks(
     cmd: &mut Command,
     apply_seccomp: bool,
     seccomp_profile: SeccompProfile,
-) -> Result<IsolationTier> {
+    strict_mode: bool,
+) -> Result<(IsolationTier, Option<std::io::PipeReader>)> {
     use std::os::unix::process::CommandExt;
 
     #[cfg(target_os = "linux")]
-    let (bpf_programs, enforced_tier) = if apply_seccomp && seccomp_profile != SeccompProfile::Off {
-        let progs = crate::isolation::build_seccomp_filters(seccomp_profile)?;
-        let tier = if progs.is_empty() {
-            IsolationTier::ProcessGroupOnly
+    let (bpf_programs, requested_tier, status_rx, status_tx) =
+        if apply_seccomp && seccomp_profile != SeccompProfile::Off {
+            let progs = crate::isolation::build_seccomp_filters(seccomp_profile)?;
+            if progs.is_empty() {
+                if strict_mode {
+                    return Err(ExecError::Isolation(
+                        "strict isolation requested but no seccomp-bpf filters were compiled"
+                            .to_owned(),
+                    ));
+                }
+                (Vec::new(), IsolationTier::ProcessGroupOnly, None, None)
+            } else {
+                let (rx, tx) = std::io::pipe()?;
+                (progs, IsolationTier::SeccompOnly, Some(rx), Some(tx))
+            }
         } else {
-            IsolationTier::SeccompOnly
+            if strict_mode {
+                return Err(ExecError::Isolation(
+                    "strict isolation requested but seccomp-bpf is disabled".to_owned(),
+                ));
+            }
+            (Vec::new(), IsolationTier::ProcessGroupOnly, None, None)
         };
-        (progs, tier)
-    } else {
-        (Vec::new(), IsolationTier::ProcessGroupOnly)
-    };
 
     #[cfg(not(target_os = "linux"))]
-    let enforced_tier = {
+    let (requested_tier, status_rx): (IsolationTier, Option<std::io::PipeReader>) = {
         let _ = (apply_seccomp, seccomp_profile);
-        IsolationTier::ProcessGroupOnly
+        if strict_mode {
+            return Err(ExecError::Isolation(
+                "strict isolation requested but seccomp-bpf is only supported on Linux".to_owned(),
+            ));
+        }
+        (IsolationTier::ProcessGroupOnly, None)
     };
 
     #[cfg(target_os = "linux")]
     let parent_pid = nix::unistd::getpid();
 
     // SAFETY: `pre_exec` runs in the forked child before `exec`. Only async-signal-safe
-    // syscalls (`setpgid`, Linux `prctl(PR_SET_PDEATHSIG)`, `getppid`, and `seccomp` BPF install)
-    // are invoked; no heap allocations, formatting, or locks occur in the closure.
+    // syscalls (`setpgid`, Linux `prctl(PR_SET_PDEATHSIG)`, `getppid`, `seccomp` BPF install,
+    // and single-byte `write` to an `O_CLOEXEC` status pipe) are invoked; no heap allocations,
+    // formatting, or locks occur in the closure.
     unsafe {
         cmd.pre_exec(move || {
             nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))
@@ -697,9 +852,21 @@ fn configure_unix_child_hooks(
                     ));
                 }
 
-                // Apply seccomp filters; degrade gracefully if nested container blocks seccomp().
+                // Apply seccomp filters and report any failure over the O_CLOEXEC status pipe.
+                // Never silently discard install errors while reporting SeccompOnly.
                 for program in &bpf_programs {
-                    let _ = seccompiler::apply_filter(program);
+                    if seccompiler::apply_filter(program).is_err() {
+                        if let Some(ref tx) = status_tx {
+                            let marker: &[u8] = if strict_mode { b"S" } else { b"E" };
+                            let _ = nix::unistd::write(tx, marker);
+                        }
+                        if strict_mode {
+                            return Err(std::io::Error::from_raw_os_error(
+                                nix::errno::Errno::EPERM as i32,
+                            ));
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -707,7 +874,7 @@ fn configure_unix_child_hooks(
         });
     }
 
-    Ok(enforced_tier)
+    Ok((requested_tier, status_rx))
 }
 
 fn read_all_masked<R: Read>(
@@ -950,4 +1117,75 @@ fn record_exec_step(
         Some(&metadata),
     )?;
     Ok(step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_seccomp_reports_enforced_tier_on_success() -> Result<()> {
+        let outcome = evaluate_seccomp_install_result(
+            IsolationTier::FullNamespaceSeccomp,
+            IsolationTier::SeccompOnly,
+            false,
+            None,
+        )?;
+        assert_eq!(outcome.probed_tier, IsolationTier::FullNamespaceSeccomp);
+        assert_eq!(outcome.enforced_tier, IsolationTier::SeccompOnly);
+        assert!(!outcome.degraded);
+        assert!(outcome.warning.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_seccomp_degrades_accurately_when_non_strict_install_fails() -> Result<()> {
+        let outcome = evaluate_seccomp_install_result(
+            IsolationTier::SeccompOnly,
+            IsolationTier::SeccompOnly,
+            false,
+            Some("EPERM from nested container"),
+        )?;
+        assert_eq!(outcome.probed_tier, IsolationTier::SeccompOnly);
+        assert_eq!(outcome.enforced_tier, IsolationTier::ProcessGroupOnly);
+        assert!(outcome.degraded);
+        let warn = outcome.warning.as_deref().unwrap_or("");
+        assert!(warn.contains("EPERM from nested container"));
+        assert!(warn.contains("degraded"));
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_seccomp_fails_closed_when_strict_install_fails() {
+        let res = evaluate_seccomp_install_result(
+            IsolationTier::SeccompOnly,
+            IsolationTier::SeccompOnly,
+            true,
+            Some("ENOSYS"),
+        );
+        assert!(matches!(res, Err(ExecError::Isolation(_))));
+    }
+
+    #[test]
+    fn strict_isolation_fails_closed_in_pty_mode_and_when_seccomp_off() {
+        let dir = tempfile::tempdir().ok();
+        let cwd = dir
+            .as_ref()
+            .map(|d| d.path().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let sup = CommandSupervisor::new(&cwd).with_policy_guard(None);
+
+        let pty_req = ExecRequest::shell("echo hi", &cwd)
+            .with_mode(ExecMode::Pty)
+            .with_strict_isolation(true);
+        let pty_res = sup.run(&pty_req, None, None);
+        assert!(matches!(pty_res, Err(ExecError::Isolation(_))));
+
+        let mut off_req = ExecRequest::shell("echo hi", &cwd)
+            .with_mode(ExecMode::Piped)
+            .with_strict_isolation(true);
+        off_req.seccomp_profile = SeccompProfile::Off;
+        let off_res = sup.run(&off_req, None, None);
+        assert!(matches!(off_res, Err(ExecError::Isolation(_))));
+    }
 }

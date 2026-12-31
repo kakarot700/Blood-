@@ -8,7 +8,10 @@ pub mod server;
 pub mod stdio;
 
 pub use error::{McpError, Result};
-pub use http::{HttpMcpProxy, HttpMcpProxyConfig, HttpMcpProxyHandle, MCP_SESSION_ID_HEADER};
+pub use http::{
+    HttpMcpProxy, HttpMcpProxyConfig, HttpMcpProxyHandle, MCP_SESSION_ID_HEADER,
+    generate_bearer_token, verify_bearer_token,
+};
 pub use protocol::{
     JSONRPC_VERSION, JsonRpcErrorObject, JsonRpcId, JsonRpcMessage, JsonRpcRequest,
     JsonRpcResponse, MCP_ARTIFACT_KIND, McpCassette, McpExchange, McpMethod, PolicyDecision,

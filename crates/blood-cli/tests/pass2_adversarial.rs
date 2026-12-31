@@ -441,7 +441,7 @@ fn verify_proof_valid_and_tampered_plus_export_strict_and_compact_json()
     let vok: Value = serde_json::from_slice(&verify_ok.stdout)?;
     assert_eq!(vok["valid"], true);
 
-    // Tamper with proof file and verify `blood verify --proof` fails with exit code 1
+    // Tamper with proof file and verify `blood verify --proof` fails with ExitCode::VERIFY_FAILED
     let tampered_path = root.join("tampered-proof.json");
     let mut bundle_val: Value = serde_json::from_str(&fs::read_to_string(&proof_path)?)?;
     bundle_val["branch_name"] = Value::String("tampered-branch".to_owned());
@@ -456,11 +456,11 @@ fn verify_proof_valid_and_tampered_plus_export_strict_and_compact_json()
             tampered_path.to_str().ok_or("invalid path")?,
         ],
     )?;
-    assert_eq!(verify_bad.status.code(), Some(ExitCode::ERROR));
+    assert_eq!(verify_bad.status.code(), Some(ExitCode::VERIFY_FAILED));
     let vbad: Value = serde_json::from_slice(&verify_bad.stdout)?;
     assert_eq!(vbad["valid"], false);
 
-    // Inject reward hack and verify `blood export --strict` exits 1
+    // Inject reward hack and verify `blood export --strict` exits ExitCode::VERIFY_FAILED
     fs::write(
         root.join("src/lib.rs"),
         "pub fn f() -> i32 { 1 }\n\n#[test]\n#[ignore]\nfn t() { assert!(true); }\n",
@@ -472,7 +472,10 @@ fn verify_proof_valid_and_tampered_plus_export_strict_and_compact_json()
             "export", "--base", &base_step, "--format", "json", "--strict",
         ],
     )?;
-    assert_eq!(export_strict_fail.status.code(), Some(ExitCode::ERROR));
+    assert_eq!(
+        export_strict_fail.status.code(),
+        Some(ExitCode::VERIFY_FAILED)
+    );
 
     Ok(())
 }

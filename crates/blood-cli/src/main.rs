@@ -25,7 +25,8 @@ use blood_exec::{ExecError, IsolationTier, probe_capabilities};
 use blood_mcp::run_native_mcp_server;
 use blood_store::{BloodStore, DoctorCheck, DoctorReport, RewindMode};
 use blood_verify::{
-    render_github_annotations, render_gitlab_code_quality, render_sarif, resolve_git_root,
+    render_github_annotations_with_workspace, render_gitlab_code_quality, render_sarif,
+    resolve_git_root,
 };
 use clap::{Parser, error::ErrorKind};
 use cli::{
@@ -358,6 +359,7 @@ fn run(cli: Cli) -> Result<i32> {
                 vcr_replay,
                 secrets,
                 secret_envs,
+                auth_token,
             } => {
                 let summary = mcp_cmd::execute_mcp_http(
                     &root,
@@ -368,6 +370,7 @@ fn run(cli: Cli) -> Result<i32> {
                         vcr_replay,
                         secrets,
                         secret_envs,
+                        auth_token,
                     },
                     json,
                 )?;
@@ -479,26 +482,48 @@ fn run(cli: Cli) -> Result<i32> {
             output: output_path,
             strict,
             proof,
+            verify_signature,
+            signing_key,
         } => {
+            let effective = verify_cmd::effective_verify_format(format, json, &rctx.env);
+            let render_ctx = if output_path.is_some() {
+                rctx.without_tty_escapes()
+            } else {
+                rctx.clone()
+            };
+
             if let Some(proof_path) = proof {
-                let res = verify_cmd::execute_verify_proof(&proof_path)?;
+                if matches!(effective, VerifyFormat::Sarif | VerifyFormat::Gitlab) {
+                    eprintln!(
+                        "blood: error: --format {:?} is not supported with --proof (use human, concise, json, or github)",
+                        effective
+                    );
+                    return Ok(ExitCode::USAGE);
+                }
+                let res = verify_cmd::execute_verify_proof(
+                    &proof_path,
+                    verify_signature,
+                    signing_key.as_deref(),
+                    Some(&root),
+                )?;
                 let code = if res.valid {
                     ExitCode::OK
                 } else {
-                    ExitCode::ERROR
+                    ExitCode::VERIFY_FAILED
                 };
-                let effective = verify_cmd::effective_verify_format(format, json, &rctx.env);
                 let rendered = match effective {
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
-                    _ => output::format_verify_proof(&res, &rctx),
+                    VerifyFormat::Concise => output::format_verify_proof_concise(&res),
+                    VerifyFormat::Github => output::format_verify_proof_github(&res),
+                    _ => output::format_verify_proof(&res, &render_ctx),
                 };
-                verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
+                verify_cmd::emit_verify_output(&rendered, output_path.as_deref(), rctx.quiet)?;
                 return Ok(code);
             }
 
-            let effective = verify_cmd::effective_verify_format(format, json, &rctx.env);
             let tool_version = env!("CARGO_PKG_VERSION");
             let ci_project_dir = std::env::var("CI_PROJECT_DIR").ok();
+            let github_workspace = std::env::var("GITHUB_WORKSPACE").ok();
 
             // Zero-init ergonomic fallback: `blood verify` outside `.blood/` auto-falls back
             // to `--git-diff` if inside a git repository.
@@ -519,18 +544,21 @@ fn run(cli: Cli) -> Result<i32> {
                 };
                 let rendered = match effective {
                     VerifyFormat::Human | VerifyFormat::Text | VerifyFormat::Auto => {
-                        output::format_verify_git(&res, &rctx)
+                        output::format_verify_git(&res, &render_ctx)
                     }
                     VerifyFormat::Concise => output::format_verify_concise(&res.report),
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                     VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
-                    VerifyFormat::Github => render_github_annotations(&res.report.findings),
+                    VerifyFormat::Github => render_github_annotations_with_workspace(
+                        &res.report.findings,
+                        github_workspace.as_deref(),
+                    ),
                     VerifyFormat::Gitlab => {
                         render_gitlab_code_quality(&res.report.findings, ci_project_dir.as_deref())?
                     }
                 };
-                verify_cmd::maybe_append_github_step_summary(&res.report, rctx.quiet, json)?;
-                verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
+                verify_cmd::emit_verify_output(&rendered, output_path.as_deref(), rctx.quiet)?;
+                verify_cmd::maybe_append_github_step_summary(&res.report, rctx.quiet, json);
                 return Ok(code);
             }
 
@@ -542,18 +570,21 @@ fn run(cli: Cli) -> Result<i32> {
             };
             let rendered = match effective {
                 VerifyFormat::Human | VerifyFormat::Text | VerifyFormat::Auto => {
-                    output::format_verify(&res, &rctx)
+                    output::format_verify(&res, &render_ctx)
                 }
                 VerifyFormat::Concise => output::format_verify_concise(&res.report),
                 VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                 VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
-                VerifyFormat::Github => render_github_annotations(&res.report.findings),
+                VerifyFormat::Github => render_github_annotations_with_workspace(
+                    &res.report.findings,
+                    github_workspace.as_deref(),
+                ),
                 VerifyFormat::Gitlab => {
                     render_gitlab_code_quality(&res.report.findings, ci_project_dir.as_deref())?
                 }
             };
-            verify_cmd::maybe_append_github_step_summary(&res.report, rctx.quiet, json)?;
-            verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
+            verify_cmd::emit_verify_output(&rendered, output_path.as_deref(), rctx.quiet)?;
+            verify_cmd::maybe_append_github_step_summary(&res.report, rctx.quiet, json);
             Ok(code)
         }
         Command::Hook { action } => {
@@ -712,11 +743,13 @@ fn run(cli: Cli) -> Result<i32> {
             SelfCommand::Update {
                 check,
                 version,
+                force,
                 base_url,
             } => {
                 let res = execute_self_update(&SelfUpdateOptions {
                     check,
                     version,
+                    force,
                     base_url,
                 })?;
                 output::emit(&rctx, &res, output::format_self_update)?;
@@ -730,6 +763,7 @@ fn run(cli: Cli) -> Result<i32> {
             output: output_path,
             strict,
             save_artifact,
+            signing_key,
         } => {
             let outcome = verify_cmd::execute_export(
                 &root,
@@ -741,6 +775,7 @@ fn run(cli: Cli) -> Result<i32> {
                     strict,
                     save_artifact,
                     force_json: json,
+                    signing_key,
                 },
             )?;
             if let Some(ref path) = outcome.output_path
@@ -749,6 +784,7 @@ fn run(cli: Cli) -> Result<i32> {
                 let summary = ExportSummaryOutput {
                     output_path: path.display().to_string(),
                     attestation_hash: outcome.attestation_hash,
+                    attestation_mode: outcome.attestation_mode,
                     passed: outcome.passed,
                 };
                 let mut s = serde_json::to_string_pretty(&summary)?;
@@ -762,7 +798,7 @@ fn run(cli: Cli) -> Result<i32> {
                 output::write_stdout_checked(&text)?;
             }
             if strict && !outcome.passed {
-                Ok(ExitCode::ERROR)
+                Ok(ExitCode::VERIFY_FAILED)
             } else {
                 Ok(ExitCode::OK)
             }

@@ -542,14 +542,18 @@ pub fn atomic_write_with_backup(
     let parent = path
         .parent()
         .context("target config path has no parent directory")?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.json");
-    let tmp_path = parent.join(format!(".{file_name}.blood-tmp-{}", std::process::id()));
-    fs::write(&tmp_path, new_content)
-        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, path)
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
+    staged
+        .write_all(new_content.as_bytes())
+        .with_context(|| format!("failed to write temp file for {}", path.display()))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync temp file for {}", path.display()))?;
+    staged
+        .persist(path)
+        .map_err(|e| e.error)
         .with_context(|| format!("failed to atomically replace {}", path.display()))?;
 
     Ok(created_backup)

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kakarot700/Blood-/actions/workflows/ci.yml/badge.svg)](https://github.com/kakarot700/Blood-/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Rust 2024](https://img.shields.io/badge/Rust-2024%20(1.85%2B)-orange.svg)](https://www.rust-lang.org)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024%20(1.88%2B)-orange.svg)](https://www.rust-lang.org)
 [![Latest Release](https://img.shields.io/github/v/release/kakarot700/Blood-?display_name=tag)](https://github.com/kakarot700/Blood-/releases)
 
 **The local-first causal flight recorder, per-step time-travel engine, and diff-scoped verification kernel that stops AI coding agents from skipping tests, leaking secrets, or wrecking your repo.**
@@ -44,7 +44,7 @@ irm https://raw.githubusercontent.com/kakarot700/Blood-/main/install.ps1 | iex
 **Cargo Binstall / Homebrew / Source:**
 ```sh
 cargo binstall blood-cli                     # Prebuilt binary via [package.metadata.binstall]
-brew install kakarot700/tap/blood            # Homebrew (formula template in packaging/homebrew/blood.rb)
+brew install kakarot700/tap/blood            # Homebrew (rendered from packaging/homebrew/blood.rb.tmpl as `blood.rb` release asset)
 cargo install --path crates/blood-cli --locked
 ```
 
@@ -102,7 +102,7 @@ Add to `.github/workflows/blood.yml`:
 ```
 
 By default, the action:
-1. Downloads and **SHA256-verifies** the prebuilt `blood` binary (with `cargo build` fallback).
+1. Downloads and **SHA256-verifies** the prebuilt `blood` binary (fail-closed by default; set `version: 'source'` to explicitly build from source).
 2. Runs `blood verify --git-diff --format github`, emitting inline PR annotations and a `$GITHUB_STEP_SUMMARY` Markdown table.
 3. Uploads **SARIF 2.1.0** to GitHub Code Scanning (`upload-sarif: 'true'`).
 4. Keeps PRs quiet on clean runs (`comment-on-pass: 'false'`): only posts a single sticky comment (`<!-- blood-verify-sticky -->`) on findings, and updates it in-place to `✅ Blood Verify passed — all previous findings resolved` once fixed.
@@ -204,7 +204,7 @@ Global flags: `--json`, `--dir <PATH>`, `-q`/`--quiet`, `--color <auto|always|ne
 | Command | Description |
 | --- | --- |
 | `blood setup [--dry-run] [--uninstall]` | 1-command setup wiring shell activation, 7 AI agent hooks, MCP server, `SKILL.md`, and git pre-commit hook. |
-| `blood verify [--git-diff [RANGE] \| --staged \| --proof <PATH>] [--format <FMT>] [--strict] [-o <PATH>]` | Sub-second local Rust AST anti-reward-hacking & redacted secret verification across Rust, TS/TSX/JS, Python, Go, and CI YAML (`auto\|human\|concise\|text\|json\|sarif\|github\|gitlab`). |
+| `blood verify [--git-diff [RANGE] \| --staged \| --proof <PATH>] [--verify-signature] [--signing-key <PATH>] [--format <FMT>] [--strict] [-o <PATH>]` | Sub-second local Rust AST anti-reward-hacking, redacted secret verification, and keyed/unkeyed proof verification (`auto\|human\|concise\|text\|json\|sarif\|github\|gitlab`). |
 | `blood init [--name <NAME>]` | Initialize `.blood/` SQLite WAL database, BLAKE3 CAS, `.blood.toml`, and `.gitignore`. |
 | `blood run [OPTIONS] -- <CMD...>` | Execute under ephemeral MITM proxy (`--secret-env NAME@HOST`, `--vcr-record`), AST policy guard, circuit breakers, and flight recorder. |
 | `blood replay <TARGET> -- <CMD...>` | Offline hermetic VCR replay at `$0` API cost. |
@@ -213,14 +213,14 @@ Global flags: `--json`, `--dir <PATH>`, `-q`/`--quiet`, `--color <auto|always|ne
 | `blood fork <BRANCH> [--from <STEP>]` | Create an O(1) Copy-on-Write logical branch. |
 | `blood blame <PATH> [--step <STEP>]` | Per-line causal provenance back to the exact step. |
 | `blood log [-n <N>]` / `blood show <STEP>` / `blood status` | Inspect causal step history, file diffs, and dirty working-tree state. |
-| `blood export [--format json\|markdown] [-o <PATH>] [--strict]` | Generate a BLAKE3-attested `blood.proof.v1` PR Proof Bundle. |
-| `blood mcp-server` / `blood mcp stdio\|http` | Run the native stdio MCP server or proxy external MCP servers with policy gating & VCR. |
+| `blood export [--format json\|markdown] [-o <PATH>] [--signing-key <PATH>] [--strict]` | Generate a BLAKE3-attested (optionally keyed-MAC signed) `blood.proof.v1` PR Proof Bundle. |
+| `blood mcp-server` / `blood mcp stdio\|http [--auth-token <TOKEN>]` | Run the native stdio MCP server or proxy external MCP servers with bearer-token auth (`BLOOD_MCP_AUTH_TOKEN` / auto-generated 32-byte CSPRNG token), policy gating & VCR. |
 | `blood daemon start\|stop\|status` | Manage the local background MITM proxy & Phantom Secret Vault daemon. |
 | `blood bundle export\|replay` | Export (secret-gated) and offline-replay `$0` BLAKE3-framed `.blood.zst` VCR bundles. |
 | `blood hook install\|uninstall` | Manage `.git/hooks/pre-commit` running `blood verify --staged`. |
 | `blood install-hooks` / `blood hook-event <AGENT>` | Manage and process hooks across Claude Code, Cursor, Codex, OpenCode, Windsurf, Gemini CLI, and Copilot. |
 | `blood activate zsh\|bash\|fish` / `blood skill install` | Print zero-latency shell wrappers or install embedded `SKILL.md`. |
-| `blood self update [--check] [--version <TAG>]` | SHA256-verified self-updater (`ring::digest::SHA256`, atomic binary replacement). |
+| `blood self update [--check] [--version <TAG>] [--force]` | SHA256-verified self-updater (`ring::digest::SHA256`, HTTPS-only redirects, atomic binary replacement). |
 | `blood doctor [--fix]` / `blood gc [--dry-run]` | Diagnose/repair SQLite WAL, CAS integrity, isolation tiers, and garbage-collect unreachable blobs. |
 
 ### Exit Codes (`blood_core::ExitCode`)
@@ -228,8 +228,8 @@ Global flags: `--json`, `--dir <PATH>`, `-q`/`--quiet`, `--color <auto|always|ne
 | Code | Constant | Meaning |
 | --- | --- | --- |
 | `0` | `ExitCode::OK` | Success |
-| `1` | `ExitCode::ERROR` | General runtime, storage, or invalid `--proof` / `--strict` export error |
-| `2` | `ExitCode::USAGE` / `ExitCode::VERIFY_FAILED` | Invalid CLI usage or `blood verify` / secret-gated export failure |
+| `1` | `ExitCode::ERROR` | General runtime or storage error |
+| `2` | `ExitCode::USAGE` / `ExitCode::VERIFY_FAILED` | Invalid CLI usage, `blood verify` / `--proof` verification failure, or `--strict` / secret-gated export failure |
 | `3` | `ExitCode::POLICY_DENIED` | Destructive command blocked by AST or `.blood.toml` policy guard |
 | `4` | `ExitCode::CIRCUIT_BREAKER` | Halted by step, cost, repeat-loop, or wall-time circuit breaker |
 | `5` | `ExitCode::REWIND_CONFLICT` | `blood rewind` refused due to uncommitted conflicting working-tree edits |
@@ -239,13 +239,21 @@ Global flags: `--json`, `--dir <PATH>`, `-q`/`--quiet`, `--color <auto|always|ne
 
 ## Benchmarks
 
-Blood uses sub-second local Rust AST analysis (`tree-sitter`) and BLAKE3/zstd CAS snapshots. Rather than publishing unverified numbers, run the reproducible local benchmark on your own machine:
+Blood uses sub-second local Rust AST analysis (`tree-sitter`) and BLAKE3/zstd CAS snapshots. Reproduce locally on your own machine:
 
 ```sh
 ./scripts/bench.sh
 ```
 
-Uses `hyperfine` when installed (with a POSIX `date` fallback) on a synthetic 4-language repository (`Rust`, `TypeScript`, `Python`, `Go`) measuring `blood verify --git-diff`, `blood checkpoint`, and `blood rewind`.
+Measured on `blood 0.2.0` (`x86_64-unknown-linux-gnu` release build, synthetic 4-language fixture across Rust, TypeScript, Python, and Go, 5 runs with tracked file mutations between `checkpoint` and `rewind` iterations):
+
+```text
+blood verify --git-diff    5 runs  total=280ms  avg=56ms
+blood checkpoint           5 runs  total=169ms  avg=33ms
+blood rewind               5 runs  total=155ms  avg=31ms
+```
+
+Uses `hyperfine` when installed (with a POSIX `date` / `perl` `Time::HiRes` fallback).
 
 ---
 
@@ -253,7 +261,7 @@ Uses `hyperfine` when installed (with a POSIX `date` fallback) on a synthetic 4-
 
 - **Phantom Secret Vault**: `--secret-env NAME@HOST` scrubs real credentials from child environments, injects `BLOOD_SECRET_<NAME>_<HEX>` phantom tokens, swaps real values only on allowlisted HTTPS hosts via `ring`-only TLS, and redacts streaming output across chunk boundaries.
 - **AST Shell Policy Guard**: `tree-sitter-bash` with `virtual_cwd` tracking blocks destructive `rm`, `curl|sh`, `git push --force`/`reset --hard`, and custom `.blood.toml` rules.
-- **Explicit Linux Isolation**: `blood doctor` reports both `probed_tier` and actual `enforced_tier` (`SeccompOnly` via `seccompiler` BPF + `PR_SET_PDEATHSIG` for piped mode on Linux; `ProcessGroupOnly` with RAII `killpg` for PTY/non-Linux).
+- **Explicit Linux Isolation**: `blood doctor` and `blood run` separately report `probed_tier` and actual `enforced_tier` (`SeccompOnly` via `seccompiler` BPF + `PR_SET_PDEATHSIG` for piped mode on Linux; `ProcessGroupOnly` with RAII `killpg` for PTY/non-Linux). Seccomp installation errors are never silently discarded — strict isolation fails closed, and non-strict mode explicitly surfaces degraded status.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and private vulnerability reporting via GitHub Security Advisories.
 

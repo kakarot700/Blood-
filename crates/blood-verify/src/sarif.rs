@@ -511,11 +511,14 @@ const KNOWN_RULES: &[RuleMeta] = &[
 pub fn normalize_posix_path(path: &str) -> String {
     let replaced = path.replace('\\', "/");
     let mut s = replaced.as_str();
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    while let Some(rest) = s.strip_prefix('/') {
-        s = rest;
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
     }
     s.to_owned()
 }
@@ -777,5 +780,12 @@ mod tests {
             MAX_SARIF_RESULTS
         );
         Ok(())
+    }
+
+    #[test]
+    fn normalize_posix_path_iteratively_strips_dot_slash_and_leading_slashes() {
+        assert_eq!(normalize_posix_path("/././src/lib.rs"), "src/lib.rs");
+        assert_eq!(normalize_posix_path("./././foo/bar.rs"), "foo/bar.rs");
+        assert_eq!(normalize_posix_path("\\\\.\\/src\\main.rs"), "src/main.rs");
     }
 }

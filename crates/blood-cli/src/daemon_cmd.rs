@@ -410,11 +410,22 @@ pub fn execute_daemon_serve(
 }
 
 fn write_daemon_state_atomic(blood_home: &Path, state: &DaemonState) -> Result<()> {
+    use std::io::Write;
     let target = daemon_state_path(blood_home);
-    let tmp = blood_home.join(format!(".daemon.json.tmp-{}", state.pid));
     let rendered = serde_json::to_string_pretty(state)?;
-    fs::write(&tmp, rendered)?;
-    fs::rename(&tmp, &target)?;
+    let mut staged = tempfile::NamedTempFile::new_in(blood_home)
+        .with_context(|| format!("failed to create temp file in {}", blood_home.display()))?;
+    staged
+        .write_all(rendered.as_bytes())
+        .with_context(|| format!("failed to write daemon state for {}", target.display()))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync daemon state for {}", target.display()))?;
+    staged
+        .persist(&target)
+        .map_err(|e| e.error)
+        .with_context(|| format!("failed to persist daemon state to {}", target.display()))?;
     Ok(())
 }
 

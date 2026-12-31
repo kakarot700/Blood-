@@ -294,3 +294,164 @@ fn self_update_check_cli_against_local_http_server() -> Result<(), Box<dyn std::
     assert_eq!(parsed["sha256"], fake_sha);
     Ok(())
 }
+
+#[test]
+fn keyed_proof_bundle_verify_signature_formats_and_quiet_flags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+
+    // Initialize workspace & create a clean checkpoint
+    let init = run_blood_with_env(root, &["init"], &[], &[])?;
+    assert_eq!(init.status.code(), Some(ExitCode::OK));
+    fs::write(
+        root.join("lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )?;
+    let cp = run_blood_with_env(root, &["checkpoint", "-m", "add"], &[], &[])?;
+    assert_eq!(cp.status.code(), Some(ExitCode::OK));
+
+    // Export JSON proof bundle (auto-creates .blood/signing.key with 0o600 and signs it)
+    let proof_path = root.join("proof.json");
+    let proof_str = proof_path.to_str().ok_or("proof path")?;
+    let exp = run_blood_with_env(
+        root,
+        &[
+            "--json", "export", "--format", "json", "--output", proof_str,
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(exp.status.code(), Some(ExitCode::OK));
+    let exp_val: Value = serde_json::from_slice(&exp.stdout)?;
+    assert_eq!(exp_val["attestation_mode"], "keyed-verified");
+    assert!(root.join(".blood/signing.key").is_file());
+
+    // 1. Verify without --verify-signature reports `unkeyed` mode
+    let v_unkeyed =
+        run_blood_with_env(root, &["--json", "verify", "--proof", proof_str], &[], &[])?;
+    assert_eq!(v_unkeyed.status.code(), Some(ExitCode::OK));
+    let vu_val: Value = serde_json::from_slice(&v_unkeyed.stdout)?;
+    assert_eq!(vu_val["valid"], true);
+    assert_eq!(vu_val["attestation_mode"], "unkeyed");
+    assert_eq!(vu_val["signature_present"], true);
+
+    // 2. Verify with --verify-signature reports `keyed-verified`
+    let v_keyed = run_blood_with_env(
+        root,
+        &[
+            "--json",
+            "verify",
+            "--proof",
+            proof_str,
+            "--verify-signature",
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_keyed.status.code(), Some(ExitCode::OK));
+    let vk_val: Value = serde_json::from_slice(&v_keyed.stdout)?;
+    assert_eq!(vk_val["valid"], true);
+    assert_eq!(vk_val["attestation_mode"], "keyed-verified");
+    assert_eq!(vk_val["signature_verified"], true);
+
+    // 3. Wrong signing key fails with ExitCode::VERIFY_FAILED
+    let wrong_key_path = root.join("wrong.key");
+    fs::write(&wrong_key_path, format!("{}\n", "1".repeat(64)))?;
+    let v_wrong = run_blood_with_env(
+        root,
+        &[
+            "--json",
+            "verify",
+            "--proof",
+            proof_str,
+            "--verify-signature",
+            "--signing-key",
+            wrong_key_path.to_str().ok_or("wrong key path")?,
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_wrong.status.code(), Some(ExitCode::VERIFY_FAILED));
+    let vw_val: Value = serde_json::from_slice(&v_wrong.stdout)?;
+    assert_eq!(vw_val["valid"], false);
+    assert_eq!(vw_val["signature_verified"], false);
+
+    // 4. Unsupported --proof format (sarif/gitlab) returns ExitCode::USAGE
+    let v_sarif = run_blood_with_env(
+        root,
+        &["verify", "--proof", proof_str, "--format", "sarif"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_sarif.status.code(), Some(ExitCode::USAGE));
+
+    // 5. Concise and github formatters work for --proof
+    let v_concise = run_blood_with_env(
+        root,
+        &[
+            "verify",
+            "--proof",
+            proof_str,
+            "--verify-signature",
+            "--format",
+            "concise",
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_concise.status.code(), Some(ExitCode::OK));
+    assert!(String::from_utf8_lossy(&v_concise.stdout).contains("keyed-verified"));
+
+    let v_gh = run_blood_with_env(
+        root,
+        &[
+            "verify",
+            "--proof",
+            proof_str,
+            "--verify-signature",
+            "--format",
+            "github",
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_gh.status.code(), Some(ExitCode::OK));
+    assert!(String::from_utf8_lossy(&v_gh.stdout).starts_with("::notice "));
+
+    // 6. -qq suppresses stdout
+    let v_qq = run_blood_with_env(
+        root,
+        &["-qq", "verify", "--proof", proof_str, "--verify-signature"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_qq.status.code(), Some(ExitCode::OK));
+    assert!(v_qq.stdout.is_empty());
+
+    // 7. --output strips ANSI escapes even when --color always is passed
+    let out_file = root.join("proof_verify.txt");
+    let v_file = run_blood_with_env(
+        root,
+        &[
+            "--color",
+            "always",
+            "verify",
+            "--proof",
+            proof_str,
+            "--format",
+            "human",
+            "--output",
+            out_file.to_str().ok_or("out file")?,
+        ],
+        &[],
+        &[],
+    )?;
+    assert_eq!(v_file.status.code(), Some(ExitCode::OK));
+    let file_text = fs::read_to_string(&out_file)?;
+    assert!(
+        !file_text.contains('\x1b'),
+        "file output must not contain ANSI escapes"
+    );
+    Ok(())
+}

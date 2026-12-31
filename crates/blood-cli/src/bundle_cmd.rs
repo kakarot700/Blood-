@@ -129,9 +129,8 @@ pub fn execute_bundle_export(
         attestation_blake3,
     };
 
-    // Scan pretty-printed JSON with blood-verify's secret scanner before writing.
-    let pretty_json = serde_json::to_string_pretty(&payload)?;
-    let secret_findings = scan_all_lines_for_secrets("bundle.json", &pretty_json);
+    // Scan raw unescaped exchange headers/bodies and step metadata with blood-verify's secret scanner.
+    let secret_findings = scan_bundle_payload_for_secrets(&payload);
 
     if !secret_findings.is_empty() && !allow_secrets {
         return Ok(BundleExportOutput {
@@ -281,6 +280,98 @@ fn compute_payload_attestation(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+fn scan_bundle_payload_for_secrets(payload: &VcrBundlePayload) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    for (idx, step) in payload.steps.iter().enumerate() {
+        let label = format!("steps[{idx}]");
+        findings.extend(scan_all_lines_for_secrets(&label, &step.summary));
+        if let Some(meta) = step.metadata_json.as_deref() {
+            findings.extend(scan_all_lines_for_secrets(
+                &format!("{label}.metadata"),
+                meta,
+            ));
+        }
+    }
+
+    for (idx, ex) in payload.http_exchanges.iter().enumerate() {
+        let req_label = format!("http_exchanges[{idx}].request");
+        findings.extend(scan_all_lines_for_secrets(
+            &req_label,
+            &format!("{} {}", ex.key.host, ex.key.path),
+        ));
+        for (k, values) in &ex.key.normalized_headers {
+            for v in values {
+                findings.extend(scan_all_lines_for_secrets(
+                    &format!("{req_label}.header.{k}"),
+                    &format!("{k}: {v}"),
+                ));
+            }
+        }
+
+        let resp_label = format!("http_exchanges[{idx}].response");
+        for (k, v) in &ex.response_headers {
+            findings.extend(scan_all_lines_for_secrets(
+                &format!("{resp_label}.header.{k}"),
+                &format!("{k}: {v}"),
+            ));
+        }
+        if !ex.response_body.is_empty() {
+            let raw_body = String::from_utf8_lossy(&ex.response_body);
+            findings.extend(scan_all_lines_for_secrets(
+                &format!("{resp_label}.body"),
+                &raw_body,
+            ));
+        }
+    }
+
+    for (idx, ex) in payload.mcp_exchanges.iter().enumerate() {
+        let mut raw_strings = Vec::new();
+        if let Ok(req_val) = serde_json::to_value(&ex.request) {
+            collect_json_strings(&req_val, &mut raw_strings);
+        }
+        let joined_req = raw_strings.join("\n");
+        if !joined_req.is_empty() {
+            findings.extend(scan_all_lines_for_secrets(
+                &format!("mcp_exchanges[{idx}].request"),
+                &joined_req,
+            ));
+        }
+
+        raw_strings.clear();
+        if let Ok(resp_val) = serde_json::to_value(&ex.response) {
+            collect_json_strings(&resp_val, &mut raw_strings);
+        }
+        let joined_resp = raw_strings.join("\n");
+        if !joined_resp.is_empty() {
+            findings.extend(scan_all_lines_for_secrets(
+                &format!("mcp_exchanges[{idx}].response"),
+                &joined_resp,
+            ));
+        }
+    }
+
+    findings
+}
+
+fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                collect_json_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_all_lines_for_secrets(file_path: &str, content: &str) -> Vec<Finding> {
     let total_lines = content.lines().count();
     let lines: BTreeSet<usize> = (1..=total_lines).collect();
@@ -296,6 +387,84 @@ fn scan_all_lines_for_secrets(file_path: &str, content: &str) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_raw_unescaped_http_and_mcp_headers_and_bodies_for_secrets() {
+        let pem =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----";
+        let mut req_headers = std::collections::BTreeMap::new();
+        req_headers.insert(
+            "x-custom-auth".to_owned(),
+            vec!["ghp_aB3cD4eF5gH6iJ7kL8mN9pQ0rS1tU2vW3xY4".to_owned()],
+        );
+        let req_key = blood_proxy::VcrRequestKey {
+            method: "POST".to_owned(),
+            host: "api.example.com".to_owned(),
+            path: "/v1".to_owned(),
+            normalized_headers: req_headers,
+            body_hash: blood_core::BlobHash::hash_bytes(b"{}"),
+        };
+        let http_ex = blood_proxy::VcrExchange::new(
+            req_key,
+            200,
+            vec![("x-resp".to_owned(), "ok".to_owned())],
+            pem.as_bytes().to_vec(),
+            false,
+        );
+        let mcp_req = blood_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: Some(blood_mcp::JsonRpcId::Number(1)),
+            method: "tools/call".to_owned(),
+            params: Some(serde_json::json!({"pem": pem})),
+        };
+        let mcp_resp = blood_mcp::JsonRpcResponse::ok(
+            blood_mcp::JsonRpcId::Number(1),
+            serde_json::json!({"ok": true}),
+        );
+        let mcp_ex = blood_mcp::McpExchange {
+            method: "tools/call".to_owned(),
+            policy_target: "tools/call".to_owned(),
+            fingerprint: blood_core::BlobHash::hash_bytes(b"m1"),
+            request: mcp_req,
+            response: mcp_resp,
+            recorded_at_ms: 1,
+        };
+
+        let payload = VcrBundlePayload {
+            schema_version: BUNDLE_SCHEMA_VERSION.to_owned(),
+            exported_at_ms: 1,
+            session: Session {
+                id: blood_core::SessionId::generate(),
+                name: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                active_branch: blood_core::BranchId::generate(),
+                metadata_json: None,
+            },
+            steps: vec![],
+            http_exchanges: vec![http_ex],
+            mcp_exchanges: vec![mcp_ex],
+            attestation_blake3: String::new(),
+        };
+
+        let findings = scan_bundle_payload_for_secrets(&payload);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "secret.github_token"),
+            "expected GitHub token in raw HTTP header to be detected"
+        );
+        assert!(
+            findings.iter().any(
+                |f| f.rule_id == "secret.private_key" && f.file_path.contains("http_exchanges")
+            ),
+            "expected raw PEM private key in HTTP body to be detected"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "secret.private_key" && f.file_path.contains("mcp_exchanges")),
+            "expected raw PEM private key in MCP JSON string to be detected"
+        );
+    }
 
     #[test]
     fn decompress_bundle_bounded_rejects_zstd_bomb() -> Result<()> {

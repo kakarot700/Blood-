@@ -61,6 +61,10 @@ pub enum SelfCommand {
         #[arg(long, value_name = "TAG")]
         version: Option<String>,
 
+        /// Reinstall even if already running the target version.
+        #[arg(long)]
+        force: bool,
+
         /// Override the GitHub Releases base URL (useful for mirrors or offline tests).
         #[arg(long, value_name = "URL")]
         base_url: Option<String>,
@@ -279,6 +283,10 @@ pub enum McpCommand {
         /// Phantom Secret Vault binding reading `NAME` from parent env (`NAME@HOST[,HOST2...]`).
         #[arg(long = "secret-env", value_name = "NAME@HOST")]
         secret_envs: Vec<String>,
+
+        /// Bearer token required in `Authorization: Bearer <token>` (defaults to `BLOOD_MCP_AUTH_TOKEN` or auto-generated).
+        #[arg(long, value_name = "TOKEN")]
+        auth_token: Option<String>,
     },
 }
 
@@ -497,6 +505,14 @@ pub enum Command {
         /// Verify an exported `blood.proof.v1` JSON file's schema and BLAKE3 attestation hash.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["git_diff", "staged", "base", "head"])]
         proof: Option<PathBuf>,
+
+        /// Require and verify a keyed BLAKE3-256 MAC signature on the proof bundle.
+        #[arg(long, requires = "proof")]
+        verify_signature: bool,
+
+        /// Path to a 32-byte signing key file (or set `BLOOD_SIGNING_KEY`, or defaults to `.blood/signing.key`).
+        #[arg(long, value_name = "PATH", requires = "proof")]
+        signing_key: Option<PathBuf>,
     },
 
     /// Manage Git hooks (install/uninstall managed `pre-commit` hook running `blood verify --staged`).
@@ -651,6 +667,10 @@ pub enum Command {
         /// Also persist the proof bundle as a `proof_bundle` artifact in `.blood/`.
         #[arg(long)]
         save_artifact: bool,
+
+        /// Path to a 32-byte signing key file for keyed BLAKE3-256 attestation (defaults to `BLOOD_SIGNING_KEY` or `.blood/signing.key`).
+        #[arg(long, value_name = "PATH")]
+        signing_key: Option<PathBuf>,
     },
 
     /// Garbage-collect unreachable blobs in `.blood/objects/`.

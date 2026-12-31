@@ -46,6 +46,15 @@ impl RenderContext {
         Self { env, quiet, json }
     }
 
+    /// Returns a copy with ANSI color and OSC-8 hyperlinks disabled (for file outputs).
+    #[must_use]
+    pub fn without_tty_escapes(&self) -> Self {
+        let mut copy = self.clone();
+        copy.env.color = ColorMode::Off;
+        copy.env.osc8_hyperlinks = false;
+        copy
+    }
+
     /// Returns `true` when base16 ANSI colors should be emitted.
     #[must_use]
     pub const fn color_enabled(&self) -> bool {
@@ -114,8 +123,8 @@ impl RenderContext {
 }
 
 /// Sanitizes untrusted strings (such as repository file paths or commit/step summaries)
-/// by escaping ASCII control characters and C1 control bytes so terminal escape injection
-/// is impossible.
+/// by escaping ASCII control characters, C1 control bytes, and Unicode BiDi override/isolate
+/// characters (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`).
 #[must_use]
 pub fn escape_controls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -125,11 +134,35 @@ pub fn escape_controls(input: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push('\t'),
+            '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => out.push_str(&format!("\\u{{{:04x}}}", ch as u32)),
             c if c.is_control() => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
             c => out.push(c),
         }
     }
     out
+}
+
+/// Converts `file_path` into an absolute, RFC 3986 percent-encoded `file://` URL for OSC-8 hyperlinks.
+#[must_use]
+pub fn format_file_hyperlink_url(file_path: &str) -> String {
+    let raw_path = std::path::Path::new(file_path);
+    let abs = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(raw_path))
+            .unwrap_or_else(|_| raw_path.to_path_buf())
+    };
+    let posix = abs.to_string_lossy().replace('\\', "/");
+    let encoded = blood_verify::percent_encode_uri_path(&posix);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
 }
 
 /// Writes `text` to stdout, gracefully swallowing `io::ErrorKind::BrokenPipe`
@@ -293,7 +326,8 @@ fn append_grouped_human_findings(out: &mut String, findings: &[Finding], ctx: &R
     }
 
     for (file_path, items) in by_file {
-        let loc = ctx.hyperlink(&format!("file://{file_path}"), file_path);
+        let url = format_file_hyperlink_url(file_path);
+        let loc = ctx.hyperlink(&url, file_path);
         out.push_str(&format!("\n{}\n", ctx.bold(&loc)));
         for f in items {
             let sev_badge = match f.severity {
@@ -566,14 +600,15 @@ pub fn format_gc(report: &GcReport, _ctx: &RenderContext) -> String {
     )
 }
 
-/// Renders `blood verify --proof <PATH>` output.
+/// Renders `blood verify --proof <PATH>` output in human-readable format.
 #[must_use]
 pub fn format_verify_proof(res: &ProofVerifyOutput, ctx: &RenderContext) -> String {
     if res.valid {
         format!(
-            "Proof {} ({}, schema={}, report_passed={}, attestation={})\n",
+            "Proof {} ({}, mode={}, schema={}, report_passed={}, attestation={})\n",
             ctx.green("VALID"),
             escape_controls(&res.proof_path),
+            res.attestation_mode.as_str(),
             res.schema_version.as_deref().unwrap_or("unknown"),
             res.report_passed
                 .map(|b| b.to_string())
@@ -582,11 +617,53 @@ pub fn format_verify_proof(res: &ProofVerifyOutput, ctx: &RenderContext) -> Stri
         )
     } else {
         format!(
-            "Proof {} ({}): {}\n",
+            "Proof {} ({}, mode={}): {}\n",
             ctx.red("INVALID"),
             escape_controls(&res.proof_path),
+            res.attestation_mode.as_str(),
             escape_controls(res.reason.as_deref().unwrap_or("verification failed")),
         )
+    }
+}
+
+/// Renders `blood verify --proof <PATH>` output in concise single-line format.
+#[must_use]
+pub fn format_verify_proof_concise(res: &ProofVerifyOutput) -> String {
+    if res.valid {
+        format!(
+            "{}: ok ({}, report_passed={})\n",
+            escape_controls(&res.proof_path),
+            res.attestation_mode.as_str(),
+            res.report_passed
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+        )
+    } else {
+        format!(
+            "{}: invalid ({}): {}\n",
+            escape_controls(&res.proof_path),
+            res.attestation_mode.as_str(),
+            escape_controls(res.reason.as_deref().unwrap_or("verification failed")),
+        )
+    }
+}
+
+/// Renders `blood verify --proof <PATH>` output as a GitHub Actions workflow annotation.
+#[must_use]
+pub fn format_verify_proof_github(res: &ProofVerifyOutput) -> String {
+    let file_prop = blood_verify::escape_github_property(&res.proof_path);
+    let mode = res.attestation_mode.as_str();
+    if res.valid {
+        let msg = blood_verify::escape_github_message(&format!(
+            "Proof bundle valid (mode={mode}, attestation={})",
+            res.attestation_hash.as_deref().unwrap_or("none")
+        ));
+        format!("::notice title=blood (proof),file={file_prop}::{msg}\n")
+    } else {
+        let msg = blood_verify::escape_github_message(
+            res.reason.as_deref().unwrap_or("proof verification failed"),
+        );
+        format!("::error title=blood (proof),file={file_prop}::{msg}\n")
     }
 }
 
@@ -788,14 +865,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escape_controls_neutralizes_ansi_and_control_bytes() {
-        let hostile = "src/\x1b[31mevil\r\n\x07file.rs";
+    fn escape_controls_neutralizes_ansi_bidi_and_control_bytes() {
+        let hostile = "src/\x1b[31mevil\r\n\x07\u{202E}\u{2066}\u{061C}file.rs";
         let safe = escape_controls(hostile);
         assert!(!safe.contains('\x1b'));
         assert!(!safe.contains('\r'));
         assert!(!safe.contains('\n'));
         assert!(!safe.contains('\x07'));
+        assert!(!safe.contains('\u{202E}'));
+        assert!(!safe.contains('\u{2066}'));
+        assert!(!safe.contains('\u{061C}'));
         assert!(safe.contains("\\x1b"));
+        assert!(safe.contains("\\u{202e}"));
         assert!(safe.contains("file.rs"));
+    }
+
+    #[test]
+    fn format_file_hyperlink_url_emits_absolute_percent_encoded_file_uri() {
+        let url = format_file_hyperlink_url("src/my file #1.rs");
+        assert!(url.starts_with("file:///"));
+        assert!(url.ends_with("/src/my%20file%20%231.rs"));
     }
 }

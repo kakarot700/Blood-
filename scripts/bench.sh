@@ -101,6 +101,22 @@ EOF
 
   "$BIN" init --name bench >/dev/null
   BASE_STEP="$("$BIN" --json status | sed -n 's/.*"id": *"\(step_[^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "${BASE_STEP}" ]; then
+    echo "error: failed to determine base step ID from blood status" >&2
+    exit 1
+  fi
+
+  RUNS="${BLOOD_BENCH_RUNS:-5}"
+  case "${RUNS}" in
+    ''|*[!0-9]*)
+      echo "error: BLOOD_BENCH_RUNS must be a positive integer (got '${RUNS}')" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${RUNS}" -le 0 ]; then
+    echo "error: BLOOD_BENCH_RUNS must be > 0 (got '${RUNS}')" >&2
+    exit 1
+  fi
 
   echo "Benchmarking: $BIN ($("$BIN" --version))"
   echo "Fixture: 4 languages (Rust, TypeScript, Python, Go)"
@@ -108,14 +124,20 @@ EOF
 
   if command -v hyperfine >/dev/null 2>&1; then
     hyperfine --warmup 2 --runs 10 \
-      -n "blood verify --git-diff" "'$BIN' verify --git-diff" \
-      -n "blood checkpoint" "'$BIN' checkpoint -m bench-step" \
+      -n "blood verify --git-diff" "'$BIN' verify --git-diff"
+    hyperfine --warmup 2 --runs 10 \
+      --prepare "printf '\n// bench mutation %s\n' \"\$(date +%s%N 2>/dev/null || date +%s)\" >> src/lib.rs" \
+      -n "blood checkpoint" "'$BIN' checkpoint -m bench-step"
+    hyperfine --warmup 2 --runs 10 \
+      --prepare "printf '\n// rewind mutation %s\n' \"\$(date +%s%N 2>/dev/null || date +%s)\" >> src/lib.rs" \
       -n "blood rewind" "'$BIN' rewind '$BASE_STEP' --force"
   else
-    RUNS="${BLOOD_BENCH_RUNS:-5}"
     now_ms() {
-      if date +%s%3N 2>/dev/null | grep -Eq '^[0-9]{13,}$'; then
-        date +%s%3N
+      ts="$(date +%s%3N 2>/dev/null || true)"
+      if printf '%s\n' "$ts" | grep -Eq '^[0-9]{13,}$'; then
+        printf '%s\n' "$ts"
+      elif command -v perl >/dev/null 2>&1; then
+        perl -MTime::HiRes=time -e 'printf "%.0f\n", time()*1000'
       else
         echo "$(($(date +%s) * 1000))"
       fi
@@ -123,21 +145,26 @@ EOF
 
     bench_cmd() {
       label="$1"
-      shift
-      start="$(now_ms)"
+      mutate="$2"
+      shift 2
+      total_ms=0
       i=0
       while [ "$i" -lt "$RUNS" ]; do
+        if [ "$mutate" = "1" ]; then
+          printf '\n// bench mutation %d\n' "$i" >> src/lib.rs
+        fi
+        start="$(now_ms)"
         "$@" >/dev/null
+        end="$(now_ms)"
+        total_ms=$((total_ms + end - start))
         i=$((i + 1))
       done
-      end="$(now_ms)"
-      elapsed=$((end - start))
-      avg=$((elapsed / RUNS))
-      printf "%-26s %d runs  total=%dms  avg=%dms\n" "$label" "$RUNS" "$elapsed" "$avg"
+      avg=$((total_ms / RUNS))
+      printf "%-26s %d runs  total=%dms  avg=%dms\n" "$label" "$RUNS" "$total_ms" "$avg"
     }
 
-    bench_cmd "blood verify --git-diff" "$BIN" verify --git-diff
-    bench_cmd "blood checkpoint" "$BIN" checkpoint -m bench-step
-    bench_cmd "blood rewind" "$BIN" rewind "$BASE_STEP" --force
+    bench_cmd "blood verify --git-diff" 0 "$BIN" verify --git-diff
+    bench_cmd "blood checkpoint" 1 "$BIN" checkpoint -m bench-step
+    bench_cmd "blood rewind" 1 "$BIN" rewind "$BASE_STEP" --force
   fi
 )

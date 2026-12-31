@@ -309,6 +309,7 @@ async fn mock_mcp_http_handler(
 
 async fn post_mcp_http(
     addr: SocketAddr,
+    auth_token: &str,
     req: &JsonRpcRequest,
     accept: &str,
     session_id: &str,
@@ -326,6 +327,7 @@ async fn post_mcp_http(
         .method(Method::POST)
         .uri("/mcp")
         .header(HOST, addr.to_string())
+        .header("authorization", format!("Bearer {auth_token}"))
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, accept)
         .header(MCP_SESSION_ID_HEADER, session_id)
@@ -373,6 +375,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
         store: Some(Arc::clone(&store)),
         vault: None,
         upstream_tls_roots: None,
+        auth_token: None,
     })
     .await?;
 
@@ -380,6 +383,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
     let req_json = JsonRpcRequest::new(JsonRpcId::Number(1), "tools/list", None);
     let (st1, sid1, ct1, body1) = post_mcp_http(
         record_proxy.addr(),
+        record_proxy.auth_token(),
         &req_json,
         "application/json",
         "sess-alpha",
@@ -398,6 +402,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
     );
     let (st2, sid2, ct2, body2) = post_mcp_http(
         record_proxy.addr(),
+        record_proxy.auth_token(),
         &req_sse,
         "text/event-stream",
         "sess-alpha",
@@ -431,11 +436,13 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
         store: None,
         vault: None,
         upstream_tls_roots: None,
+        auth_token: None,
     })
     .await?;
 
     let (rst1, rsid1, rct1, rbody1) = post_mcp_http(
         replay_proxy.addr(),
+        replay_proxy.auth_token(),
         &req_json,
         "application/json",
         "sess-alpha",
@@ -448,6 +455,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
 
     let (rst2, rsid2, rct2, rbody2) = post_mcp_http(
         replay_proxy.addr(),
+        replay_proxy.auth_token(),
         &req_sse,
         "text/event-stream",
         "sess-alpha",
@@ -462,6 +470,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
     let req_miss = JsonRpcRequest::new(JsonRpcId::Number(3), "resources/list", None);
     let (mst, _, _, mbody) = post_mcp_http(
         replay_proxy.addr(),
+        replay_proxy.auth_token(),
         &req_miss,
         "application/json",
         "sess-alpha",

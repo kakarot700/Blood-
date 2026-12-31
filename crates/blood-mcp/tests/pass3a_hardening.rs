@@ -300,6 +300,7 @@ async fn http_mcp_streams_get_and_post_sse_decompresses_gzip_and_injects_vault()
         .method(Method::GET)
         .uri("/mcp")
         .header("host", proxy.addr().to_string())
+        .header(AUTHORIZATION, format!("Bearer {}", proxy.auth_token()))
         .body(Full::new(Bytes::new()))
         .map_err(|e| McpError::Http(e.to_string()))?;
     let mut get_resp = sender
@@ -329,6 +330,7 @@ async fn http_mcp_streams_get_and_post_sse_decompresses_gzip_and_injects_vault()
         .method(Method::POST)
         .uri("/mcp")
         .header("host", proxy.addr().to_string())
+        .header(AUTHORIZATION, format!("Bearer {}", proxy.auth_token()))
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(
             br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}"#,
@@ -363,6 +365,7 @@ async fn http_mcp_streams_get_and_post_sse_decompresses_gzip_and_injects_vault()
         upstream_url: Some(format!("http://{upstream_addr}/mcp-gzip")),
         vcr_mode: VcrMode::Passthrough,
         vault: Some(Arc::clone(&vault_arc)),
+        auth_token: Some(phantom.clone()),
         ..HttpMcpProxyConfig::default()
     })
     .await?;

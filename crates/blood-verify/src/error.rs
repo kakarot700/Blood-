@@ -32,6 +32,10 @@ pub enum VerifyError {
     /// Invalid or unresolvable step range for verification.
     #[error("invalid verification range: {0}")]
     InvalidRange(String),
+
+    /// Signing key loading, parsing, or generation error.
+    #[error("signing key error: {0}")]
+    SigningKey(String),
 }
 
 /// Convenience result alias using [`VerifyError`].

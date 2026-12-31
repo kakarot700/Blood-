@@ -21,8 +21,11 @@ use crate::protocol::{
 use blood_core::{BloodError, StepId, StepKind};
 use blood_store::{BloodStore, RewindMode};
 use blood_verify::{
-    Analyzer, collect_git_diff, resolve_git_root, resolve_step_range, validate_git_range,
+    Analyzer, FileDiff, collect_git_diff, collect_step_diffs, resolve_git_root, resolve_step_range,
+    validate_git_range,
 };
+use ignore::gitignore::GitignoreBuilder;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -115,7 +118,17 @@ impl BloodMcpServer {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Some(response) = self.handle_raw_line(trimmed) {
+                    let server = self.clone();
+                    let owned_line = trimmed.to_owned();
+                    let response =
+                        tokio::task::spawn_blocking(move || server.handle_raw_line(&owned_line))
+                            .await
+                            .map_err(|e| {
+                                crate::error::McpError::Http(format!(
+                                    "MCP worker task panicked: {e}"
+                                ))
+                            })?;
+                    if let Some(response) = response {
                         let mut encoded = serde_json::to_string(&response)?;
                         encoded.push('\n');
                         writer.write_all(encoded.as_bytes()).await?;
@@ -271,12 +284,13 @@ impl BloodMcpServer {
                     ));
                 }
             };
-            let diffs = match collect_git_diff(&repo_root, git_range, staged) {
+            let raw_diffs = match collect_git_diff(&repo_root, git_range, staged) {
                 Ok(d) => d,
                 Err(err) => {
                     return mcp_error_result(&format!("Failed to collect git diff: {err}"));
                 }
             };
+            let diffs = filter_diffs_with_blood_toml(&repo_root, raw_diffs);
             let analyzer = Analyzer::new();
             let report = match analyzer.analyze_diffs(&diffs, strict) {
                 Ok(r) => r,
@@ -313,13 +327,15 @@ impl BloodMcpServer {
                     return mcp_error_result(&format!("Failed to resolve step range: {err}"));
                 }
             };
+        let raw_diffs = match collect_step_diffs(&store, resolved_base.as_ref(), &resolved_head) {
+            Ok(d) => d,
+            Err(err) => {
+                return mcp_error_result(&format!("Failed to collect step diffs: {err}"));
+            }
+        };
+        let diffs = filter_diffs_with_blood_toml(&root, raw_diffs);
         let analyzer = Analyzer::new();
-        let report = match analyzer.analyze_store_range(
-            &store,
-            resolved_base.as_ref(),
-            &resolved_head,
-            strict,
-        ) {
+        let report = match analyzer.analyze_diffs(&diffs, strict) {
             Ok(r) => r,
             Err(err) => return mcp_error_result(&format!("Verification failed: {err}")),
         };
@@ -563,6 +579,49 @@ fn mcp_error_result(message: &str) -> Value {
         ],
         "isError": true
     })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BloodTomlWorkspaceIgnore {
+    #[serde(default)]
+    workspace: BloodTomlWorkspaceSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BloodTomlWorkspaceSection {
+    #[serde(default)]
+    ignore_patterns: Vec<String>,
+}
+
+fn load_blood_toml_ignore_patterns(root: &Path) -> Vec<String> {
+    let toml_path = root.join(".blood.toml");
+    let Ok(raw) = std::fs::read_to_string(toml_path) else {
+        return Vec::new();
+    };
+    toml::from_str::<BloodTomlWorkspaceIgnore>(&raw)
+        .map(|cfg| cfg.workspace.ignore_patterns)
+        .unwrap_or_default()
+}
+
+fn filter_diffs_with_blood_toml(root: &Path, diffs: Vec<FileDiff>) -> Vec<FileDiff> {
+    let patterns = load_blood_toml_ignore_patterns(root);
+    if patterns.is_empty() {
+        return diffs;
+    }
+    let mut builder = GitignoreBuilder::new(root);
+    for pat in &patterns {
+        let _ = builder.add_line(None, pat);
+    }
+    let Ok(matcher) = builder.build() else {
+        return diffs;
+    };
+    diffs
+        .into_iter()
+        .filter(|diff| {
+            let rel = Path::new(&diff.path);
+            !matcher.matched_path_or_any_parents(rel, false).is_ignore()
+        })
+        .collect()
 }
 
 /// Convenience helper to run the native MCP server on `workspace_root` using stdio streams.
@@ -822,6 +881,42 @@ mod tests {
         assert_eq!(first.error.as_ref().map(|e| e.code), Some(-32600));
         let second: JsonRpcResponse = serde_json::from_str(lines[1])?;
         assert!(second.error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn blood_verify_honors_blood_toml_ignore_patterns()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(
+            root.join(".blood.toml"),
+            "[workspace]\nignore_patterns = [\"ignored_dir/\"]\n",
+        )?;
+        fs::create_dir_all(root.join("ignored_dir"))?;
+        fs::write(root.join("app.rs"), "pub fn ok() -> i32 { 1 }\n")?;
+        let mut store = BloodStore::init(root, Some("ignore-test"))?;
+        fs::write(
+            root.join("ignored_dir").join("bad.rs"),
+            "#[test]\n#[ignore]\nfn skipped() { assert!(true); }\n",
+        )?;
+        store.snapshot_working_tree("add ignored bad test", StepKind::Checkpoint, None)?;
+
+        let server = BloodMcpServer::new(BloodMcpServerConfig::new(root));
+        let resp = call(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "blood_verify", "arguments": {} }
+            }),
+        )
+        .ok_or("expected response")?;
+        let res = resp.result.ok_or("expected result")?;
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["passed"], true);
+        assert_eq!(res["structuredContent"]["findings"], json!([]));
         Ok(())
     }
 }
