@@ -288,6 +288,7 @@ fn run(cli: Cli) -> Result<i32> {
             max_repeats,
             timeout_secs,
             piped,
+            pty,
             no_proxy,
             no_shims,
             command,
@@ -303,6 +304,7 @@ fn run(cli: Cli) -> Result<i32> {
                     max_repeats,
                     timeout_secs,
                     piped,
+                    pty,
                     no_proxy,
                     no_shims,
                     json_output: json,
@@ -320,6 +322,7 @@ fn run(cli: Cli) -> Result<i32> {
             target,
             timeout_secs,
             piped,
+            pty,
             command,
         } => {
             let res = exec_cmd::execute_replay(
@@ -328,6 +331,7 @@ fn run(cli: Cli) -> Result<i32> {
                     target,
                     timeout_secs,
                     piped,
+                    pty,
                     command,
                 },
             )?;
@@ -408,7 +412,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Show { step_id } => {
             let store = BloodStore::open(&root)?;
-            let id = StepId::new(step_id)?;
+            let id = store.resolve_step_ref(&step_id)?;
             let details = store.show(&id)?;
             output::emit(&rctx, &details, output::format_show)?;
             Ok(ExitCode::OK)
@@ -438,7 +442,7 @@ fn run(cli: Cli) -> Result<i32> {
         } => {
             let mut store = BloodStore::open(&root)?;
             let _ = config::load_and_apply_config(&root, &mut store)?;
-            let id = StepId::new(step_id)?;
+            let id = store.resolve_step_ref(&step_id)?;
             let mode = if stash {
                 RewindMode::Stash
             } else if force {
@@ -474,6 +478,7 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(ExitCode::OK)
         }
         Command::Verify {
+            proof_file,
             base,
             head,
             git_diff,
@@ -485,6 +490,7 @@ fn run(cli: Cli) -> Result<i32> {
             verify_signature,
             signing_key,
         } => {
+            let proof = proof.or(proof_file);
             let effective = verify_cmd::effective_verify_format(format, json, &rctx.env);
             let render_ctx = if output_path.is_some() {
                 rctx.without_tty_escapes()

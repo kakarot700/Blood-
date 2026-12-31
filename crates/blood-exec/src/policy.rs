@@ -978,14 +978,15 @@ impl CommandPolicyGuard {
             search_paths.push(".");
         }
 
-        let mut any_outside = false;
+        let mut any_outside_or_protected = false;
         for path in &search_paths {
             let (resolved, trusted) = state.cwd.resolve_checked(path);
             if !trusted
                 || !is_within_workspace(&resolved, &self.workspace_root)
                 || resolved == self.workspace_root
+                || is_protected_workspace_path(&resolved, &self.workspace_root)
             {
-                any_outside = true;
+                any_outside_or_protected = true;
             }
         }
 
@@ -993,13 +994,13 @@ impl CommandPolicyGuard {
             let a = args[idx].as_str();
             if a == "-delete" {
                 if self.config.block_destructive_rm
-                    && any_outside
+                    && any_outside_or_protected
                     && !self.matches_custom_allow(raw_cmd, Some("destructive_rm"))
                 {
                     return Some(PolicyDecision::Deny {
                         rule: "destructive_rm".to_owned(),
                         reason: format!(
-                            "`find -delete` targeting '{}' outside or at workspace root '{}' is blocked",
+                            "`find -delete` targeting '{}' outside, at workspace root, or in a protected directory of '{}' is blocked",
                             search_paths.join(", "),
                             self.workspace_root.display()
                         ),
@@ -1085,6 +1086,19 @@ impl CommandPolicyGuard {
 
         for target in targets {
             let (resolved, trusted) = cwd.resolve_checked(target);
+            if is_protected_workspace_path(&resolved, &self.workspace_root) {
+                return Some(PolicyDecision::Deny {
+                    rule: "destructive_rm".to_owned(),
+                    reason: format!(
+                        "rm target '{}' resolves to protected path '{}' inside workspace '{}'",
+                        target,
+                        resolved.display(),
+                        self.workspace_root.display()
+                    ),
+                    command: raw_cmd.to_owned(),
+                    resolved_cwd: cwd.current.clone(),
+                });
+            }
             let escapes_workspace =
                 !trusted || !is_within_workspace(&resolved, &self.workspace_root);
             let deletes_workspace_root = resolved == self.workspace_root;
@@ -1262,7 +1276,7 @@ impl CommandPolicyGuard {
 
         if base_cmd == "chmod" {
             let mut recursive = false;
-            let mut permissive_mode = false;
+            let mut mode_arg: Option<&str> = None;
             let mut end_of_flags = false;
             let mut targets = Vec::new();
             for arg in args {
@@ -1270,43 +1284,60 @@ impl CommandPolicyGuard {
                     end_of_flags = true;
                     continue;
                 }
-                if !end_of_flags && arg == "--recursive" {
-                    recursive = true;
-                } else if !end_of_flags
-                    && arg.starts_with('-')
-                    && !arg.starts_with("--")
-                    && arg.len() > 1
-                {
-                    if arg[1..].contains('R') {
+                if !end_of_flags && mode_arg.is_none() {
+                    if arg == "--recursive" {
                         recursive = true;
+                        continue;
                     }
-                    continue;
-                } else if !end_of_flags && arg.starts_with('-') {
-                    continue;
-                } else if !permissive_mode
-                    && (arg == "777" || arg == "0777" || arg == "a+rwx" || arg == "ugo+rwx")
-                {
-                    permissive_mode = true;
+                    if is_chmod_hyphen_symbolic_mode(arg) {
+                        mode_arg = Some(arg.as_str());
+                        continue;
+                    }
+                    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                        if arg[1..].contains('R') {
+                            recursive = true;
+                        }
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        continue;
+                    }
+                    mode_arg = Some(arg.as_str());
+                } else if mode_arg.is_none() {
+                    mode_arg = Some(arg.as_str());
                 } else {
                     targets.push(arg.as_str());
                 }
             }
-            if permissive_mode {
-                for target in targets {
-                    let (resolved, trusted) = cwd.resolve_checked(target);
-                    if !trusted
-                        || resolved == Path::new("/")
-                        || (recursive && !is_within_workspace(&resolved, &self.workspace_root))
-                    {
-                        return Some(PolicyDecision::Deny {
-                            rule: "permission_hazard".to_owned(),
-                            reason: format!(
-                                "broad chmod 777 targeting '{}' outside workspace is blocked",
-                                resolved.display()
-                            ),
-                            command: raw_cmd.to_owned(),
-                            resolved_cwd: cwd.current.clone(),
-                        });
+            if let Some(mode) = mode_arg {
+                if recursive && is_lockout_chmod_mode(mode) {
+                    return Some(PolicyDecision::Deny {
+                        rule: "permission_hazard".to_owned(),
+                        reason: format!(
+                            "recursive chmod lockout mode '{}' is blocked (would strip access permissions)",
+                            mode
+                        ),
+                        command: raw_cmd.to_owned(),
+                        resolved_cwd: cwd.current.clone(),
+                    });
+                }
+                if matches!(mode, "777" | "0777" | "a+rwx" | "ugo+rwx") {
+                    for target in targets {
+                        let (resolved, trusted) = cwd.resolve_checked(target);
+                        if !trusted
+                            || resolved == Path::new("/")
+                            || (recursive && !is_within_workspace(&resolved, &self.workspace_root))
+                        {
+                            return Some(PolicyDecision::Deny {
+                                rule: "permission_hazard".to_owned(),
+                                reason: format!(
+                                    "broad chmod 777 targeting '{}' outside workspace is blocked",
+                                    resolved.display()
+                                ),
+                                command: raw_cmd.to_owned(),
+                                resolved_cwd: cwd.current.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -1549,6 +1580,98 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 fn is_within_workspace(path: &Path, workspace_root: &Path) -> bool {
     path.starts_with(workspace_root)
+}
+
+/// Returns `true` if `resolved` targets `.git` or `.blood` (or any subpath within them)
+/// inside `workspace_root`.
+fn is_protected_workspace_path(resolved: &Path, workspace_root: &Path) -> bool {
+    resolved.starts_with(workspace_root.join(".git"))
+        || resolved.starts_with(workspace_root.join(".blood"))
+}
+
+/// Returns `true` if `arg` is a leading-hyphen symbolic `chmod` mode such as `-rwx` or `-rx`
+/// (as opposed to `chmod` option flags like `-R`, `-f`, `-v`, `-c`).
+fn is_chmod_hyphen_symbolic_mode(arg: &str) -> bool {
+    arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 1
+        && arg[1..]
+            .chars()
+            .all(|c| matches!(c, 'r' | 'w' | 'x' | 'X' | 's' | 't'))
+}
+
+/// Returns `true` if a `chmod` mode strips all owner/all permissions (e.g. `000`, `0000`,
+/// `a-rwx`, `ugo-rwx`, `-rwx`, `=`, `a=`, `ugo=`, `u-rwx,g-rwx,o-rwx`).
+fn is_lockout_chmod_mode(mode: &str) -> bool {
+    if !mode.is_empty()
+        && mode.len() <= 4
+        && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && mode.bytes().all(|b| b == b'0')
+    {
+        return true;
+    }
+
+    let mut owner_removed_r = false;
+    let mut owner_removed_w = false;
+    let mut owner_removed_x = false;
+
+    for clause in mode.split(',') {
+        let trimmed = clause.trim();
+        let Some(op_idx) = trimmed.find(['+', '-', '=']) else {
+            continue;
+        };
+        let who = &trimmed[..op_idx];
+        if !who.chars().all(|c| matches!(c, 'u' | 'g' | 'o' | 'a')) {
+            continue;
+        }
+        let affects_owner = who.is_empty() || who.contains('a') || who.contains('u');
+        if !affects_owner {
+            continue;
+        }
+        let rest = &trimmed[op_idx..];
+        let mut chars = rest.chars().peekable();
+        while let Some(op) = chars.next() {
+            if !matches!(op, '+' | '-' | '=') {
+                break;
+            }
+            let mut perms = String::new();
+            while let Some(&ch) = chars.peek() {
+                if matches!(ch, '+' | '-' | '=') {
+                    break;
+                }
+                perms.push(ch);
+                chars.next();
+            }
+            match op {
+                '=' if perms.is_empty() => return true,
+                '-' => {
+                    if perms.contains('r') {
+                        owner_removed_r = true;
+                    }
+                    if perms.contains('w') {
+                        owner_removed_w = true;
+                    }
+                    if perms.contains('x') {
+                        owner_removed_x = true;
+                    }
+                }
+                '+' => {
+                    if perms.contains('r') {
+                        owner_removed_r = false;
+                    }
+                    if perms.contains('w') {
+                        owner_removed_w = false;
+                    }
+                    if perms.contains('x') {
+                        owner_removed_x = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    owner_removed_r && owner_removed_w && owner_removed_x
 }
 
 fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
