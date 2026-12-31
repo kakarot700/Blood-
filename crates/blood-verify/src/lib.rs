@@ -2,6 +2,7 @@
 //! and `blood.proof.v1` canonical JSON + Markdown PR Proof Bundle generator.
 
 pub mod analyzer;
+pub mod ci_render;
 pub mod diff;
 pub mod error;
 pub mod git_diff;
@@ -10,6 +11,11 @@ pub mod sarif;
 pub mod secrets;
 
 pub use analyzer::{Analyzer, Finding, Language, Severity, VerifyReport};
+pub use ci_render::{
+    escape_github_message, escape_github_property, relativize_to_project_dir,
+    render_github_annotation_line, render_github_annotations, render_github_step_summary,
+    render_gitlab_code_quality,
+};
 pub use diff::{
     ChangedLines, DiffHunk, FileDiff, collect_step_diffs, compute_changed_lines, resolve_step_range,
 };

@@ -10,6 +10,7 @@ use crate::env_detect::{ColorMode, EnvContext};
 use crate::exec_cmd::{ReplayOutput, RunOutput};
 use crate::hook_cmd::HookOutput;
 use crate::mcp_cmd::McpHttpSummary;
+use crate::self_update_cmd::SelfUpdateOutput;
 use crate::setup_cmd::SetupOutput;
 use crate::skill_cmd::SkillInstallOutput;
 use crate::verify_cmd::{GitVerifyOutput, ProofVerifyOutput, VerifyOutput};
@@ -17,7 +18,9 @@ use anyhow::Result;
 use blood_core::{Branch, FileChange, LineProvenance, Step};
 use blood_exec::{IsolationCapabilities, IsolationTier};
 use blood_store::{DoctorReport, GcReport, RewindResult, StepDetails, WorkspaceStatus};
+use blood_verify::{Finding, Severity, VerifyReport};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 const ANSI_RESET: &str = "\x1b[0m";
@@ -258,7 +261,70 @@ pub fn format_replay(res: &ReplayOutput, ctx: &RenderContext) -> String {
     out
 }
 
-/// Renders `blood verify` output.
+/// Renders `blood verify` findings in compact machine/agent-friendly format:
+/// `file:line:col: severity[rule] msg` with zero ANSI and zero banners.
+#[must_use]
+pub fn format_verify_concise(report: &VerifyReport) -> String {
+    if report.findings.is_empty() {
+        return format!("ok ({} file(s), 0 findings)\n", report.files_analyzed);
+    }
+    let mut out = String::new();
+    for f in &report.findings {
+        let line = f.start_line.max(1);
+        out.push_str(&format!(
+            "{}:{}:1: {}[{}] {}\n",
+            escape_controls(&f.file_path),
+            line,
+            f.severity.as_str(),
+            escape_controls(&f.rule_id),
+            escape_controls(&f.rationale),
+        ));
+    }
+    out
+}
+
+fn append_grouped_human_findings(out: &mut String, findings: &[Finding], ctx: &RenderContext) {
+    let mut by_file: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
+    for finding in findings {
+        by_file
+            .entry(finding.file_path.as_str())
+            .or_default()
+            .push(finding);
+    }
+
+    for (file_path, items) in by_file {
+        let loc = ctx.hyperlink(&format!("file://{file_path}"), file_path);
+        out.push_str(&format!("\n{}\n", ctx.bold(&loc)));
+        for f in items {
+            let sev_badge = match f.severity {
+                Severity::Critical | Severity::High => ctx.red(f.severity.as_str()),
+                Severity::Medium => ctx.yellow(f.severity.as_str()),
+                Severity::Low => ctx.cyan(f.severity.as_str()),
+            };
+            let line_span = if f.start_line == f.end_line {
+                format!("L{}", f.start_line.max(1))
+            } else {
+                format!("L{}-{}", f.start_line.max(1), f.end_line.max(f.start_line))
+            };
+            out.push_str(&format!(
+                "  {:<8} [{}] {:<26} {}\n",
+                line_span,
+                sev_badge,
+                escape_controls(&f.rule_id),
+                escape_controls(&f.rationale),
+            ));
+        }
+    }
+
+    if !findings.is_empty() {
+        out.push_str(&format!(
+            "\n{}\n",
+            ctx.dim("Hint: fix the reported issue(s) or run `blood rewind <step_id> --stash` to restore a clean checkpoint.")
+        ));
+    }
+}
+
+/// Renders `blood verify` output (grouped Base16 human format with OSC-8 hyperlinks).
 #[must_use]
 pub fn format_verify(res: &VerifyOutput, ctx: &RenderContext) -> String {
     let status = if res.report.passed {
@@ -278,22 +344,11 @@ pub fn format_verify(res: &VerifyOutput, ctx: &RenderContext) -> String {
             "Warning: working tree has uncommitted edits not yet snapshotted (run `blood checkpoint` to include them).\n",
         ));
     }
-    for f in &res.report.findings {
-        let loc = ctx.hyperlink(&format!("file://{}", f.file_path), &f.file_path);
-        out.push_str(&format!(
-            "  [{:8}] {}  {}:{}-{}  {}\n",
-            f.severity.as_str(),
-            f.rule_id,
-            loc,
-            f.start_line,
-            f.end_line,
-            escape_controls(&f.rationale)
-        ));
-    }
+    append_grouped_human_findings(&mut out, &res.report.findings, ctx);
     out
 }
 
-/// Renders zero-init `blood verify --git-diff` / `--staged` output.
+/// Renders zero-init `blood verify --git-diff` / `--staged` output (grouped Base16 human format).
 #[must_use]
 pub fn format_verify_git(res: &GitVerifyOutput, ctx: &RenderContext) -> String {
     let status = if res.report.passed {
@@ -311,18 +366,7 @@ pub fn format_verify_git(res: &GitVerifyOutput, ctx: &RenderContext) -> String {
         res.report.hunks_analyzed,
         res.report.findings.len()
     );
-    for f in &res.report.findings {
-        let loc = ctx.hyperlink(&format!("file://{}", f.file_path), &f.file_path);
-        out.push_str(&format!(
-            "  [{:8}] {}  {}:{}-{}  {}\n",
-            f.severity.as_str(),
-            f.rule_id,
-            loc,
-            f.start_line,
-            f.end_line,
-            escape_controls(&f.rationale)
-        ));
-    }
+    append_grouped_human_findings(&mut out, &res.report.findings, ctx);
     out
 }
 
@@ -720,6 +764,22 @@ pub fn format_bundle_replay(res: &BundleReplayOutput, ctx: &RenderContext) -> St
         res.mcp_exchanges_count,
         res.estimated_api_cost_usd,
         res.blake3_digest
+    )
+}
+
+/// Renders `blood self update` output.
+#[must_use]
+pub fn format_self_update(res: &SelfUpdateOutput, ctx: &RenderContext) -> String {
+    let badge = if res.updated {
+        ctx.green("Updated")
+    } else {
+        ctx.cyan("Checked")
+    };
+    format!(
+        "{badge}: {} (asset={}, sha256={})\n",
+        escape_controls(&res.message),
+        escape_controls(&res.asset_name),
+        res.sha256
     )
 }
 

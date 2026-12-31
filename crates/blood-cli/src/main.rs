@@ -11,6 +11,7 @@ mod exec_cmd;
 mod hook_cmd;
 mod mcp_cmd;
 mod output;
+mod self_update_cmd;
 mod setup_cmd;
 mod skill_cmd;
 mod verify_cmd;
@@ -23,10 +24,13 @@ use blood_core::{BloodError, ExitCode, FileChange, Step, StepId, StepKind};
 use blood_exec::{ExecError, IsolationTier, probe_capabilities};
 use blood_mcp::run_native_mcp_server;
 use blood_store::{BloodStore, DoctorCheck, DoctorReport, RewindMode};
-use blood_verify::{render_sarif, resolve_git_root};
+use blood_verify::{
+    render_github_annotations, render_gitlab_code_quality, render_sarif, resolve_git_root,
+};
 use clap::{Parser, error::ErrorKind};
 use cli::{
-    BundleCommand, Cli, Command, DaemonCommand, HookCommand, McpCommand, SkillCommand, VerifyFormat,
+    BundleCommand, Cli, Command, DaemonCommand, HookCommand, McpCommand, SelfCommand, SkillCommand,
+    VerifyFormat,
 };
 use config::{ensure_gitignore_has_blood, load_blood_toml, write_default_blood_toml_if_missing};
 use daemon_cmd::{
@@ -37,6 +41,7 @@ use env_detect::{ColorChoice, EnvContext};
 use exec_cmd::{ReplayOptions, RunOptions};
 use mcp_cmd::{McpHttpOptions, McpStdioOptions};
 use output::{DoctorFix, DoctorOutput, RenderContext, UninitializedStatusOutput};
+use self_update_cmd::{SelfUpdateOptions, execute_self_update};
 use serde::Serialize;
 use setup_cmd::{SetupOptions, execute_setup};
 use skill_cmd::{execute_skill_install, resolve_home_dir};
@@ -248,6 +253,7 @@ fn run(cli: Cli) -> Result<i32> {
             | Command::Activate { .. }
             | Command::Skill { .. }
             | Command::Daemon { .. }
+            | Command::SelfCmd { .. }
             | Command::Verify {
                 git_diff: Some(_),
                 ..
@@ -481,19 +487,18 @@ fn run(cli: Cli) -> Result<i32> {
                 } else {
                     ExitCode::ERROR
                 };
-                let effective = verify_cmd::effective_verify_format(format, json);
+                let effective = verify_cmd::effective_verify_format(format, json, &rctx.env);
                 let rendered = match effective {
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
-                    VerifyFormat::Text | VerifyFormat::Sarif => {
-                        output::format_verify_proof(&res, &rctx)
-                    }
+                    _ => output::format_verify_proof(&res, &rctx),
                 };
                 verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
                 return Ok(code);
             }
 
-            let effective = verify_cmd::effective_verify_format(format, json);
+            let effective = verify_cmd::effective_verify_format(format, json, &rctx.env);
             let tool_version = env!("CARGO_PKG_VERSION");
+            let ci_project_dir = std::env::var("CI_PROJECT_DIR").ok();
 
             // Zero-init ergonomic fallback: `blood verify` outside `.blood/` auto-falls back
             // to `--git-diff` if inside a git repository.
@@ -513,10 +518,18 @@ fn run(cli: Cli) -> Result<i32> {
                     ExitCode::VERIFY_FAILED
                 };
                 let rendered = match effective {
-                    VerifyFormat::Text => output::format_verify_git(&res, &rctx),
+                    VerifyFormat::Human | VerifyFormat::Text | VerifyFormat::Auto => {
+                        output::format_verify_git(&res, &rctx)
+                    }
+                    VerifyFormat::Concise => output::format_verify_concise(&res.report),
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                     VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
+                    VerifyFormat::Github => render_github_annotations(&res.report.findings),
+                    VerifyFormat::Gitlab => {
+                        render_gitlab_code_quality(&res.report.findings, ci_project_dir.as_deref())?
+                    }
                 };
+                verify_cmd::maybe_append_github_step_summary(&res.report, rctx.quiet, json)?;
                 verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
                 return Ok(code);
             }
@@ -528,10 +541,18 @@ fn run(cli: Cli) -> Result<i32> {
                 ExitCode::VERIFY_FAILED
             };
             let rendered = match effective {
-                VerifyFormat::Text => output::format_verify(&res, &rctx),
+                VerifyFormat::Human | VerifyFormat::Text | VerifyFormat::Auto => {
+                    output::format_verify(&res, &rctx)
+                }
+                VerifyFormat::Concise => output::format_verify_concise(&res.report),
                 VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                 VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
+                VerifyFormat::Github => render_github_annotations(&res.report.findings),
+                VerifyFormat::Gitlab => {
+                    render_gitlab_code_quality(&res.report.findings, ci_project_dir.as_deref())?
+                }
             };
+            verify_cmd::maybe_append_github_step_summary(&res.report, rctx.quiet, json)?;
             verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
             Ok(code)
         }
@@ -683,6 +704,21 @@ fn run(cli: Cli) -> Result<i32> {
             BundleCommand::Replay { path } => {
                 let res = bundle_cmd::execute_bundle_replay(&path)?;
                 output::emit(&rctx, &res, output::format_bundle_replay)?;
+                Ok(ExitCode::OK)
+            }
+        },
+        Command::SelfCmd { action } => match action {
+            SelfCommand::Update {
+                check,
+                version,
+                base_url,
+            } => {
+                let res = execute_self_update(&SelfUpdateOptions {
+                    check,
+                    version,
+                    base_url,
+                })?;
+                output::emit(&rctx, &res, output::format_self_update)?;
                 Ok(ExitCode::OK)
             }
         },

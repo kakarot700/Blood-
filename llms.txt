@@ -1,0 +1,38 @@
+# Blood
+
+> Local-first Rust 2024 causal flight recorder, per-step time-travel engine, ephemeral MITM/MCP proxy with Phantom Secret Vault, and 4-language diff-scoped anti-reward-hacking & secret verification kernel for AI coding agents.
+
+## Core Capabilities
+
+- **Zero-Init Diff Verification**: `blood verify --git-diff [RANGE]` and `blood verify --staged` detect anti-reward-hacking patterns (Rust, TypeScript/TSX/JS, Python, Go, CI YAML) and 8 high-entropy secret families with mandatory redaction, without requiring `.blood/`.
+- **Adaptive Diagnostic Renderers**: `--format auto|human|concise|text|json|sarif|github|gitlab` (auto-selects `github` on GitHub Actions + `$GITHUB_STEP_SUMMARY`, `concise` for AI agents/pipes, and Base16 `human` on interactive TTYs).
+- **Per-Step Time-Travel & Provenance**: BLAKE3 + zstd CAS + SQLite WAL `STRICT` DAG supporting `blood checkpoint`, `blood rewind <step_id> [--stash|--force]`, O(1) `blood fork`, and `blood blame <path>`.
+- **1-Command 7-Agent Setup**: `blood setup` wires shell wrappers (`blood activate zsh|bash|fish`), hooks for Claude Code, Cursor, Codex, OpenCode, Windsurf, Gemini CLI, and GitHub Copilot (`blood install-hooks` / `blood hook-event`), native MCP server (`blood mcp-server`), embedded `SKILL.md` (`blood skill install`), and Git pre-commit hook (`blood hook install`).
+- **Hermetic VCR & Phantom Secret Vault**: `blood run --vcr-record --secret-env NAME@HOST`, `blood replay latest`, `blood daemon start|stop|status`, `blood mcp stdio|http`, and `$0` offline `.blood.zst` bundles (`blood bundle export|replay`).
+- **PR Proof Bundles**: `blood export --format json|markdown` emits BLAKE3-attested `blood.proof.v1` bundles verifiable offline via `blood verify --proof <path>`.
+
+## Documentation
+
+- [README.md](README.md): Quickstart, 1-line install, CLI reference, exit codes, `.blood.toml`, and architecture.
+- [skills/blood/SKILL.md](skills/blood/SKILL.md): Concise AI agent skill instructions and native MCP tools.
+- [SECURITY.md](SECURITY.md): Private vulnerability disclosure and explicit threat model.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Development setup, offline verification gates, and extension guides.
+- [CHANGELOG.md](CHANGELOG.md): Release history.
+
+## Workspace Crates
+
+- `crates/blood-core`: Strongly-typed IDs, causal DAG, `ExitCode` (`0`, `1`, `2`, `3`, `4`, `5`), and `BloodError`.
+- `crates/blood-store`: SQLite WAL `STRICT` schema, BLAKE3 + zstd CAS, `rewind`, `fork`, `blame`, `gc`, `doctor`.
+- `crates/blood-proxy`: Ephemeral ECDSA P-256 MITM proxy (`ring`-only TLS), Phantom Secret Vault, SSE tee, hermetic VCR.
+- `crates/blood-mcp`: MCP JSON-RPC 2.0 stdio/Streamable-HTTP proxy and native `blood mcp-server` (`blood_verify`, `blood_status`, `blood_checkpoint`, `blood_rewind`, `blood_blame`).
+- `crates/blood-exec`: `tree-sitter-bash` AST destructive command guard, `seccompiler` Linux isolation, circuit breakers, PTY/PGID supervisor.
+- `crates/blood-verify`: 4-language diff-scoped analyzer, secret scanner, `blood.proof.v1`, SARIF 2.1.0, GitHub Actions, and GitLab Code Quality renderers.
+- `crates/blood-cli`: Single `blood` binary, adaptive `EnvContext`/`RenderContext`, 7-agent hooks, `blood setup`, and SHA256-verified `blood self update`.
+
+## Native MCP Tools (`blood mcp-server`)
+
+- `blood_verify`: Diff-scoped anti-reward-hacking & redacted secret verification.
+- `blood_status`: Active session, branch, HEAD step, and dirty working-tree files.
+- `blood_checkpoint`: Record a CAS working-tree checkpoint.
+- `blood_rewind`: Rewind working tree to a prior causal step.
+- `blood_blame`: Per-line causal provenance for a tracked file.

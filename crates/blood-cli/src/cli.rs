@@ -14,21 +14,64 @@ pub enum ExportFormat {
     Markdown,
 }
 
+/// Full build version string including short git SHA and target triple.
+pub const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("BLOOD_BUILD_GIT_HASH"),
+    " ",
+    env!("BLOOD_BUILD_TARGET"),
+    ")"
+);
+
 /// Output format for `blood verify`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VerifyFormat {
-    /// Human-readable terminal summary.
+    /// Automatically choose `github` on GitHub Actions, `concise` for AI agents/pipes, or `human` on interactive TTYs.
+    Auto,
+    /// Base16 colored, grouped human-readable terminal report with OSC-8 hyperlinks when supported.
+    Human,
+    /// Compact `file:line:col: severity[rule] msg` lines with zero ANSI and zero banners.
+    Concise,
+    /// Backwards-compatible alias for `human`.
     Text,
     /// Structured JSON report.
     Json,
     /// GitHub Code Scanning–compliant SARIF 2.1.0 JSON.
     Sarif,
+    /// GitHub Actions workflow command annotations (`::error`/`::warning`/`::notice`).
+    Github,
+    /// GitLab Code Quality (CodeClimate) JSON array.
+    Gitlab,
+}
+
+/// Subcommands under `blood self`.
+#[derive(Debug, Subcommand)]
+pub enum SelfCommand {
+    /// Check for or install the latest SHA256-verified Blood release binary.
+    #[command(
+        after_help = "Examples:\n  blood self update --check\n  blood self update --version v0.2.0"
+    )]
+    Update {
+        /// Check the latest available release without replacing the current binary.
+        #[arg(long)]
+        check: bool,
+
+        /// Target a specific release tag (e.g. `v0.2.0`).
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+
+        /// Override the GitHub Releases base URL (useful for mirrors or offline tests).
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
+    },
 }
 
 /// Subcommands under `blood hook`.
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
     /// Install a managed `.git/hooks/pre-commit` script running `blood verify --staged`.
+    #[command(after_help = "Examples:\n  blood hook install\n  blood hook install --force")]
     Install {
         /// Overwrite any existing `pre-commit` hook instead of appending the managed block.
         #[arg(long)]
@@ -36,6 +79,7 @@ pub enum HookCommand {
     },
 
     /// Remove the Blood-managed block from `.git/hooks/pre-commit` (preserving other hook content).
+    #[command(after_help = "Examples:\n  blood hook uninstall\n  blood --json hook uninstall")]
     Uninstall,
 }
 
@@ -43,10 +87,11 @@ pub enum HookCommand {
 #[derive(Debug, Parser)]
 #[command(
     name = "blood",
-    version,
+    version = LONG_VERSION,
+    long_version = LONG_VERSION,
     about,
     long_about = None,
-    after_help = "Examples:\n  blood init --name my-session\n  blood run --vcr-record -- cargo test\n  blood replay latest -- cargo test\n  blood verify --strict\n  blood export --format json --output proof.json\n  blood mcp stdio --vcr-record -- npx @modelcontextprotocol/server-filesystem ."
+    after_help = "Examples:\n  blood setup\n  blood verify --git-diff\n  blood run --vcr-record -- cargo test\n  blood rewind <step_id> --stash\n  blood export --format json --output proof.json\n  blood self update --check"
 )]
 pub struct Cli {
     /// Emit structured JSON output.
@@ -85,6 +130,9 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum SkillCommand {
     /// Install (or uninstall) the embedded `SKILL.md` for AI coding agents.
+    #[command(
+        after_help = "Examples:\n  blood skill install --dry-run\n  blood skill install --uninstall"
+    )]
     Install {
         /// Preview planned changes without writing to disk.
         #[arg(long)]
@@ -100,6 +148,9 @@ pub enum SkillCommand {
 #[derive(Debug, Subcommand)]
 pub enum DaemonCommand {
     /// Start the local background MITM proxy & Phantom Secret Vault daemon.
+    #[command(
+        after_help = "Examples:\n  blood daemon start --secret-env OPENAI_API_KEY@api.openai.com\n  blood daemon start --listen 127.0.0.1:8899 --foreground"
+    )]
     Start {
         /// Local bind address (`HOST:PORT`, defaults to `127.0.0.1:0` for ephemeral port).
         #[arg(long, default_value = "127.0.0.1:0", value_name = "ADDR")]
@@ -119,9 +170,11 @@ pub enum DaemonCommand {
     },
 
     /// Stop the running background daemon and clean up state & temporary CA files.
+    #[command(after_help = "Examples:\n  blood daemon stop\n  blood --json daemon stop")]
     Stop,
 
     /// Show daemon running status, proxy address, and copy-paste environment snippet.
+    #[command(after_help = "Examples:\n  blood daemon status\n  blood --json daemon status")]
     Status,
 
     /// Internal foreground daemon worker spawned by `blood daemon start`.
@@ -140,6 +193,9 @@ pub enum DaemonCommand {
 #[derive(Debug, Subcommand)]
 pub enum BundleCommand {
     /// Export a session's steps and VCR exchanges into a BLAKE3-framed `.blood.zst` bundle.
+    #[command(
+        after_help = "Examples:\n  blood bundle export --output session.blood.zst\n  blood bundle export --output session.blood.zst --allow-secrets"
+    )]
     Export {
         /// Optional session ID to export (defaults to active session).
         #[arg(long)]
@@ -155,6 +211,9 @@ pub enum BundleCommand {
     },
 
     /// Verify BLAKE3 integrity and replay/inspect a `.blood.zst` bundle offline ($0 API cost).
+    #[command(
+        after_help = "Examples:\n  blood bundle replay session.blood.zst\n  blood --json bundle replay session.blood.zst"
+    )]
     Replay {
         /// Path to the `.blood.zst` archive.
         path: PathBuf,
@@ -314,6 +373,9 @@ pub enum Command {
     },
 
     /// Capture a working-tree checkpoint snapshot as a new causal step.
+    #[command(
+        after_help = "Examples:\n  blood checkpoint -m \"before refactor\"\n  blood --json checkpoint -m \"pre-migration snapshot\""
+    )]
     Checkpoint {
         /// Summary message describing the checkpoint.
         #[arg(short, long, default_value = "Manual checkpoint")]
@@ -321,6 +383,7 @@ pub enum Command {
     },
 
     /// Show causal step history for a branch.
+    #[command(after_help = "Examples:\n  blood log -n 10\n  blood log --branch experiment --json")]
     Log {
         /// Branch name to inspect (defaults to active branch).
         #[arg(long)]
@@ -332,12 +395,14 @@ pub enum Command {
     },
 
     /// Show detailed metadata and file changes for a specific step.
+    #[command(after_help = "Examples:\n  blood show step_01abc\n  blood --json show step_01abc")]
     Show {
         /// Target step identifier.
         step_id: String,
     },
 
     /// Show active session, branch, HEAD step, and dirty working-tree changes.
+    #[command(after_help = "Examples:\n  blood status\n  blood --json status")]
     Status,
 
     /// Rewind the working tree to a target causal step.
@@ -358,6 +423,9 @@ pub enum Command {
     },
 
     /// Create a new Copy-on-Write logical branch in O(1).
+    #[command(
+        after_help = "Examples:\n  blood fork experiment\n  blood fork alt-fix --from step_01abc --no-switch"
+    )]
     Fork {
         /// Name of the new branch.
         branch_name: String,
@@ -372,6 +440,9 @@ pub enum Command {
     },
 
     /// Show per-line causal attribution (`similar`-backed provenance) for a file.
+    #[command(
+        after_help = "Examples:\n  blood blame src/main.rs\n  blood blame src/main.rs --step step_01abc"
+    )]
     Blame {
         /// Relative path to the tracked file.
         path: String,
@@ -408,8 +479,9 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["git_diff", "proof", "base", "head"])]
         staged: bool,
 
-        /// Output format (`text`, `json`, or `sarif`). Global `--json` implies `json` unless `sarif` is chosen.
-        #[arg(long, value_enum, default_value_t = VerifyFormat::Text)]
+        /// Output format (`auto`, `human`, `concise`, `text`, `json`, `sarif`, `github`, `gitlab`).
+        /// Global `--json` implies `json` unless `--format sarif|gitlab` is explicit.
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Auto)]
         format: VerifyFormat,
 
         /// Write formatted verification output to a file path (creating parent directories if needed).
@@ -435,7 +507,10 @@ pub enum Command {
     },
 
     /// Install or uninstall Blood hooks across all 7 supported AI coding agents (and optional MCP clients).
-    #[command(name = "install-hooks")]
+    #[command(
+        name = "install-hooks",
+        after_help = "Examples:\n  blood install-hooks --dry-run --mcp\n  blood install-hooks --agents claude,cursor --uninstall"
+    )]
     InstallHooks {
         /// Print a unified preview of planned config edits with zero disk writes.
         #[arg(long)]
@@ -455,13 +530,17 @@ pub enum Command {
     },
 
     /// Fast, fail-open AI agent hook event processor (reads JSON event payload from stdin).
-    #[command(name = "hook-event")]
+    #[command(
+        name = "hook-event",
+        after_help = "Examples:\n  echo '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}' | blood hook-event claude\n  BLOOD_BYPASS=1 blood hook-event cursor < event.json"
+    )]
     HookEvent {
         /// Agent slug (`claude`, `cursor`, `codex`, `opencode`, `windsurf`, `gemini`, `copilot`).
         agent: String,
     },
 
     /// 1-Command setup wiring shell activation, detected AI agent hooks, MCP clients, skill, and git pre-commit hook.
+    #[command(after_help = "Examples:\n  blood setup --dry-run\n  blood setup --yes")]
     Setup {
         /// Preview planned setup changes with zero disk writes.
         #[arg(long)]
@@ -489,6 +568,9 @@ pub enum Command {
     },
 
     /// Print zero-latency shell wrapper functions (`claude`, `codex`, `opencode`, `aider`) for `zsh`, `bash`, or `fish`.
+    #[command(
+        after_help = "Examples:\n  eval \"$(blood activate zsh)\"\n  blood activate fish | source"
+    )]
     Activate {
         /// Target shell (`zsh`, `bash`, or `fish`).
         #[arg(value_enum)]
@@ -496,25 +578,47 @@ pub enum Command {
     },
 
     /// Manage embedded AI agent skill (`SKILL.md`).
+    #[command(
+        after_help = "Examples:\n  blood skill install --dry-run\n  blood skill install --uninstall"
+    )]
     Skill {
         #[command(subcommand)]
         action: SkillCommand,
     },
 
     /// Run the native stdio JSON-RPC 2.0 MCP server exposing Blood tools (`blood_verify`, `blood_status`, `blood_checkpoint`, `blood_rewind`, `blood_blame`).
-    #[command(name = "mcp-server")]
+    #[command(
+        name = "mcp-server",
+        after_help = "Examples:\n  blood mcp-server\n  blood --dir /path/to/repo mcp-server"
+    )]
     McpServer,
 
     /// Manage the local background MITM proxy & Phantom Secret Vault daemon.
+    #[command(
+        after_help = "Examples:\n  blood daemon start --secret-env ANTHROPIC_API_KEY@api.anthropic.com\n  blood daemon status"
+    )]
     Daemon {
         #[command(subcommand)]
         action: DaemonCommand,
     },
 
     /// Export and offline-replay `$0` BLAKE3-verified zstd VCR bundles (`.blood.zst`).
+    #[command(
+        after_help = "Examples:\n  blood bundle export --output session.blood.zst\n  blood bundle replay session.blood.zst"
+    )]
     Bundle {
         #[command(subcommand)]
         action: BundleCommand,
+    },
+
+    /// Manage the `blood` binary itself (e.g. SHA256-verified `blood self update`).
+    #[command(
+        name = "self",
+        after_help = "Examples:\n  blood self update --check\n  blood self update"
+    )]
+    SelfCmd {
+        #[command(subcommand)]
+        action: SelfCommand,
     },
 
     /// Export a `blood.proof.v1` PR Proof Bundle (canonical JSON or Markdown) with BLAKE3 attestation.
@@ -548,6 +652,7 @@ pub enum Command {
     },
 
     /// Garbage-collect unreachable blobs in `.blood/objects/`.
+    #[command(after_help = "Examples:\n  blood gc --dry-run\n  blood gc")]
     Gc {
         /// Report unreachable blobs without deleting them.
         #[arg(long)]
@@ -555,6 +660,7 @@ pub enum Command {
     },
 
     /// Run integrity diagnostics on SQLite, CAS blobs, config, MCP, and Linux isolation tiers.
+    #[command(after_help = "Examples:\n  blood doctor\n  blood doctor --fix")]
     Doctor {
         /// Automatically remediate safe workspace issues (init `.blood/`, `.gitignore`, WAL checkpoint, stale temp cleanup).
         #[arg(long)]

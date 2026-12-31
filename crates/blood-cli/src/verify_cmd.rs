@@ -2,15 +2,17 @@
 
 use crate::cli::{ExportFormat, VerifyFormat};
 use crate::config::load_and_apply_config;
+use crate::env_detect::{CiKind, EnvContext};
 use anyhow::{Context, Result, bail};
 use blood_core::{StepId, StepKind};
 use blood_store::BloodStore;
 use blood_verify::{
-    Analyzer, PROOF_SCHEMA_VERSION, ProofBundle, VerifyReport, collect_git_diff, resolve_git_root,
-    resolve_step_range,
+    Analyzer, PROOF_SCHEMA_VERSION, ProofBundle, VerifyReport, collect_git_diff,
+    render_github_step_summary, resolve_git_root, resolve_step_range,
 };
 use serde::Serialize;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Options for `blood export`.
@@ -126,15 +128,73 @@ pub fn execute_verify(
     })
 }
 
-/// Resolves the effective [`VerifyFormat`], preserving global `--json` compatibility.
+/// Resolves the effective [`VerifyFormat`] using `EnvContext` for `auto`, while preserving
+/// global `--json` compatibility (`--json` implies `json` unless `--format sarif|gitlab` is explicit).
 #[must_use]
-pub const fn effective_verify_format(format: VerifyFormat, global_json: bool) -> VerifyFormat {
+pub fn effective_verify_format(
+    format: VerifyFormat,
+    global_json: bool,
+    env: &EnvContext,
+) -> VerifyFormat {
     match format {
         VerifyFormat::Sarif => VerifyFormat::Sarif,
+        VerifyFormat::Gitlab => VerifyFormat::Gitlab,
         VerifyFormat::Json => VerifyFormat::Json,
-        VerifyFormat::Text if global_json => VerifyFormat::Json,
+        _ if global_json => VerifyFormat::Json,
+        VerifyFormat::Github => VerifyFormat::Github,
+        VerifyFormat::Human => VerifyFormat::Human,
+        VerifyFormat::Concise => VerifyFormat::Concise,
         VerifyFormat::Text => VerifyFormat::Text,
+        VerifyFormat::Auto => {
+            if env.ci == Some(CiKind::GitHubActions) {
+                VerifyFormat::Github
+            } else if env.agent.is_some() || !env.is_stdout_tty {
+                VerifyFormat::Concise
+            } else {
+                VerifyFormat::Human
+            }
+        }
     }
+}
+
+/// Appends a compact Markdown summary table to `$GITHUB_STEP_SUMMARY` when the environment
+/// variable is set and neither `--quiet` nor `--json` is active.
+pub fn maybe_append_github_step_summary(
+    report: &VerifyReport,
+    quiet: u8,
+    global_json: bool,
+) -> Result<()> {
+    if quiet > 0 || global_json {
+        return Ok(());
+    }
+    let Some(summary_path) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
+        return Ok(());
+    };
+    if summary_path.is_empty() {
+        return Ok(());
+    }
+    let path = PathBuf::from(summary_path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for GITHUB_STEP_SUMMARY {}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("failed to open GITHUB_STEP_SUMMARY at {}", path.display()))?;
+    let markdown = render_github_step_summary(report);
+    file.write_all(markdown.as_bytes())
+        .with_context(|| format!("failed to write GITHUB_STEP_SUMMARY at {}", path.display()))?;
+    file.write_all(b"\n")
+        .with_context(|| format!("failed to write trailing newline to {}", path.display()))?;
+    Ok(())
 }
 
 /// Writes `rendered` to `output_path` (creating parent directories if needed) or prints to stdout.

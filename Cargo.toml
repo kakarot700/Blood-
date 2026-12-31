@@ -57,6 +57,7 @@ http-body-util = "0.1"
 bytes = "1"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+ring = "0.17"
 webpki-roots = "0.26"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 flate2 = "1.0"
