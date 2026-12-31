@@ -335,9 +335,13 @@ pub enum Command {
         #[arg(long)]
         timeout_secs: Option<u64>,
 
-        /// Run with piped stdio instead of allocating a PTY.
-        #[arg(long)]
+        /// Run with piped stdio instead of allocating a PTY (default when stdin/stdout is not a TTY).
+        #[arg(long, conflicts_with = "pty")]
         piped: bool,
+
+        /// Force allocating a pseudo-terminal even when stdin/stdout is not a TTY (disables Linux seccomp-bpf).
+        #[arg(long, conflicts_with = "piped")]
+        pty: bool,
 
         /// Skip starting the local MITM proxy (no TLS interception or HTTP VCR).
         #[arg(long)]
@@ -364,9 +368,13 @@ pub enum Command {
         #[arg(long)]
         timeout_secs: Option<u64>,
 
-        /// Run with piped stdio instead of allocating a PTY.
-        #[arg(long)]
+        /// Run with piped stdio instead of allocating a PTY (default when stdin/stdout is not a TTY).
+        #[arg(long, conflicts_with = "pty")]
         piped: bool,
+
+        /// Force allocating a pseudo-terminal even when stdin/stdout is not a TTY (disables Linux seccomp-bpf).
+        #[arg(long, conflicts_with = "piped")]
+        pty: bool,
 
         /// Command and arguments to execute against the replaying proxy (after `--`).
         #[arg(last = true, required = true)]
@@ -405,9 +413,11 @@ pub enum Command {
     },
 
     /// Show detailed metadata and file changes for a specific step.
-    #[command(after_help = "Examples:\n  blood show step_01abc\n  blood --json show step_01abc")]
+    #[command(
+        after_help = "Examples:\n  blood show 2\n  blood show #2\n  blood show step_01abc\n  blood --json show step_01abc"
+    )]
     Show {
-        /// Target step identifier.
+        /// Target step identifier, unique prefix, or 1-based step index (e.g. `2` or `#2`).
         step_id: String,
     },
 
@@ -417,10 +427,10 @@ pub enum Command {
 
     /// Rewind the working tree to a target causal step.
     #[command(
-        after_help = "Examples:\n  blood rewind step_01abc\n  blood rewind step_01abc --stash\n  blood rewind step_01abc --force"
+        after_help = "Examples:\n  blood rewind 2\n  blood rewind step_01abc --stash\n  blood rewind step_01abc --force"
     )]
     Rewind {
-        /// Target step identifier to restore.
+        /// Target step identifier, unique prefix, or 1-based step index (e.g. `2` or `#2`) to restore.
         step_id: String,
 
         /// Snapshot uncommitted dirty working-tree changes before rewinding.
@@ -464,15 +474,23 @@ pub enum Command {
 
     /// Run 4-language diff-scoped anti-reward-hacking & secret verification, or verify a `blood.proof.v1` file.
     #[command(
-        after_help = "Examples:\n  blood verify\n  blood verify --git-diff\n  blood verify --git-diff origin/main...HEAD --format sarif --output blood.sarif\n  blood verify --staged\n  blood verify --base step_01abc --strict\n  blood verify --proof proof.json"
+        after_help = "Examples:\n  blood verify\n  blood verify --git-diff\n  blood verify --git-diff origin/main...HEAD --format sarif --output blood.sarif\n  blood verify --staged\n  blood verify --base step_01abc --strict\n  blood verify proof.json\n  blood verify --proof proof.json"
     )]
     Verify {
+        /// Optional positional path to a `blood.proof.v1` JSON file (shorthand for `--proof <PATH>`).
+        #[arg(
+            value_name = "PROOF_FILE",
+            group = "proof_input",
+            conflicts_with_all = ["git_diff", "staged", "base", "head", "proof"]
+        )]
+        proof_file: Option<PathBuf>,
+
         /// Base step identifier (defaults to active branch base or first step).
-        #[arg(long, conflicts_with_all = ["git_diff", "staged", "proof"])]
+        #[arg(long, conflicts_with_all = ["git_diff", "staged", "proof", "proof_file"])]
         base: Option<String>,
 
         /// Head step identifier (defaults to active branch HEAD).
-        #[arg(long, conflicts_with_all = ["git_diff", "staged", "proof"])]
+        #[arg(long, conflicts_with_all = ["git_diff", "staged", "proof", "proof_file"])]
         head: Option<String>,
 
         /// Verify a Git commit diff range without requiring `.blood/` (defaults to `HEAD~1..HEAD`).
@@ -481,12 +499,12 @@ pub enum Command {
             value_name = "RANGE",
             num_args = 0..=1,
             default_missing_value = "",
-            conflicts_with_all = ["staged", "proof", "base", "head"]
+            conflicts_with_all = ["staged", "proof", "proof_file", "base", "head"]
         )]
         git_diff: Option<String>,
 
         /// Verify staged Git index changes without requiring `.blood/` (ideal for pre-commit hooks).
-        #[arg(long, conflicts_with_all = ["git_diff", "proof", "base", "head"])]
+        #[arg(long, conflicts_with_all = ["git_diff", "proof", "proof_file", "base", "head"])]
         staged: bool,
 
         /// Output format (`auto`, `human`, `concise`, `text`, `json`, `sarif`, `github`, `gitlab`).
@@ -503,15 +521,20 @@ pub enum Command {
         strict: bool,
 
         /// Verify an exported `blood.proof.v1` JSON file's schema and BLAKE3 attestation hash.
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["git_diff", "staged", "base", "head"])]
+        #[arg(
+            long,
+            value_name = "PATH",
+            group = "proof_input",
+            conflicts_with_all = ["git_diff", "staged", "base", "head", "proof_file"]
+        )]
         proof: Option<PathBuf>,
 
         /// Require and verify a keyed BLAKE3-256 MAC signature on the proof bundle.
-        #[arg(long, requires = "proof")]
+        #[arg(long, requires = "proof_input")]
         verify_signature: bool,
 
         /// Path to a 32-byte signing key file (or set `BLOOD_SIGNING_KEY`, or defaults to `.blood/signing.key`).
-        #[arg(long, value_name = "PATH", requires = "proof")]
+        #[arg(long, value_name = "PATH", requires = "proof_input")]
         signing_key: Option<PathBuf>,
     },
 

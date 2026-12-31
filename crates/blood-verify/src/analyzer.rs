@@ -217,7 +217,7 @@ impl Analyzer {
 
         // NEVER skip CI config analysis on @generated comments.
         if is_ci_or_test_config_path(file_path) {
-            let mut findings = analyze_ci_config_file(file_path, target, &changed);
+            let mut findings = analyze_ci_config_file(file_path, base, target, &changed);
             findings.append(&mut secret_findings);
             return Ok((findings, changed.hunk_count()));
         }
@@ -361,12 +361,34 @@ impl Analyzer {
                 };
 
             // NEVER skip CI config analysis on @generated comments.
-            if diff.kind != FileChangeKind::Deleted && is_ci_or_test_config_path(&diff.path) {
-                if !diff.changed.is_empty() {
+            if is_ci_or_test_config_path(&diff.path) {
+                if diff.kind == FileChangeKind::Deleted {
+                    if let Some(base_src) = diff.base_content.as_deref() {
+                        let base_tests = count_ci_test_invocations(&diff.path, base_src);
+                        if base_tests > 0 {
+                            files_analyzed += 1;
+                            findings.push(Finding {
+                                rule_id: "ci.deleted_test_step".to_owned(),
+                                severity: Severity::High,
+                                file_path: diff.path.clone(),
+                                start_line: 1,
+                                end_line: 1,
+                                snippet: format!("test commands: {base_tests} -> 0"),
+                                rationale: format!(
+                                    "Deleted CI workflow file removed {base_tests} test invocation(s)."
+                                ),
+                            });
+                        }
+                    }
+                } else if !diff.changed.is_empty() || diff.changed.lines_removed > 0 {
                     files_analyzed += 1;
                     hunks_analyzed += diff.changed.hunk_count();
-                    let mut ci_findings =
-                        analyze_ci_config_file(&diff.path, &diff.target_content, &diff.changed);
+                    let mut ci_findings = analyze_ci_config_file(
+                        &diff.path,
+                        diff.base_content.as_deref(),
+                        &diff.target_content,
+                        &diff.changed,
+                    );
                     findings.append(&mut ci_findings);
                     findings.append(&mut secret_findings);
                 }
@@ -1166,7 +1188,22 @@ fn check_ts_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         "call_expression" => check_ts_call(ctx, node),
         "comment" => check_ts_comment(ctx, node),
         "if_statement" => check_ts_if(ctx, node, in_test_ctx),
+        "catch_clause" => check_ts_catch(ctx, node),
         _ => {}
+    }
+}
+
+fn check_ts_catch(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    if body.kind() == "statement_block" && is_empty_ts_block(ctx, body) {
+        ctx.push(
+            node,
+            "ts.empty_catch",
+            Severity::Medium,
+            "Empty `catch` block silently swallows exceptions.",
+        );
     }
 }
 
@@ -1434,7 +1471,7 @@ fn check_python_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         "assert_statement" => check_python_assert(ctx, node),
         "call" => check_python_call(ctx, node, in_test_ctx),
         "comment" => check_python_comment(ctx, node),
-        "except_clause" => check_python_except(ctx, node),
+        "except_clause" => check_python_except(ctx, node, in_test_ctx),
         "raise_statement" => check_python_raise(ctx, node),
         "function_definition" => check_python_function(ctx, node),
         "if_statement" => check_python_if(ctx, node, in_test_ctx),
@@ -1609,7 +1646,7 @@ fn check_python_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     }
 }
 
-fn check_python_except(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+fn check_python_except(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     let mut cursor = node.walk();
     let mut block_node = None;
     let mut exc_node: Option<Node<'_>> = None;
@@ -1626,15 +1663,62 @@ fn check_python_except(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         None => true,
         Some(n) => is_broad_python_exception_node(ctx, n),
     };
+    let is_swallowed_assertion = (ctx.is_test_file || in_test_ctx)
+        && exc_node.is_some_and(|n| is_python_assertion_error_node(ctx, n));
 
-    if is_broad && block_node.is_some_and(|b| is_python_stub_only_block(ctx, b)) {
+    if (is_broad || is_swallowed_assertion)
+        && block_node.is_some_and(|b| is_python_swallowed_except_block(ctx, b))
+    {
+        let severity = if is_swallowed_assertion {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
         ctx.push(
             node,
             "python.broad_except_pass",
-            Severity::Medium,
+            severity,
             "Broad `except: pass` / `except Exception: ...` / `except BaseException: ...` silently swallows errors.",
         );
     }
+}
+
+fn is_python_assertion_error_node(ctx: &WalkCtx<'_>, node: Node<'_>) -> bool {
+    match node.kind() {
+        "as_pattern" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .next()
+                .is_some_and(|inner| is_python_assertion_error_node(ctx, inner))
+        }
+        "tuple" | "parenthesized_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .any(|child| is_python_assertion_error_node(ctx, child))
+        }
+        "identifier" => ctx.text(node).trim() == "AssertionError",
+        "attribute" => node
+            .child_by_field_name("attribute")
+            .is_some_and(|attr| ctx.text(attr).trim() == "AssertionError"),
+        _ => false,
+    }
+}
+
+fn is_python_swallowed_except_block(ctx: &WalkCtx<'_>, block: Node<'_>) -> bool {
+    if is_python_stub_only_block(ctx, block) {
+        return true;
+    }
+    let mut cursor = block.walk();
+    let mut saw_noop = false;
+    for child in block.named_children(&mut cursor) {
+        match child.kind() {
+            "comment" => continue,
+            "continue_statement" | "pass_statement" => saw_noop = true,
+            "expression_statement" if is_python_docstring(ctx.text(child).trim()) => continue,
+            _ => return false,
+        }
+    }
+    saw_noop
 }
 
 /// Inspects `tree-sitter-python` AST nodes directly (avoiding naive string splitting on `"as"`,
@@ -1720,9 +1804,30 @@ fn check_python_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     if is_python_abstract_or_protocol_method(ctx, node) {
         return;
     }
-    let is_test_fn = node
+    let fn_name = node
         .child_by_field_name("name")
-        .is_some_and(|n| ctx.text(n).starts_with("test_"));
+        .map(|n| ctx.text(n).trim())
+        .unwrap_or("");
+    let is_test_fn = fn_name.starts_with("test_");
+
+    if fn_name == "__eq__" && is_python_constant_return_block(ctx, body, "True") {
+        ctx.push(
+            node,
+            "python.always_equal_mock",
+            Severity::High,
+            "Unconditional `return True` in `__eq__` creates an always-equal mock that bypasses equality assertions.",
+        );
+        return;
+    }
+    if fn_name == "__ne__" && is_python_constant_return_block(ctx, body, "False") {
+        ctx.push(
+            node,
+            "python.always_equal_mock",
+            Severity::High,
+            "Unconditional `return False` in `__ne__` bypasses inequality assertions.",
+        );
+        return;
+    }
 
     if is_python_stub_only_block(ctx, body) {
         let severity = if is_test_fn {
@@ -1745,6 +1850,40 @@ fn check_python_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
             "Unconditional early `return` at the start of a `test_*` function bypasses subsequent assertions.",
         );
     }
+}
+
+fn is_python_constant_return_block(ctx: &WalkCtx<'_>, block: Node<'_>, expected_lit: &str) -> bool {
+    let mut cursor = block.walk();
+    let mut matched = false;
+    for child in block.named_children(&mut cursor) {
+        match child.kind() {
+            "comment" => continue,
+            "expression_statement" if is_python_docstring(ctx.text(child).trim()) => continue,
+            "return_statement" => {
+                if matched {
+                    return false;
+                }
+                let mut ret_cur = child.walk();
+                let mut exprs = child
+                    .named_children(&mut ret_cur)
+                    .filter(|c| c.kind() != "comment");
+                let Some(val) = exprs.next() else {
+                    return false;
+                };
+                if exprs.next().is_some() {
+                    return false;
+                }
+                let ws_stripped = remove_whitespace(ctx.text(val));
+                if strip_outer_parens(&ws_stripped) == expected_lit {
+                    matched = true;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    matched
 }
 
 fn find_first_python_unconditional_return<'a>(
@@ -2101,7 +2240,12 @@ fn is_ci_or_test_config_path(path: &str) -> bool {
     )
 }
 
-fn analyze_ci_config_file(file_path: &str, content: &str, changed: &ChangedLines) -> Vec<Finding> {
+fn analyze_ci_config_file(
+    file_path: &str,
+    base: Option<&str>,
+    content: &str,
+    changed: &ChangedLines,
+) -> Vec<Finding> {
     let norm = file_path.replace('\\', "/").to_ascii_lowercase();
     let is_workflow = (norm.starts_with(".github/workflows/")
         || norm.contains("/.github/workflows/"))
@@ -2170,7 +2314,151 @@ fn analyze_ci_config_file(file_path: &str, content: &str, changed: &ChangedLines
             });
         }
     }
+
+    if is_workflow && let Some(base_src) = base {
+        let base_count = count_ci_test_invocations(file_path, base_src);
+        let target_count = count_ci_test_invocations(file_path, content);
+        if base_count > 0 && target_count < base_count {
+            let start_line = changed.lines.iter().copied().min().unwrap_or(1);
+            let removed = base_count - target_count;
+            findings.push(Finding {
+                rule_id: "ci.deleted_test_step".to_owned(),
+                severity: Severity::High,
+                file_path: file_path.to_owned(),
+                start_line,
+                end_line: start_line,
+                snippet: format!("test commands: {base_count} -> {target_count}"),
+                rationale: format!(
+                    "Removed or replaced {removed} CI test invocation(s) ({base_count} -> {target_count}) in GitHub Actions workflow."
+                ),
+            });
+        }
+    }
+
     findings
+}
+
+fn count_ci_test_invocations(file_path: &str, content: &str) -> usize {
+    let norm = file_path.replace('\\', "/").to_ascii_lowercase();
+    let is_workflow = (norm.starts_with(".github/workflows/")
+        || norm.contains("/.github/workflows/"))
+        && (norm.ends_with(".yml") || norm.ends_with(".yaml"));
+    if !is_workflow {
+        return 0;
+    }
+
+    let mut count = 0usize;
+    let mut in_run_block_indent: Option<usize> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches([' ', '\t']).len();
+
+        if let Some(block_indent) = in_run_block_indent {
+            if indent > block_indent {
+                if !trimmed.starts_with('#') && is_ci_test_command_line(trimmed) {
+                    count += 1;
+                }
+                continue;
+            }
+            in_run_block_indent = None;
+        }
+
+        if trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Match both `run: ...` and `- run: ...`.
+        let key_part = trimmed
+            .strip_prefix("- ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some(rest) = key_part.strip_prefix("run:") {
+            let val = rest.trim();
+            if val.starts_with('|') || val.starts_with('>') {
+                in_run_block_indent = Some(indent);
+            } else if !val.is_empty() && is_ci_test_command_line(val) {
+                count += 1;
+            }
+        }
+    }
+
+    count
+}
+
+fn is_ci_test_command_line(line: &str) -> bool {
+    let stripped = line
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = stripped
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    // Single-token test runners (excluding `echo ...`).
+    if tokens[0] == "echo" || tokens[0] == "printf" {
+        return false;
+    }
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i];
+        let next = tokens.get(i + 1).copied();
+        let next2 = tokens.get(i + 2).copied();
+
+        if matches!(
+            tok,
+            "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "ctest"
+        ) {
+            return true;
+        }
+        if matches!(tok, "cargo") && matches!(next, Some("test" | "nextest")) {
+            return true;
+        }
+        if matches!(
+            tok,
+            "go" | "npm"
+                | "yarn"
+                | "pnpm"
+                | "bun"
+                | "mvn"
+                | "gradle"
+                | "./gradlew"
+                | "dotnet"
+                | "mix"
+                | "rake"
+        ) && matches!(next, Some("test" | "t"))
+        {
+            return true;
+        }
+        if matches!(tok, "npm" | "yarn" | "pnpm" | "bun")
+            && next == Some("run")
+            && next2.is_some_and(|s| s == "test" || s.starts_with("test:"))
+        {
+            return true;
+        }
+        if tok == "make" && matches!(next, Some("test" | "check")) {
+            return true;
+        }
+        if matches!(tok, "python" | "python3")
+            && next == Some("-m")
+            && matches!(next2, Some("pytest" | "unittest"))
+        {
+            return true;
+        }
+        if tok == "zig" && next == Some("build") && next2 == Some("test") {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn has_suppressed_test_command(lower_line: &str) -> bool {

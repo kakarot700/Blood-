@@ -341,11 +341,20 @@ impl CommandSupervisor {
                 }
                 let (code, out, pgid) = self.run_pty(request, started)?;
                 // PTY mode does not install seccomp-bpf or namespaces.
+                let dropped_seccomp = cfg!(target_os = "linux")
+                    && request.apply_seccomp
+                    && request.seccomp_profile != SeccompProfile::Off
+                    && probed_tier != IsolationTier::ProcessGroupOnly;
                 let outcome = SeccompEnforcementOutcome {
                     probed_tier,
                     enforced_tier: IsolationTier::ProcessGroupOnly,
-                    degraded: false,
-                    warning: None,
+                    degraded: dropped_seccomp,
+                    warning: dropped_seccomp.then(|| {
+                        format!(
+                            "PTY mode does not enforce seccomp-bpf; degraded from {probed_tier} to {} (use piped mode for seccomp enforcement)",
+                            IsolationTier::ProcessGroupOnly
+                        )
+                    }),
                 };
                 (code, out, pgid, outcome)
             }

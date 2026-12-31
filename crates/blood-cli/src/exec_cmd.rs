@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use blood_core::{ExitCode, StepId, StepKind, now_ms};
 use blood_exec::{
     CircuitBreakerConfig, CircuitBreakerState, CommandPolicyGuard, CommandSupervisor, ExecError,
-    ExecMode, ExecRequest, IsolationTier, PolicyConfig, PolicyDecision,
+    ExecMode, ExecRequest, IsolationTier, PolicyConfig, PolicyDecision, SeccompProfile,
 };
 use blood_proxy::{
     DEFAULT_NO_PROXY, EphemeralCa, MitmProxy, PhantomVault, ProxyConfig, VCR_ARTIFACT_KIND,
@@ -47,6 +47,7 @@ pub struct RunOptions {
     pub max_repeats: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub piped: bool,
+    pub pty: bool,
     pub no_proxy: bool,
     pub no_shims: bool,
     pub json_output: bool,
@@ -58,6 +59,7 @@ pub struct ReplayOptions {
     pub target: String,
     pub timeout_secs: Option<u64>,
     pub piped: bool,
+    pub pty: bool,
     pub command: Vec<String>,
 }
 
@@ -169,7 +171,7 @@ impl TempShimDir {
         for &prog in SHIMMED_COMMANDS {
             let script_path = dir.path().join(prog);
             let script = format!(
-                "#!/bin/sh\n{BLOOD_SHIM_MARKER}\nexec {exe_escaped} --dir {root_escaped} __shim {prog} \"$@\"\n"
+                "#!/bin/sh\n{BLOOD_SHIM_MARKER}\nexec {exe_escaped} --dir {root_escaped} __shim {prog} -- \"$@\"\n"
             );
             fs::write(&script_path, script)?;
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
@@ -304,6 +306,32 @@ impl SignalWatcher {
     }
 }
 
+/// Resolves the execution transport mode (`Pty` vs `Piped`) and interactive flag.
+///
+/// Automatically switches to `ExecMode::Piped` (enforcing Linux `seccomp-bpf`) whenever stdin or
+/// stdout is not a TTY or `--json` is enabled, unless `--pty` is explicitly requested.
+#[must_use]
+pub const fn resolve_exec_mode(
+    piped: bool,
+    pty: bool,
+    json_output: bool,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+) -> (ExecMode, bool) {
+    if piped {
+        return (ExecMode::Piped, false);
+    }
+    let is_tty = !json_output && stdin_is_tty && stdout_is_tty;
+    if pty {
+        return (ExecMode::Pty, is_tty);
+    }
+    if is_tty {
+        (ExecMode::Pty, true)
+    } else {
+        (ExecMode::Piped, false)
+    }
+}
+
 /// Executes `blood run`.
 pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
     let mut store = BloodStore::open(root)?;
@@ -325,10 +353,25 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
     };
     let policy_guard = CommandPolicyGuard::new(root, policy_cfg);
 
-    let interactive = !opts.piped
+    let (mode, interactive) = resolve_exec_mode(
+        opts.piped,
+        opts.pty,
+        opts.json_output,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    );
+
+    if mode == ExecMode::Pty
+        && !opts.pty
         && !opts.json_output
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal();
+        && cfg!(target_os = "linux")
+        && effective.apply_seccomp
+        && effective.seccomp_profile != SeccompProfile::Off
+    {
+        eprintln!(
+            "warning: interactive PTY mode does not enforce Linux seccomp-bpf (tier=ProcessGroupOnly); pass --piped for seccomp isolation or --pty to silence this warning."
+        );
+    }
 
     let timeout_secs_opt = if interactive {
         // Interactive coding-agent sessions have no artificial 60s timeout unless explicitly set.
@@ -337,7 +380,7 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
         Some(opts.timeout_secs.unwrap_or(effective.timeout_secs))
     };
 
-    let mut request = build_exec_request(&opts.command, root, opts.piped, timeout_secs_opt)?;
+    let mut request = build_exec_request(&opts.command, root, mode, timeout_secs_opt)?;
     request.apply_seccomp = effective.apply_seccomp;
     request.seccomp_profile = effective.seccomp_profile;
     request = request.with_vault(&vault);
@@ -648,7 +691,7 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
                 command: display_cmd,
                 exit_code: signal_code,
                 duration_ms,
-                isolation_tier: if opts.piped
+                isolation_tier: if mode == ExecMode::Piped
                     && effective.apply_seccomp
                     && cfg!(target_os = "linux")
                 {
@@ -849,8 +892,15 @@ pub fn execute_replay(root: &Path, opts: ReplayOptions) -> Result<ReplayOutput> 
     };
     let policy_guard = CommandPolicyGuard::new(root, policy_cfg);
 
+    let (mode, _) = resolve_exec_mode(
+        opts.piped,
+        opts.pty,
+        false,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    );
     let timeout_secs = opts.timeout_secs.unwrap_or(effective.timeout_secs);
-    let mut request = build_exec_request(&opts.command, root, opts.piped, Some(timeout_secs))?;
+    let mut request = build_exec_request(&opts.command, root, mode, Some(timeout_secs))?;
     request.apply_seccomp = effective.apply_seccomp;
     request.seccomp_profile = effective.seccomp_profile;
     request.scrub_env_keys.push("ALL_PROXY".to_owned());
@@ -1108,16 +1158,11 @@ pub fn parse_secret_env_spec(spec: &str) -> Result<(String, String, Vec<String>)
 fn build_exec_request(
     command: &[String],
     root: &Path,
-    piped: bool,
+    mode: ExecMode,
     timeout_secs: Option<u64>,
 ) -> Result<ExecRequest> {
     let Some((program, rest)) = command.split_first() else {
         bail!("missing command after `--`");
-    };
-    let mode = if piped {
-        ExecMode::Piped
-    } else {
-        ExecMode::Pty
     };
 
     // Always preserve the exact requested binary (e.g. `bash` vs `sh`) and arguments;
@@ -1151,4 +1196,46 @@ fn format_command_summary(command: &[String]) -> String {
         .map(|a| shell_escape_display(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_exec_mode;
+    use blood_exec::ExecMode;
+
+    #[test]
+    fn resolve_exec_mode_switches_to_piped_when_not_tty() {
+        assert_eq!(
+            resolve_exec_mode(false, false, false, false, false),
+            (ExecMode::Piped, false)
+        );
+        assert_eq!(
+            resolve_exec_mode(false, false, false, true, false),
+            (ExecMode::Piped, false)
+        );
+        assert_eq!(
+            resolve_exec_mode(false, false, false, false, true),
+            (ExecMode::Piped, false)
+        );
+        assert_eq!(
+            resolve_exec_mode(false, false, true, true, true),
+            (ExecMode::Piped, false)
+        );
+    }
+
+    #[test]
+    fn resolve_exec_mode_uses_pty_on_interactive_tty_or_explicit_pty_flag() {
+        assert_eq!(
+            resolve_exec_mode(false, false, false, true, true),
+            (ExecMode::Pty, true)
+        );
+        assert_eq!(
+            resolve_exec_mode(false, true, false, false, false),
+            (ExecMode::Pty, false)
+        );
+        assert_eq!(
+            resolve_exec_mode(true, false, false, true, true),
+            (ExecMode::Piped, false)
+        );
+    }
 }

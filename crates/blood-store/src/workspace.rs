@@ -336,6 +336,94 @@ impl BloodStore {
             })
     }
 
+    /// Resolves a user-supplied step reference into a concrete [`StepId`].
+    ///
+    /// Supports:
+    /// - 1-based step sequence indices (`2` or `#2`), matching `blood log` numbering on the active
+    ///   branch (falling back to the active session if not on the active branch).
+    /// - Exact step IDs (`step_...`).
+    /// - Unique step ID prefixes (e.g. `step_01abc...`).
+    pub fn resolve_step_ref(&self, reference: &str) -> Result<StepId> {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() {
+            return Err(BloodError::InvalidId {
+                kind: "step",
+                value: String::new(),
+            });
+        }
+
+        // 1. 1-based step sequence index (`2` or `#2`).
+        let num_str = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) {
+            let seq: i64 = num_str.parse().map_err(|_| BloodError::InvalidId {
+                kind: "step",
+                value: trimmed.to_owned(),
+            })?;
+            if seq <= 0 {
+                return Err(BloodError::NotFound {
+                    entity: "step",
+                    id: trimmed.to_owned(),
+                });
+            }
+            if let Ok(steps) = self.log(None, None)
+                && let Some(step) = steps.into_iter().find(|s| s.seq == seq)
+            {
+                return Ok(step.id);
+            }
+            let session = self.active_session()?;
+            let found: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM steps WHERE session_id = ?1 AND seq = ?2 ORDER BY timestamp_ms DESC LIMIT 1",
+                    params![session.id.as_str(), seq],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| BloodError::Storage(e.to_string()))?;
+            return match found {
+                Some(id) => StepId::new(id),
+                None => Err(BloodError::NotFound {
+                    entity: "step",
+                    id: trimmed.to_owned(),
+                }),
+            };
+        }
+
+        // 2. Exact StepId match.
+        let exact = StepId::new(trimmed)?;
+        if self.get_step(&exact).is_ok() {
+            return Ok(exact);
+        }
+
+        // 3. Unique StepId prefix match.
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM steps WHERE id LIKE ?1 ESCAPE '\\' LIMIT 2")
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+        let matches: Vec<String> = stmt
+            .query_map(params![pattern], |row| row.get(0))
+            .map_err(|e| BloodError::Storage(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+
+        match matches.as_slice() {
+            [only] => StepId::new(only),
+            [_, _, ..] => Err(BloodError::InvalidId {
+                kind: "step (ambiguous prefix)",
+                value: trimmed.to_owned(),
+            }),
+            [] => Err(BloodError::NotFound {
+                entity: "step",
+                id: trimmed.to_owned(),
+            }),
+        }
+    }
+
     /// Records a causal step (with optional payload blob) without scanning the filesystem,
     /// inheriting the current HEAD's tree manifest hash.
     pub fn record_step(
