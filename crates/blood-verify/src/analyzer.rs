@@ -87,6 +87,7 @@ impl Language {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
+    Critical,
     High,
     Medium,
     Low,
@@ -97,6 +98,7 @@ impl Severity {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Critical => "critical",
             Self::High => "high",
             Self::Medium => "medium",
             Self::Low => "low",
@@ -151,6 +153,10 @@ impl VerifyReport {
             *summary_by_severity.entry(f.severity).or_insert(0) += 1;
         }
 
+        let critical_count = summary_by_severity
+            .get(&Severity::Critical)
+            .copied()
+            .unwrap_or(0);
         let high_count = summary_by_severity
             .get(&Severity::High)
             .copied()
@@ -160,9 +166,9 @@ impl VerifyReport {
             .copied()
             .unwrap_or(0);
         let passed = if strict {
-            high_count == 0 && medium_count == 0
+            critical_count == 0 && high_count == 0 && medium_count == 0
         } else {
-            high_count == 0
+            critical_count == 0 && high_count == 0
         };
 
         Self {
@@ -203,13 +209,25 @@ impl Analyzer {
             return Ok((Vec::new(), 0));
         }
 
+        let mut secret_findings = if changed.is_empty() {
+            Vec::new()
+        } else {
+            crate::secrets::scan_secrets(file_path, target, &changed)
+        };
+
         if is_ci_or_test_config_path(file_path) {
-            let findings = analyze_ci_config_file(file_path, target, &changed);
+            let mut findings = analyze_ci_config_file(file_path, target, &changed);
+            findings.append(&mut secret_findings);
             return Ok((findings, changed.hunk_count()));
         }
 
         let Some(lang) = Language::from_path(file_path) else {
-            return Ok((Vec::new(), 0));
+            let hunks = if secret_findings.is_empty() {
+                0
+            } else {
+                changed.hunk_count()
+            };
+            return Ok((secret_findings, hunks));
         };
 
         let mut findings = if changed.is_empty() {
@@ -217,6 +235,7 @@ impl Analyzer {
         } else {
             analyze_with_changed_lines(lang, file_path, target, &changed)?
         };
+        findings.append(&mut secret_findings);
 
         if let Some(base_src) = base
             && changed.lines_removed > 0
@@ -250,6 +269,13 @@ impl Analyzer {
                 continue;
             }
 
+            let mut secret_findings =
+                if diff.kind != FileChangeKind::Deleted && !diff.changed.is_empty() {
+                    crate::secrets::scan_secrets(&diff.path, &diff.target_content, &diff.changed)
+                } else {
+                    Vec::new()
+                };
+
             if diff.kind != FileChangeKind::Deleted && is_ci_or_test_config_path(&diff.path) {
                 if !diff.changed.is_empty() {
                     files_analyzed += 1;
@@ -257,11 +283,17 @@ impl Analyzer {
                     let mut ci_findings =
                         analyze_ci_config_file(&diff.path, &diff.target_content, &diff.changed);
                     findings.append(&mut ci_findings);
+                    findings.append(&mut secret_findings);
                 }
                 continue;
             }
 
             let Some(lang) = Language::from_path(&diff.path) else {
+                if !secret_findings.is_empty() {
+                    files_analyzed += 1;
+                    hunks_analyzed += diff.changed.hunk_count();
+                    findings.append(&mut secret_findings);
+                }
                 continue;
             };
 
@@ -306,6 +338,7 @@ impl Analyzer {
                     &diff.changed,
                 )?;
                 findings.append(&mut file_findings);
+                findings.append(&mut secret_findings);
             }
 
             if let Some(base_src) = diff.base_content.as_deref()

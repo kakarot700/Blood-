@@ -150,7 +150,7 @@ fn full_offline_blood_cli_lifecycle() -> Result<(), Box<dyn std::error::Error>> 
     assert_eq!(cp_bad.status.code(), Some(ExitCode::OK));
 
     let verify_fail = run_blood(root, &["--json", "verify", "--base", &base_step_id])?;
-    assert_eq!(verify_fail.status.code(), Some(ExitCode::ERROR));
+    assert_eq!(verify_fail.status.code(), Some(ExitCode::VERIFY_FAILED));
     let vf_json: Value = serde_json::from_slice(&verify_fail.stdout)?;
     assert_eq!(vf_json["report"]["passed"], false);
     assert!(

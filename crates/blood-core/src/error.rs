@@ -14,6 +14,8 @@ impl ExitCode {
     pub const ERROR: i32 = 1;
     /// Invalid CLI usage or arguments.
     pub const USAGE: i32 = 2;
+    /// Verification or policy findings detected (e.g., `blood verify` failed).
+    pub const VERIFY_FAILED: i32 = 2;
     /// Command or tool call blocked by safety policy.
     pub const POLICY_DENIED: i32 = 3;
     /// Execution halted by a safety circuit breaker (steps, cost, repeats, or wall time).

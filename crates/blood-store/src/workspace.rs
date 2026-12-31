@@ -111,6 +111,14 @@ pub struct ArtifactRecord {
     pub metadata_json: Option<String>,
 }
 
+/// Result of running `PRAGMA wal_checkpoint(TRUNCATE)` on SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalCheckpointReport {
+    pub busy: i64,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
 /// Primary storage handle for a `blood`-tracked workspace.
 pub struct BloodStore {
     root: PathBuf,
@@ -1217,6 +1225,21 @@ impl BloodStore {
 
         let healthy = checks.iter().all(|c| c.passed);
         Ok(DoctorReport { healthy, checks })
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` to flush and truncate the SQLite WAL file.
+    pub fn wal_checkpoint(&self) -> Result<WalCheckpointReport> {
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+        Ok(WalCheckpointReport {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
     }
 
     /// Stores a binary artifact in CAS and records it in the `artifacts` table.

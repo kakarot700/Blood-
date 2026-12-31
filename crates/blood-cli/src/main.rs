@@ -3,6 +3,7 @@
 mod cli;
 mod config;
 mod exec_cmd;
+mod hook_cmd;
 mod mcp_cmd;
 mod output;
 mod verify_cmd;
@@ -11,14 +12,16 @@ use anyhow::Result;
 use blood_core::{BloodError, ExitCode, FileChange, Step, StepId, StepKind};
 use blood_exec::{ExecError, IsolationTier, probe_capabilities};
 use blood_store::{BloodStore, DoctorCheck, DoctorReport, RewindMode};
+use blood_verify::render_sarif;
 use clap::{Parser, error::ErrorKind};
-use cli::{Cli, Command, McpCommand};
+use cli::{Cli, Command, HookCommand, McpCommand, VerifyFormat};
 use config::{ensure_gitignore_has_blood, write_default_blood_toml_if_missing};
 use exec_cmd::{ReplayOptions, RunOptions};
 use mcp_cmd::{McpHttpOptions, McpStdioOptions};
-use output::DoctorOutput;
+use output::{DoctorFix, DoctorOutput};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 use verify_cmd::ExportSummaryOutput;
 
@@ -153,12 +156,12 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
     }
 }
 
-fn resolve_dir(dir: Option<PathBuf>, is_init: bool) -> Result<PathBuf> {
+fn resolve_dir(dir: Option<PathBuf>, walk_up_for_blood: bool) -> Result<PathBuf> {
     if let Some(path) = dir {
         return Ok(path);
     }
     let cwd = std::env::current_dir()?;
-    if is_init {
+    if !walk_up_for_blood {
         return Ok(cwd);
     }
     for ancestor in cwd.ancestors() {
@@ -170,8 +173,17 @@ fn resolve_dir(dir: Option<PathBuf>, is_init: bool) -> Result<PathBuf> {
 }
 
 fn run(cli: Cli) -> Result<i32> {
-    let is_init = matches!(cli.command, Command::Init { .. });
-    let root = resolve_dir(cli.dir, is_init)?;
+    let walk_up_for_blood = !matches!(
+        cli.command,
+        Command::Init { .. }
+            | Command::Hook { .. }
+            | Command::Verify {
+                git_diff: Some(_),
+                ..
+            }
+            | Command::Verify { staged: true, .. }
+    );
+    let root = resolve_dir(cli.dir, walk_up_for_blood)?;
     let json = cli.json;
 
     match cli.command {
@@ -360,6 +372,10 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Verify {
             base,
             head,
+            git_diff,
+            staged,
+            format,
+            output: output_path,
             strict,
             proof,
         } => {
@@ -370,17 +386,56 @@ fn run(cli: Cli) -> Result<i32> {
                 } else {
                     ExitCode::ERROR
                 };
-                output::emit(json, &res, output::format_verify_proof)?;
+                let effective = verify_cmd::effective_verify_format(format, json);
+                let rendered = match effective {
+                    VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
+                    VerifyFormat::Text | VerifyFormat::Sarif => output::format_verify_proof(&res),
+                };
+                verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
                 return Ok(code);
             }
+
+            let effective = verify_cmd::effective_verify_format(format, json);
+            let tool_version = env!("CARGO_PKG_VERSION");
+
+            if staged || git_diff.is_some() {
+                let range_opt = git_diff.as_deref().filter(|s| !s.is_empty());
+                let res = verify_cmd::execute_verify_git(&root, range_opt, staged, strict)?;
+                let code = if res.report.passed {
+                    ExitCode::OK
+                } else {
+                    ExitCode::VERIFY_FAILED
+                };
+                let rendered = match effective {
+                    VerifyFormat::Text => output::format_verify_git(&res),
+                    VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
+                    VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
+                };
+                verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
+                return Ok(code);
+            }
+
             let res = verify_cmd::execute_verify(&root, base, head, strict)?;
             let code = if res.report.passed {
                 ExitCode::OK
             } else {
-                ExitCode::ERROR
+                ExitCode::VERIFY_FAILED
             };
-            output::emit(json, &res, output::format_verify)?;
+            let rendered = match effective {
+                VerifyFormat::Text => output::format_verify(&res),
+                VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
+                VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
+            };
+            verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
             Ok(code)
+        }
+        Command::Hook { action } => {
+            let res = match action {
+                HookCommand::Install { force } => hook_cmd::execute_hook_install(&root, force)?,
+                HookCommand::Uninstall => hook_cmd::execute_hook_uninstall(&root)?,
+            };
+            output::emit(json, &res, output::format_hook)?;
+            Ok(ExitCode::OK)
         }
         Command::Export {
             base,
@@ -430,10 +485,37 @@ fn run(cli: Cli) -> Result<i32> {
             output::emit(json, &report, output::format_gc)?;
             Ok(ExitCode::OK)
         }
-        Command::Doctor => {
+        Command::Doctor { fix } => {
+            let mut fixes_applied = Vec::new();
             let (workspace_initialized, mut report) = match BloodStore::open(&root) {
                 Ok(mut store) => {
                     let _ = config::load_and_apply_config(&root, &mut store)?;
+                    if fix {
+                        apply_doctor_fixes(&root, &store, &mut fixes_applied)?;
+                    }
+                    (true, store.doctor()?)
+                }
+                Err(BloodError::NotInitialized(_)) if fix => {
+                    if write_default_blood_toml_if_missing(&root)? {
+                        fixes_applied.push(DoctorFix {
+                            action: "created_blood_toml".to_owned(),
+                            details: "created default .blood.toml".to_owned(),
+                        });
+                    }
+                    if ensure_gitignore_has_blood(&root)? {
+                        fixes_applied.push(DoctorFix {
+                            action: "repaired_gitignore".to_owned(),
+                            details: "added `.blood/` entry to .gitignore".to_owned(),
+                        });
+                    }
+                    let init_cfg = config::load_initial_blood_config(&root)?;
+                    let mut store = BloodStore::init_with_config(&root, None, init_cfg)?;
+                    fixes_applied.push(DoctorFix {
+                        action: "initialized_workspace".to_owned(),
+                        details: format!("initialized .blood/ workspace at {}", root.display()),
+                    });
+                    let _ = config::load_and_apply_config(&root, &mut store)?;
+                    apply_doctor_fixes(&root, &store, &mut fixes_applied)?;
                     (true, store.doctor()?)
                 }
                 Err(BloodError::NotInitialized(_)) => (
@@ -444,7 +526,7 @@ fn run(cli: Cli) -> Result<i32> {
                             name: "workspace_status".to_owned(),
                             passed: true,
                             details: format!(
-                                "uninitialized at {} (run `blood init` to create .blood/)",
+                                "uninitialized at {} (run `blood init` or `blood doctor --fix` to create .blood/)",
                                 root.display()
                             ),
                         }],
@@ -499,9 +581,80 @@ fn run(cli: Cli) -> Result<i32> {
                 isolation,
                 mcp_cli_available: true,
                 mcp_jsonrpc_version: blood_mcp::JSONRPC_VERSION,
+                fixes_applied,
             };
             output::emit(json, &payload, output::format_doctor)?;
             Ok(code)
         }
     }
+}
+
+fn apply_doctor_fixes(
+    root: &Path,
+    store: &BloodStore,
+    fixes_applied: &mut Vec<DoctorFix>,
+) -> Result<()> {
+    if ensure_gitignore_has_blood(root)? {
+        fixes_applied.push(DoctorFix {
+            action: "repaired_gitignore".to_owned(),
+            details: "added `.blood/` entry to .gitignore".to_owned(),
+        });
+    }
+
+    let wal = store.wal_checkpoint()?;
+    fixes_applied.push(DoctorFix {
+        action: "sqlite_wal_checkpoint".to_owned(),
+        details: format!(
+            "PRAGMA wal_checkpoint(TRUNCATE) completed (busy={}, log_frames={}, checkpointed={})",
+            wal.busy, wal.log_frames, wal.checkpointed_frames
+        ),
+    });
+
+    let pruned = prune_stale_temp_files(&root.join(".blood"))?;
+    if pruned > 0 {
+        fixes_applied.push(DoctorFix {
+            action: "pruned_stale_temp_files".to_owned(),
+            details: format!("removed {pruned} stale temporary file(s) in .blood/"),
+        });
+    }
+
+    Ok(())
+}
+
+fn prune_stale_temp_files(blood_dir: &Path) -> Result<usize> {
+    let mut removed = 0_usize;
+    if !blood_dir.is_dir() {
+        return Ok(0);
+    }
+
+    for entry in fs::read_dir(blood_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if path.is_file() && (name.starts_with("ephemeral-ca-") || name.ends_with(".tmp")) {
+            fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+
+    let objects_dir = blood_dir.join("objects");
+    if objects_dir.is_dir() {
+        for entry in fs::read_dir(&objects_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext == "tmp")
+            {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(removed)
 }

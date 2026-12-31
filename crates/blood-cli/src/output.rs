@@ -1,13 +1,21 @@
 //! Human-readable and structured `--json` output renderers for `blood`.
 
 use crate::exec_cmd::{ReplayOutput, RunOutput};
+use crate::hook_cmd::HookOutput;
 use crate::mcp_cmd::McpHttpSummary;
-use crate::verify_cmd::{ProofVerifyOutput, VerifyOutput};
+use crate::verify_cmd::{GitVerifyOutput, ProofVerifyOutput, VerifyOutput};
 use anyhow::Result;
 use blood_core::{Branch, FileChange, LineProvenance, Step};
 use blood_exec::{IsolationCapabilities, IsolationTier};
 use blood_store::{DoctorReport, GcReport, RewindResult, StepDetails, WorkspaceStatus};
 use serde::Serialize;
+
+/// A single remediation action performed by `blood doctor --fix`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorFix {
+    pub action: String,
+    pub details: String,
+}
 
 /// Extended `blood doctor` payload preserving `DoctorReport` fields at top level.
 #[derive(Debug, Serialize)]
@@ -21,6 +29,7 @@ pub struct DoctorOutput {
     pub isolation: IsolationCapabilities,
     pub mcp_cli_available: bool,
     pub mcp_jsonrpc_version: &'static str,
+    pub fixes_applied: Vec<DoctorFix>,
 }
 
 /// Serializes `value` as pretty JSON when `json` is enabled, or calls `render_human`.
@@ -107,7 +116,7 @@ pub fn format_verify(res: &VerifyOutput) -> String {
     }
     for f in &res.report.findings {
         out.push_str(&format!(
-            "  [{:6}] {}  {}:{}-{}  {}\n",
+            "  [{:8}] {}  {}:{}-{}  {}\n",
             f.severity.as_str(),
             f.rule_id,
             f.file_path,
@@ -117,6 +126,40 @@ pub fn format_verify(res: &VerifyOutput) -> String {
         ));
     }
     out
+}
+
+/// Renders zero-init `blood verify --git-diff` / `--staged` output.
+#[must_use]
+pub fn format_verify_git(res: &GitVerifyOutput) -> String {
+    let status = if res.report.passed { "PASS" } else { "FAIL" };
+    let scope = match &res.range {
+        Some(range) => format!("mode={}, range={range}", res.mode),
+        None => format!("mode={}", res.mode),
+    };
+    let mut out = format!(
+        "Verification {status} ({scope}, files={}, hunks={}, findings={})\n",
+        res.report.files_analyzed,
+        res.report.hunks_analyzed,
+        res.report.findings.len()
+    );
+    for f in &res.report.findings {
+        out.push_str(&format!(
+            "  [{:8}] {}  {}:{}-{}  {}\n",
+            f.severity.as_str(),
+            f.rule_id,
+            f.file_path,
+            f.start_line,
+            f.end_line,
+            f.rationale
+        ));
+    }
+    out
+}
+
+/// Renders `blood hook install|uninstall` output.
+#[must_use]
+pub fn format_hook(res: &HookOutput) -> String {
+    format!("Hook {} ({}): {}\n", res.action, res.hook_path, res.details)
 }
 
 /// Renders `blood checkpoint` output.
@@ -326,6 +369,12 @@ pub fn format_doctor(doc: &DoctorOutput) -> String {
         doc.isolation.mount_namespaces_available,
         doc.isolation.pdeathsig_available,
     ));
+    if !doc.fixes_applied.is_empty() {
+        out.push_str("Fixes applied:\n");
+        for fix in &doc.fixes_applied {
+            out.push_str(&format!("  [FIX] {:22} {}\n", fix.action, fix.details));
+        }
+    }
     out.push_str(if doc.report.healthy {
         "Overall: HEALTHY\n"
     } else {

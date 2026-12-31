@@ -175,6 +175,12 @@ impl ProofBundle {
             "FAIL"
         };
         let base_display = self.base_step_id.as_deref().unwrap_or("(root)");
+        let critical = self
+            .verify_report
+            .summary_by_severity
+            .get(&Severity::Critical)
+            .copied()
+            .unwrap_or(0);
         let high = self
             .verify_report
             .summary_by_severity
@@ -248,7 +254,7 @@ impl ProofBundle {
 
         out.push_str("## Anti-Reward-Hacking Verification\n\n");
         out.push_str(&format!(
-            "- **Findings:** {} total (`high={high}`, `medium={medium}`, `low={low}`)\n\n",
+            "- **Findings:** {} total (`critical={critical}`, `high={high}`, `medium={medium}`, `low={low}`)\n\n",
             self.verify_report.findings.len()
         ));
         if !self.verify_report.findings.is_empty() {

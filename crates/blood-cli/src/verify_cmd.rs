@@ -1,11 +1,14 @@
 //! Verification (`blood verify`, `blood verify --proof`) and PR Proof Bundle export (`blood export`).
 
-use crate::cli::ExportFormat;
+use crate::cli::{ExportFormat, VerifyFormat};
 use crate::config::load_and_apply_config;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use blood_core::{StepId, StepKind};
 use blood_store::BloodStore;
-use blood_verify::{Analyzer, PROOF_SCHEMA_VERSION, ProofBundle, VerifyReport, resolve_step_range};
+use blood_verify::{
+    Analyzer, PROOF_SCHEMA_VERSION, ProofBundle, VerifyReport, collect_git_diff, resolve_git_root,
+    resolve_step_range,
+};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,6 +47,16 @@ pub struct VerifyOutput {
     pub head_step_id: String,
     pub step_id: String,
     pub dirty_working_tree: bool,
+    pub report: VerifyReport,
+}
+
+/// Structured output emitted by `blood verify --git-diff` or `blood verify --staged`.
+#[derive(Debug, Serialize)]
+pub struct GitVerifyOutput {
+    pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    pub repo_root: String,
     pub report: VerifyReport,
 }
 
@@ -109,6 +122,63 @@ pub fn execute_verify(
         head_step_id: resolved_head.to_string(),
         step_id: step.id.to_string(),
         dirty_working_tree,
+        report,
+    })
+}
+
+/// Resolves the effective [`VerifyFormat`], preserving global `--json` compatibility.
+#[must_use]
+pub const fn effective_verify_format(format: VerifyFormat, global_json: bool) -> VerifyFormat {
+    match format {
+        VerifyFormat::Sarif => VerifyFormat::Sarif,
+        VerifyFormat::Json => VerifyFormat::Json,
+        VerifyFormat::Text if global_json => VerifyFormat::Json,
+        VerifyFormat::Text => VerifyFormat::Text,
+    }
+}
+
+/// Writes `rendered` to `output_path` (creating parent directories if needed) or prints to stdout.
+pub fn emit_verify_output(rendered: &str, output_path: Option<&Path>) -> Result<()> {
+    if let Some(path) = output_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create parent directory {}", parent.display())
+            })?;
+        }
+        fs::write(path, rendered)
+            .with_context(|| format!("failed to write output to {}", path.display()))?;
+    } else {
+        print!("{rendered}");
+        if !rendered.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+/// Executes zero-init `blood verify --git-diff [RANGE]` or `blood verify --staged` without `.blood/`.
+pub fn execute_verify_git(
+    dir: &Path,
+    range: Option<&str>,
+    staged: bool,
+    strict: bool,
+) -> Result<GitVerifyOutput> {
+    let repo_root = resolve_git_root(dir)?;
+    let normalized_range = range.map(str::trim).filter(|s| !s.is_empty());
+    let diffs = collect_git_diff(&repo_root, normalized_range, staged)?;
+    let analyzer = Analyzer::new();
+    let report = analyzer.analyze_diffs(&diffs, strict)?;
+
+    Ok(GitVerifyOutput {
+        mode: if staged { "staged" } else { "git_diff" },
+        range: if staged {
+            None
+        } else {
+            Some(normalized_range.unwrap_or("HEAD~1..HEAD").to_owned())
+        },
+        repo_root: repo_root.display().to_string(),
         report,
     })
 }

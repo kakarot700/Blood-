@@ -12,6 +12,31 @@ pub enum ExportFormat {
     Markdown,
 }
 
+/// Output format for `blood verify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VerifyFormat {
+    /// Human-readable terminal summary.
+    Text,
+    /// Structured JSON report.
+    Json,
+    /// GitHub Code Scanning–compliant SARIF 2.1.0 JSON.
+    Sarif,
+}
+
+/// Subcommands under `blood hook`.
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Install a managed `.git/hooks/pre-commit` script running `blood verify --staged`.
+    Install {
+        /// Overwrite any existing `pre-commit` hook instead of appending the managed block.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Remove the Blood-managed block from `.git/hooks/pre-commit` (preserving other hook content).
+    Uninstall,
+}
+
 /// Causal Agent Flight Recorder, Per-Step Time-Travel & Verification Kernel.
 #[derive(Debug, Parser)]
 #[command(
@@ -254,26 +279,57 @@ pub enum Command {
         step: Option<String>,
     },
 
-    /// Run 4-language diff-scoped anti-reward-hacking verification, or verify a `blood.proof.v1` file.
+    /// Run 4-language diff-scoped anti-reward-hacking & secret verification, or verify a `blood.proof.v1` file.
     #[command(
-        after_help = "Examples:\n  blood verify\n  blood verify --base step_01abc --strict\n  blood verify --proof proof.json"
+        after_help = "Examples:\n  blood verify\n  blood verify --git-diff\n  blood verify --git-diff origin/main...HEAD --format sarif --output blood.sarif\n  blood verify --staged\n  blood verify --base step_01abc --strict\n  blood verify --proof proof.json"
     )]
     Verify {
         /// Base step identifier (defaults to active branch base or first step).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["git_diff", "staged", "proof"])]
         base: Option<String>,
 
         /// Head step identifier (defaults to active branch HEAD).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["git_diff", "staged", "proof"])]
         head: Option<String>,
 
-        /// Fail verification on Medium findings in addition to High findings.
+        /// Verify a Git commit diff range without requiring `.blood/` (defaults to `HEAD~1..HEAD`).
+        #[arg(
+            long,
+            value_name = "RANGE",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with_all = ["staged", "proof", "base", "head"]
+        )]
+        git_diff: Option<String>,
+
+        /// Verify staged Git index changes without requiring `.blood/` (ideal for pre-commit hooks).
+        #[arg(long, conflicts_with_all = ["git_diff", "proof", "base", "head"])]
+        staged: bool,
+
+        /// Output format (`text`, `json`, or `sarif`). Global `--json` implies `json` unless `sarif` is chosen.
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Text)]
+        format: VerifyFormat,
+
+        /// Write formatted verification output to a file path (creating parent directories if needed).
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// Fail verification on Medium findings in addition to Critical/High findings.
         #[arg(long)]
         strict: bool,
 
         /// Verify an exported `blood.proof.v1` JSON file's schema and BLAKE3 attestation hash.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["git_diff", "staged", "base", "head"])]
         proof: Option<PathBuf>,
+    },
+
+    /// Manage Git hooks (install/uninstall managed `pre-commit` hook running `blood verify --staged`).
+    #[command(
+        after_help = "Examples:\n  blood hook install\n  blood hook install --force\n  blood hook uninstall"
+    )]
+    Hook {
+        #[command(subcommand)]
+        action: HookCommand,
     },
 
     /// Export a `blood.proof.v1` PR Proof Bundle (canonical JSON or Markdown) with BLAKE3 attestation.
@@ -314,7 +370,11 @@ pub enum Command {
     },
 
     /// Run integrity diagnostics on SQLite, CAS blobs, config, MCP, and Linux isolation tiers.
-    Doctor,
+    Doctor {
+        /// Automatically remediate safe workspace issues (init `.blood/`, `.gitignore`, WAL checkpoint, stale temp cleanup).
+        #[arg(long)]
+        fix: bool,
+    },
 
     /// Internal PATH command shim entrypoint for policy-checking nested child commands.
     #[command(name = "__shim", hide = true)]
