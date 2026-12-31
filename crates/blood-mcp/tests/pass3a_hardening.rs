@@ -27,7 +27,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tempfile::tempdir;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -84,35 +84,69 @@ fn vcr_fingerprint_ignores_meta_progress_token() {
 #[tokio::test]
 async fn stdio_proxy_skips_server_banners_and_returns_parse_error_on_bad_client_json() -> Result<()>
 {
-    let client_input = concat!(
-        "{not valid json\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
-    );
-    let server_output = concat!(
-        "MCP Server v1.2.3 starting up...\n",
-        "[INFO] listening on stdio\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n",
-    );
+    let (client_to_proxy_w, client_to_proxy_r) = duplex(8192);
+    let (proxy_to_client_w, proxy_to_client_r) = duplex(8192);
+    let (proxy_to_server_w, proxy_to_server_r) = duplex(8192);
+    let (server_to_proxy_w, server_to_proxy_r) = duplex(8192);
 
-    let mut client_out = Vec::<u8>::new();
-    let mut server_in = Vec::<u8>::new();
+    // Mock stdio MCP server: emits non-JSON startup banners, waits for the forwarded
+    // JSON-RPC request before responding, and exits cleanly once its stdin reaches EOF.
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(proxy_to_server_r).lines();
+        let mut writer = server_to_proxy_w;
+        writer
+            .write_all(b"MCP Server v1.2.3 starting up...\n[INFO] listening on stdio\n")
+            .await?;
+        writer.flush().await?;
 
-    let stats = proxy_stdio_streams(
-        BufReader::new(client_input.as_bytes()),
-        &mut client_out,
-        Some((BufReader::new(server_output.as_bytes()), &mut server_in)),
-        StdioProxyConfig::default(),
+        while let Some(line) = reader.next_line().await? {
+            if line.contains("\"tools/list\"") {
+                writer
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n")
+                    .await?;
+                writer.flush().await?;
+            }
+        }
+        Ok::<(), McpError>(())
+    });
+
+    let proxy_task = tokio::spawn(async move {
+        proxy_stdio_streams(
+            BufReader::new(client_to_proxy_r),
+            proxy_to_client_w,
+            Some((BufReader::new(server_to_proxy_r), proxy_to_server_w)),
+            StdioProxyConfig::default(),
+        )
+        .await
+    });
+
+    let mut cw = client_to_proxy_w;
+    cw.write_all(
+        concat!(
+            "{not valid json\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+        )
+        .as_bytes(),
     )
     .await?;
+    cw.flush().await?;
+    drop(cw);
+
+    let mut cr = BufReader::new(proxy_to_client_r).lines();
+    let mut resps = Vec::new();
+    while let Some(line) = cr.next_line().await? {
+        resps.push(serde_json::from_str::<JsonRpcResponse>(&line)?);
+    }
+
+    let stats = proxy_task
+        .await
+        .map_err(|e| McpError::Stdio(e.to_string()))??;
+    server_task
+        .await
+        .map_err(|e| McpError::Stdio(e.to_string()))??;
 
     assert_eq!(stats.requests_seen, 1);
     assert_eq!(stats.responses_forwarded, 1);
-
-    let out_str = String::from_utf8_lossy(&client_out);
-    let resps: Vec<JsonRpcResponse> = out_str
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
     assert_eq!(resps.len(), 2);
     assert!(
         resps

@@ -97,12 +97,13 @@ where
         return Ok(stats);
     }
 
-    let Some((server_out, mut server_in)) = server else {
+    let Some((server_out, server_in)) = server else {
         return Err(McpError::Stdio(
             "no MCP server attached outside ReplayStrict mode".to_owned(),
         ));
     };
 
+    let mut server_in = Some(server_in);
     let mut server_lines = server_out.lines();
     let mut pending: HashMap<JsonRpcId, JsonRpcRequest> = HashMap::new();
     let mut client_eof = false;
@@ -131,19 +132,24 @@ where
                                 continue;
                             }
                         };
-                        handle_client_message(
-                            msg,
-                            trimmed,
-                            &mut client_out,
-                            &mut server_in,
-                            &mut pending,
-                            &config,
-                            &mut stats,
-                        ).await?;
+                        if let Some(sin) = server_in.as_mut() {
+                            handle_client_message(
+                                msg,
+                                trimmed,
+                                &mut client_out,
+                                sin,
+                                &mut pending,
+                                &config,
+                                &mut stats,
+                            ).await?;
+                        }
                     }
                     None => {
                         client_eof = true;
-                        let _ = server_in.shutdown().await;
+                        if let Some(mut sin) = server_in.take() {
+                            let _ = sin.shutdown().await;
+                            drop(sin);
+                        }
                     }
                 }
             }

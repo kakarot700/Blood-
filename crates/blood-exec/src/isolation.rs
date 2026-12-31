@@ -4,6 +4,7 @@
 //! Landlock or unprivileged overlayfs (which commonly return `ENOSYS`/`EPERM` on
 //! container kernels).
 
+#[cfg(target_os = "linux")]
 use crate::error::{ExecError, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;

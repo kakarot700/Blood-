@@ -6,10 +6,12 @@
 //!   and full process-group (`PGID`) cleanup of background grandchildren on timeout
 
 use blood_core::StepKind;
+#[cfg(target_os = "linux")]
+use blood_exec::ExecMode;
 use blood_exec::{
     BreakerKind, CircuitBreakerConfig, CircuitBreakerState, CommandPolicyGuard, CommandSupervisor,
-    ExecError, ExecMode, ExecRequest, IsolationTier, PolicyConfig, PolicyDecision,
-    probe_capabilities, process_alive,
+    ExecError, ExecRequest, IsolationTier, PolicyConfig, PolicyDecision, probe_capabilities,
+    process_alive,
 };
 use blood_proxy::PhantomVault;
 use blood_store::BloodStore;

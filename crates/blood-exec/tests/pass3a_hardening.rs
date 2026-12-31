@@ -3,7 +3,9 @@
 //! - Interactive PTY stdin forwarding and dynamic resize channel
 //! - Partial captured output preservation on cancellation (`ExecError::Cancelled`)
 
-use blood_exec::{CommandSupervisor, ExecError, ExecMode, ExecRequest, Result, SeccompProfile};
+#[cfg(target_os = "linux")]
+use blood_exec::SeccompProfile;
+use blood_exec::{CommandSupervisor, ExecError, ExecMode, ExecRequest, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
