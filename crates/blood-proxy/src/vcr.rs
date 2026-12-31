@@ -31,16 +31,23 @@ const VOLATILE_HEADERS: &[&str] = &[
     "accept-encoding",
     "api-key",
     "authorization",
+    "b3",
+    "baggage",
     "cf-ray",
     "connection",
     "content-length",
+    "conversation_id",
     "cookie",
     "date",
     "host",
     "idempotency-key",
     "keep-alive",
+    "openai-organization",
+    "openai-project",
     "proxy-authorization",
     "proxy-connection",
+    "sentry-trace",
+    "session_id",
     "set-cookie",
     "te",
     "traceparent",
@@ -51,17 +58,39 @@ const VOLATILE_HEADERS: &[&str] = &[
     "user-agent",
     "x-amzn-trace-id",
     "x-api-key",
+    "x-client-request-id",
+    "x-cloud-trace-context",
     "x-correlation-id",
     "x-goog-api-client",
     "x-goog-api-key",
+    "x-openai-client-user-agent",
     "x-request-id",
+    "x-session-id",
+];
+
+/// Query parameter names carrying credentials/signatures that must be stripped before
+/// VCR fingerprinting and persistence so keys (e.g. Gemini `?key=`) never leak into SQLite.
+const CREDENTIAL_QUERY_PARAMS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "token",
+    "auth",
+    "sig",
+    "x-goog-api-key",
 ];
 
 fn is_excluded_vcr_header(lower_name: &str) -> bool {
-    VOLATILE_HEADERS.contains(&lower_name) || lower_name.starts_with("x-stainless-")
+    VOLATILE_HEADERS.contains(&lower_name)
+        || lower_name.starts_with("x-stainless-")
+        || lower_name.starts_with("x-ms-client-")
+        || lower_name.starts_with("x-b3-")
+        || lower_name.starts_with("x-datadog-")
 }
 
-/// Canonicalizes a request path + query string by sorting query parameters deterministically.
+/// Canonicalizes a request path + query string by stripping credential query parameters
+/// and sorting remaining query parameters deterministically.
 fn canonicalize_path_and_query(raw: &str) -> String {
     let Some((path, query)) = raw.split_once('?') else {
         return raw.to_owned();
@@ -69,29 +98,103 @@ fn canonicalize_path_and_query(raw: &str) -> String {
     if query.is_empty() {
         return path.to_owned();
     }
-    let mut pairs: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+    let mut pairs: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            let name = p.split_once('=').map_or(*p, |(k, _)| k);
+            let lower = name.to_ascii_lowercase();
+            !CREDENTIAL_QUERY_PARAMS.contains(&lower.as_str())
+        })
+        .collect();
+    if pairs.is_empty() {
+        return path.to_owned();
+    }
     pairs.sort_unstable();
     format!("{path}?{}", pairs.join("&"))
 }
 
 fn canonicalize_json_value(val: &serde_json::Value) -> serde_json::Value {
+    canonicalize_json_value_inner(val, true)
+}
+
+fn canonicalize_json_value_inner(val: &serde_json::Value, is_root: bool) -> serde_json::Value {
     match val {
         serde_json::Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             let mut sorted = serde_json::Map::new();
             for k in keys {
+                if is_root && matches!(k.as_str(), "prompt_cache_key" | "safety_identifier") {
+                    continue;
+                }
                 if let Some(v) = map.get(k) {
-                    sorted.insert(k.clone(), canonicalize_json_value(v));
+                    if is_root && k == "metadata" {
+                        if let serde_json::Value::Object(meta_map) = v {
+                            let mut cleaned_meta = serde_json::Map::new();
+                            let mut meta_keys: Vec<&String> = meta_map.keys().collect();
+                            meta_keys.sort();
+                            for mk in meta_keys {
+                                if matches!(mk.as_str(), "user_id" | "session_id") {
+                                    continue;
+                                }
+                                if let Some(mv) = meta_map.get(mk) {
+                                    cleaned_meta.insert(
+                                        mk.clone(),
+                                        canonicalize_json_value_inner(mv, false),
+                                    );
+                                }
+                            }
+                            if !cleaned_meta.is_empty() {
+                                sorted.insert(k.clone(), serde_json::Value::Object(cleaned_meta));
+                            }
+                            continue;
+                        }
+                    }
+                    if is_root && k == "tools" {
+                        if let serde_json::Value::Array(tools) = v {
+                            let mut canon_tools: Vec<serde_json::Value> = tools
+                                .iter()
+                                .map(|item| canonicalize_json_value_inner(item, false))
+                                .collect();
+                            canon_tools.sort_by(|a, b| {
+                                let name_a = extract_tool_sort_name(a);
+                                let name_b = extract_tool_sort_name(b);
+                                name_a.cmp(&name_b).then_with(|| {
+                                    serde_json::to_string(a)
+                                        .unwrap_or_default()
+                                        .cmp(&serde_json::to_string(b).unwrap_or_default())
+                                })
+                            });
+                            sorted.insert(k.clone(), serde_json::Value::Array(canon_tools));
+                            continue;
+                        }
+                    }
+                    sorted.insert(k.clone(), canonicalize_json_value_inner(v, false));
                 }
             }
             serde_json::Value::Object(sorted)
         }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
-        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| canonicalize_json_value_inner(item, false))
+                .collect(),
+        ),
         other => other.clone(),
     }
+}
+
+fn extract_tool_sort_name(tool: &serde_json::Value) -> String {
+    tool.get("name")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            tool.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -264,24 +367,54 @@ impl VcrCassette {
 
     /// Persists a single exchange into `BloodStore` as a step (`StepKind::LlmResponse`) + artifact.
     pub fn persist_exchange(store: &mut BloodStore, exchange: &VcrExchange) -> Result<StepId> {
+        Self::persist_exchange_with_summary(store, exchange, None, None)
+    }
+
+    /// Persists a single exchange into `BloodStore` as a step (`StepKind::LlmResponse`) + artifact,
+    /// attaching optional parsed LLM summary (`model`, `provider`, `usage`) and `cost_usd` metadata
+    /// so circuit breakers (`--max-cost`) receive real spend accounting.
+    pub fn persist_exchange_with_summary(
+        store: &mut BloodStore,
+        exchange: &VcrExchange,
+        summary: Option<&crate::sse::SseSummary>,
+        cost_usd: Option<f64>,
+    ) -> Result<StepId> {
         let serialized = serde_json::to_vec(exchange)?;
-        let summary = format!(
+        let step_summary = format!(
             "HTTP {} {}{} -> {}",
             exchange.key.method, exchange.key.host, exchange.key.path, exchange.status
         );
-        let metadata = serde_json::json!({
+        let mut meta_obj = serde_json::json!({
             "fingerprint": exchange.fingerprint.as_str(),
             "method": exchange.key.method,
             "host": exchange.key.host,
             "path": exchange.key.path,
             "status": exchange.status,
             "is_sse": exchange.is_sse,
-        })
-        .to_string();
+        });
+        if let Some(map) = meta_obj.as_object_mut() {
+            if let Some(s) = summary {
+                if let Ok(prov) = serde_json::to_value(s.provider) {
+                    map.insert("provider".to_owned(), prov);
+                }
+                if let Some(ref model) = s.model {
+                    map.insert("model".to_owned(), serde_json::Value::String(model.clone()));
+                }
+                if let Ok(usage_val) = serde_json::to_value(&s.usage) {
+                    map.insert("usage".to_owned(), usage_val);
+                }
+            }
+            if let Some(cost) = cost_usd
+                && let Some(num) = serde_json::Number::from_f64(cost)
+            {
+                map.insert("cost_usd".to_owned(), serde_json::Value::Number(num));
+            }
+        }
+        let metadata = meta_obj.to_string();
 
         let step = store.record_step(
             StepKind::LlmResponse,
-            &summary,
+            &step_summary,
             Some(&serialized),
             Some(&metadata),
         )?;

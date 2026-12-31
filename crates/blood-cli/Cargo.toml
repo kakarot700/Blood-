@@ -27,6 +27,7 @@ blood-proxy.workspace = true
 blood-store.workspace = true
 blood-verify.workspace = true
 clap.workspace = true
+crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

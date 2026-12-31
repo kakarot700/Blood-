@@ -77,7 +77,20 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            let msg = JsonRpcMessage::parse(trimmed)?;
+            let msg = match JsonRpcMessage::parse(trimmed) {
+                Ok(m) => m,
+                Err(err) => {
+                    let parse_err = JsonRpcResponse::err(
+                        JsonRpcId::Null,
+                        -32700,
+                        format!("parse error: {err}"),
+                        None,
+                    );
+                    let serialized = serde_json::to_string(&parse_err)?;
+                    write_json_line(&mut client_out, &serialized).await?;
+                    continue;
+                }
+            };
             handle_replay_message(msg, &mut client_out, &config, &mut stats).await?;
         }
         client_out.flush().await?;
@@ -104,7 +117,20 @@ where
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let msg = JsonRpcMessage::parse(trimmed)?;
+                        let msg = match JsonRpcMessage::parse(trimmed) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                let parse_err = JsonRpcResponse::err(
+                                    JsonRpcId::Null,
+                                    -32700,
+                                    format!("parse error: {err}"),
+                                    None,
+                                );
+                                let serialized = serde_json::to_string(&parse_err)?;
+                                write_json_line(&mut client_out, &serialized).await?;
+                                continue;
+                            }
+                        };
                         handle_client_message(
                             msg,
                             trimmed,
@@ -128,7 +154,15 @@ where
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let msg = JsonRpcMessage::parse(trimmed)?;
+                        let msg = match JsonRpcMessage::parse(trimmed) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                // Real-world stdio MCP servers sometimes emit startup banners or
+                                // log lines to stdout; skip non-JSON lines without terminating
+                                // the proxy session.
+                                continue;
+                            }
+                        };
                         handle_server_message(
                             msg,
                             &mut client_out,

@@ -9,17 +9,20 @@
 
 use crate::ca::{EphemeralCa, ensure_ring_provider, normalize_host, ring_crypto_provider};
 use crate::error::{ProxyError, Result};
-use crate::sse::{ResponseEncoding, SseParser, SseSummary, SseTeeBody, decompress_body};
+use crate::pricing::estimate_cost_usd;
+use crate::sse::{
+    ResponseEncoding, SseParser, SseSummary, SseTeeBody, decompress_body, parse_json_llm_response,
+};
 use crate::vault::{InjectionReport, PhantomVault, StreamOutputMask};
 use crate::vcr::{VcrCassette, VcrExchange, VcrMode, VcrRequestKey};
 use blood_core::StepKind;
 use blood_store::BloodStore;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap,
-    HeaderName, HeaderValue,
+    ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST,
+    HeaderMap, HeaderName, HeaderValue, UPGRADE,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -30,6 +33,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -39,6 +43,15 @@ type ProxyBody = BoxBody<Bytes, BoxError>;
 
 /// Default `NO_PROXY` bypass hosts.
 pub const DEFAULT_NO_PROXY: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// Default maximum buffered incoming request body size (64 MiB).
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default connect / TLS handshake timeout for upstream connections.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Callback invoked whenever a streaming (SSE/NDJSON) or non-streaming JSON LLM response completes.
+pub type LlmTurnCallback = Arc<dyn Fn(&SseSummary, Option<f64>) + Send + Sync>;
 
 /// Configuration for [`MitmProxy`].
 #[derive(Clone)]
@@ -54,6 +67,10 @@ pub struct ProxyConfig {
     /// Optional custom TLS root store for verifying upstream HTTPS servers (used in local tests
     /// or private CAs).
     pub upstream_tls_roots: Option<Arc<RootCertStore>>,
+    /// Maximum incoming request body size buffered before returning `413 Payload Too Large`.
+    pub max_request_body_bytes: usize,
+    /// Optional callback fired after each completed LLM response (with estimated USD cost).
+    pub on_llm_turn: Option<LlmTurnCallback>,
 }
 
 impl Default for ProxyConfig {
@@ -64,6 +81,8 @@ impl Default for ProxyConfig {
             vcr_mode: VcrMode::Passthrough,
             mask_responses: true,
             upstream_tls_roots: None,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            on_llm_turn: None,
         }
     }
 }
@@ -141,17 +160,30 @@ impl ProxyHandle {
     }
 
     /// Builds child-process proxy and CA environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
-    /// `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`) plus phantom
-    /// secret tokens from the vault.
+    /// `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+    /// `GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`, `DENO_CERT`, `CARGO_HTTP_CAINFO`, `PIP_CERT`) plus
+    /// phantom secret tokens from the vault.
     pub fn child_env_vars(&self, ca_cert_path: &Path) -> Result<BTreeMap<String, String>> {
+        self.child_env_vars_with_bundle(ca_cert_path, ca_cert_path)
+    }
+
+    /// Builds child-process proxy and CA environment variables using separate `ca_cert_path`
+    /// (for `NODE_EXTRA_CA_CERTS`, which appends) and `ca_bundle_path` (combined system+ephemeral
+    /// PEM bundle for variables that replace the OS trust store).
+    pub fn child_env_vars_with_bundle(
+        &self,
+        ca_cert_path: &Path,
+        ca_bundle_path: &Path,
+    ) -> Result<BTreeMap<String, String>> {
         let vault_guard = self
             .state
             .vault
             .lock()
             .map_err(|_| ProxyError::Vault("vault lock poisoned".to_owned()))?;
-        Ok(build_child_proxy_env(
+        Ok(build_child_proxy_env_with_bundle(
             self.addr,
             ca_cert_path,
+            ca_bundle_path,
             &self.state.config.no_proxy,
             Some(&vault_guard),
         ))
@@ -303,7 +335,10 @@ pub fn should_bypass_proxy_for_port(host: &str, port: Option<u16>, no_proxy: &[S
             return ip == rule_ip;
         }
 
-        if let Some(suffix) = rule_host.strip_prefix('.') {
+        if let Some(suffix) = rule_host
+            .strip_prefix("*.")
+            .or_else(|| rule_host.strip_prefix('.'))
+        {
             normalized == suffix
                 || (normalized.len() > suffix.len()
                     && normalized.ends_with(suffix)
@@ -363,6 +398,10 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
 
 /// Builds standard proxy & CA trust environment variables for a child process, plus any
 /// phantom secret tokens from `vault`.
+///
+/// Uses `ca_cert_path` for both `NODE_EXTRA_CA_CERTS` and trust-store-replacing variables.
+/// Prefer [`build_child_proxy_env_with_bundle`] when a combined system+ephemeral CA bundle is
+/// available.
 #[must_use]
 pub fn build_child_proxy_env(
     proxy_addr: SocketAddr,
@@ -370,13 +409,29 @@ pub fn build_child_proxy_env(
     no_proxy: &[String],
     vault: Option<&PhantomVault>,
 ) -> BTreeMap<String, String> {
+    build_child_proxy_env_with_bundle(proxy_addr, ca_cert_path, ca_cert_path, no_proxy, vault)
+}
+
+/// Builds complete proxy & CA trust environment variables for a child process using separate
+/// `ca_cert_path` (for `NODE_EXTRA_CA_CERTS`) and `ca_bundle_path` (combined system + ephemeral
+/// PEM bundle for `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
+/// `AWS_CA_BUNDLE`, `DENO_CERT`, `CARGO_HTTP_CAINFO`, and `PIP_CERT`), plus any phantom secret
+/// tokens from `vault`.
+///
+/// An explicit empty `no_proxy` slice produces empty `NO_PROXY`/`no_proxy` values (for
+/// `ReplayStrict` or localhost interception).
+#[must_use]
+pub fn build_child_proxy_env_with_bundle(
+    proxy_addr: SocketAddr,
+    ca_cert_path: &Path,
+    ca_bundle_path: &Path,
+    no_proxy: &[String],
+    vault: Option<&PhantomVault>,
+) -> BTreeMap<String, String> {
     let proxy_url = format!("http://{proxy_addr}");
-    let ca_str = ca_cert_path.display().to_string();
-    let no_proxy_str = if no_proxy.is_empty() {
-        DEFAULT_NO_PROXY.join(",")
-    } else {
-        no_proxy.join(",")
-    };
+    let extra_ca_str = ca_cert_path.display().to_string();
+    let bundle_str = ca_bundle_path.display().to_string();
+    let no_proxy_str = no_proxy.join(",");
 
     let mut env = BTreeMap::new();
     env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
@@ -385,10 +440,15 @@ pub fn build_child_proxy_env(
     env.insert("http_proxy".to_owned(), proxy_url.clone());
     env.insert("https_proxy".to_owned(), proxy_url);
     env.insert("no_proxy".to_owned(), no_proxy_str);
-    env.insert("SSL_CERT_FILE".to_owned(), ca_str.clone());
-    env.insert("NODE_EXTRA_CA_CERTS".to_owned(), ca_str.clone());
-    env.insert("REQUESTS_CA_BUNDLE".to_owned(), ca_str.clone());
-    env.insert("CURL_CA_BUNDLE".to_owned(), ca_str);
+    env.insert("NODE_EXTRA_CA_CERTS".to_owned(), extra_ca_str);
+    env.insert("SSL_CERT_FILE".to_owned(), bundle_str.clone());
+    env.insert("REQUESTS_CA_BUNDLE".to_owned(), bundle_str.clone());
+    env.insert("CURL_CA_BUNDLE".to_owned(), bundle_str.clone());
+    env.insert("GIT_SSL_CAINFO".to_owned(), bundle_str.clone());
+    env.insert("AWS_CA_BUNDLE".to_owned(), bundle_str.clone());
+    env.insert("DENO_CERT".to_owned(), bundle_str.clone());
+    env.insert("CARGO_HTTP_CAINFO".to_owned(), bundle_str.clone());
+    env.insert("PIP_CERT".to_owned(), bundle_str);
 
     if let Some(v) = vault {
         for (k, val) in v.phantom_env_vars() {
@@ -435,15 +495,27 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     {
         let target_addr = format_host_port(&host, port);
         // Connect upstream TCP BEFORE sending 200 OK; return 502 on failure.
-        let mut upstream = match TcpStream::connect(&target_addr).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("CONNECT bypass failed to reach '{target_addr}': {err}"),
-                );
-            }
-        };
+        let mut upstream =
+            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&target_addr))
+                .await
+            {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    stream
+                }
+                Ok(Err(err)) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("CONNECT bypass failed to reach '{target_addr}': {err}"),
+                    );
+                }
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("CONNECT bypass timed out reaching '{target_addr}'"),
+                    );
+                }
+            };
         tokio::spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(req).await {
                 let mut client = TokioIo::new(upgraded);
@@ -486,6 +558,7 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
             .preserve_header_case(true)
             .title_case_headers(false)
             .serve_connection(io, service)
+            .with_upgrades()
             .await;
     });
 
@@ -497,11 +570,28 @@ async fn handle_http_request(
     target: UpstreamTarget,
     state: Arc<ProxyState>,
 ) -> Response<ProxyBody> {
+    if is_websocket_upgrade(req.headers()) {
+        return handle_websocket_upgrade(req, target, state).await;
+    }
+
     let (parts, incoming_body) = req.into_parts();
     let is_head = parts.method == Method::HEAD;
-    let req_bytes = match incoming_body.collect().await {
+    let limited_body = Limited::new(incoming_body, state.config.max_request_body_bytes);
+    let req_bytes = match limited_body.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!(
+                        "request body exceeded limit of {} bytes",
+                        state.config.max_request_body_bytes
+                    ),
+                );
+            }
             return error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("failed to read request body: {err}"),
@@ -539,6 +629,7 @@ async fn handle_http_request(
     let mut out_headers = parts.headers.clone();
     strip_hop_by_hop_headers(&mut out_headers);
     out_headers.remove(CONTENT_LENGTH);
+    out_headers.remove(EXPECT);
     out_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     let host_header_val = format_host_header(&target.host, target.port, target.is_https);
     if let Ok(hv) = HeaderValue::from_str(&host_header_val) {
@@ -628,7 +719,7 @@ async fn handle_http_request(
         resp_headers.remove(CONTENT_LENGTH);
     }
 
-    let is_sse = !is_head && is_sse_response(&resp_headers);
+    let is_streaming = !is_head && is_streaming_response(&resp_headers);
 
     let output_mask = if state.config.mask_responses {
         state.vault.lock().ok().and_then(|v| {
@@ -647,7 +738,7 @@ async fn handle_http_request(
         mask_response_headers(&mut resp_headers, mask);
     }
 
-    if is_sse {
+    if is_streaming {
         let (tee_tx, mut tee_rx) = mpsc::unbounded_channel::<Bytes>();
         let tee_body =
             SseTeeBody::new_with_encoding(upstream_resp.into_body(), tee_tx, output_mask, encoding);
@@ -668,6 +759,11 @@ async fn handle_http_request(
                 }
             }
             let summary = parser.finish();
+            let cost_usd = summary
+                .model
+                .as_deref()
+                .and_then(|m| estimate_cost_usd(m, &summary.usage));
+
             if let Ok(mut summaries) = bg_state.sse_summaries.lock() {
                 summaries.push(summary.clone());
             }
@@ -681,24 +777,21 @@ async fn handle_http_request(
                 if let Some(store_arc) = &bg_state.store
                     && let Ok(mut store) = store_arc.lock()
                 {
-                    let _ = VcrCassette::persist_exchange(&mut store, &exchange);
+                    let _ = VcrCassette::persist_exchange_with_summary(
+                        &mut store,
+                        &exchange,
+                        Some(&summary),
+                        cost_usd,
+                    );
                 }
             } else if let Some(store_arc) = &bg_state.store
                 && let Ok(mut store) = store_arc.lock()
             {
-                let payload = serde_json::to_vec(&summary).ok();
-                let step_summary = format!(
-                    "SSE {:?} ({} events, {} tool calls)",
-                    summary.provider,
-                    summary.event_count,
-                    summary.tool_calls.len()
-                );
-                let _ = store.record_step(
-                    StepKind::LlmResponse,
-                    &step_summary,
-                    payload.as_deref(),
-                    None,
-                );
+                record_llm_summary_step(&mut store, &summary, cost_usd, "SSE");
+            }
+
+            if let Some(cb) = &bg_state.config.on_llm_turn {
+                cb(&summary, cost_usd);
             }
         });
 
@@ -711,7 +804,7 @@ async fn handle_http_request(
         return build_response(status, resp_headers, boxed);
     }
 
-    // Non-SSE response path.
+    // Non-streaming response path.
     let raw_bytes = match upstream_resp.into_body().collect().await {
         Ok(c) => c.to_bytes(),
         Err(err) => {
@@ -733,6 +826,23 @@ async fn handle_http_request(
         None => decompressed,
     };
 
+    let json_llm_summary = if status.is_success() && is_json_response(&resp_headers) {
+        parse_json_llm_response(&final_bytes)
+    } else {
+        None
+    };
+    let json_cost_usd = json_llm_summary.as_ref().and_then(|s| {
+        s.model
+            .as_deref()
+            .and_then(|m| estimate_cost_usd(m, &s.usage))
+    });
+
+    if let Some(ref summary) = json_llm_summary
+        && let Ok(mut summaries) = state.sse_summaries.lock()
+    {
+        summaries.push(summary.clone());
+    }
+
     if state.config.vcr_mode == VcrMode::Record {
         let exchange = VcrExchange::new(
             vcr_key,
@@ -747,8 +857,24 @@ async fn handle_http_request(
         if let Some(store_arc) = &state.store
             && let Ok(mut store) = store_arc.lock()
         {
-            let _ = VcrCassette::persist_exchange(&mut store, &exchange);
+            let _ = VcrCassette::persist_exchange_with_summary(
+                &mut store,
+                &exchange,
+                json_llm_summary.as_ref(),
+                json_cost_usd,
+            );
         }
+    } else if let Some(ref summary) = json_llm_summary
+        && let Some(store_arc) = &state.store
+        && let Ok(mut store) = store_arc.lock()
+    {
+        record_llm_summary_step(&mut store, summary, json_cost_usd, "JSON");
+    }
+
+    if let Some(ref summary) = json_llm_summary
+        && let Some(cb) = &state.config.on_llm_turn
+    {
+        cb(summary, json_cost_usd);
     }
 
     let body: ProxyBody = Full::new(Bytes::from(final_bytes))
@@ -768,6 +894,7 @@ async fn forward_plain_bypass(
     let mut out_headers = parts.headers;
     strip_hop_by_hop_headers(&mut out_headers);
     out_headers.remove(CONTENT_LENGTH);
+    out_headers.remove(EXPECT);
     let host_header_val = format_host_header(&target.host, target.port, target.is_https);
     if let Ok(hv) = HeaderValue::from_str(&host_header_val) {
         out_headers.insert(HOST, hv);
@@ -884,16 +1011,22 @@ async fn send_upstream(
     state: &ProxyState,
 ) -> Result<Response<Incoming>> {
     let addr = format_host_port(&target.host, target.port);
-    let tcp = TcpStream::connect(&addr)
+    let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
+        .map_err(|_| ProxyError::Http(format!("timed out connecting upstream '{addr}'")))?
         .map_err(|e| ProxyError::Http(format!("failed to connect upstream '{addr}': {e}")))?;
+    let _ = tcp.set_nodelay(true);
 
     if target.is_https {
         let connector = TlsConnector::from(Arc::clone(&state.upstream_tls_config));
         let server_name = parse_server_name(&target.host)?;
-        let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
-            ProxyError::Tls(format!("upstream TLS handshake failed for '{addr}': {e}"))
-        })?;
+        let tls_stream = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| ProxyError::Tls(format!("upstream TLS handshake timed out for '{addr}'")))?
+        .map_err(|e| ProxyError::Tls(format!("upstream TLS handshake failed for '{addr}': {e}")))?;
 
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
             .await
@@ -917,6 +1050,216 @@ async fn send_upstream(
             .await
             .map_err(|e| ProxyError::Http(format!("upstream request failed: {e}")))
     }
+}
+
+async fn send_upstream_with_upgrades(
+    req: Request<Full<Bytes>>,
+    target: &UpstreamTarget,
+    state: &ProxyState,
+) -> Result<Response<Incoming>> {
+    let addr = format_host_port(&target.host, target.port);
+    let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| ProxyError::Http(format!("timed out connecting upstream '{addr}'")))?
+        .map_err(|e| ProxyError::Http(format!("failed to connect upstream '{addr}': {e}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    if target.is_https {
+        let connector = TlsConnector::from(Arc::clone(&state.upstream_tls_config));
+        let server_name = parse_server_name(&target.host)?;
+        let tls_stream = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| ProxyError::Tls(format!("upstream TLS handshake timed out for '{addr}'")))?
+        .map_err(|e| ProxyError::Tls(format!("upstream TLS handshake failed for '{addr}': {e}")))?;
+
+        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(false)
+            .handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|e| ProxyError::Http(format!("upstream HTTP/1 handshake failed: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| ProxyError::Http(format!("upstream upgrade request failed: {e}")))
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(false)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| ProxyError::Http(format!("upstream HTTP/1 handshake failed: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| ProxyError::Http(format!("upstream upgrade request failed: {e}")))
+    }
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_ws_upgrade = headers
+        .get_all(UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+        });
+    let has_conn_upgrade = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    has_ws_upgrade && has_conn_upgrade
+}
+
+async fn handle_websocket_upgrade(
+    mut client_req: Request<Incoming>,
+    target: UpstreamTarget,
+    state: Arc<ProxyState>,
+) -> Response<ProxyBody> {
+    if state.config.vcr_mode == VcrMode::ReplayStrict {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "WebSocket upgrade is unavailable in ReplayStrict mode",
+        );
+    }
+
+    let is_bypass = !target.is_https
+        && should_bypass_proxy_for_port(&target.host, Some(target.port), &state.config.no_proxy);
+
+    let mut out_path_and_query = client_req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    let mut out_headers = client_req.headers().clone();
+    out_headers.remove("proxy-connection");
+    out_headers.remove("proxy-authorization");
+    out_headers.remove("proxy-authenticate");
+    out_headers.remove(EXPECT);
+    let host_header_val = format_host_header(&target.host, target.port, target.is_https);
+    if let Ok(hv) = HeaderValue::from_str(&host_header_val) {
+        out_headers.insert(HOST, hv);
+    }
+
+    if !is_bypass
+        && let Ok(vault) = state.vault.lock()
+        && !vault.is_empty()
+    {
+        let mut combined_report =
+            match vault.inject_headers_for_host(&target.host, &mut out_headers) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
+                }
+            };
+        let url_injected = vault.inject_url_for_host(&target.host, &out_path_and_query);
+        if !url_injected.report.injected.is_empty() {
+            out_path_and_query = url_injected.text;
+        }
+        merge_injection_reports(&mut combined_report, url_injected.report);
+        if (!combined_report.injected.is_empty() || !combined_report.blocked.is_empty())
+            && let Ok(mut reports) = state.injection_reports.lock()
+        {
+            reports.push((target.host.clone(), combined_report));
+        }
+    }
+
+    let Ok(origin_uri) = out_path_and_query.parse::<Uri>() else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid WebSocket request path");
+    };
+    let mut upstream_req_builder = Request::builder()
+        .method(client_req.method().clone())
+        .uri(origin_uri);
+    if let Some(hdrs) = upstream_req_builder.headers_mut() {
+        *hdrs = out_headers;
+    }
+    let Ok(upstream_req) = upstream_req_builder.body(Full::new(Bytes::new())) else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to build upstream WebSocket request",
+        );
+    };
+
+    let mut upstream_resp = match send_upstream_with_upgrades(upstream_req, &target, &state).await {
+        Ok(r) => r,
+        Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+    };
+
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        let client_upgrade = hyper::upgrade::on(&mut client_req);
+        let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+        tokio::spawn(async move {
+            if let (Ok(client_upgraded), Ok(upstream_upgraded)) =
+                tokio::join!(client_upgrade, upstream_upgrade)
+            {
+                let mut client_io = TokioIo::new(client_upgraded);
+                let mut upstream_io = TokioIo::new(upstream_upgraded);
+                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+            }
+        });
+        let body: ProxyBody = Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed();
+        return build_response(status, resp_headers, body);
+    }
+
+    let body: ProxyBody = upstream_resp
+        .into_body()
+        .map_err(|e| Box::new(e) as BoxError)
+        .boxed();
+    build_response(status, resp_headers, body)
+}
+
+fn record_llm_summary_step(
+    store: &mut BloodStore,
+    summary: &SseSummary,
+    cost_usd: Option<f64>,
+    transport: &str,
+) {
+    let payload = serde_json::to_vec(summary).ok();
+    let step_summary = format!(
+        "{transport} {:?} ({} events, {} tool calls)",
+        summary.provider,
+        summary.event_count,
+        summary.tool_calls.len()
+    );
+    let mut meta_obj = serde_json::json!({
+        "provider": summary.provider,
+        "model": summary.model,
+        "usage": summary.usage,
+        "transport": transport,
+    });
+    if let Some(cost) = cost_usd
+        && let Some(num) = serde_json::Number::from_f64(cost)
+        && let Some(map) = meta_obj.as_object_mut()
+    {
+        map.insert("cost_usd".to_owned(), serde_json::Value::Number(num));
+    }
+    let metadata = meta_obj.to_string();
+    let _ = store.record_step(
+        StepKind::LlmResponse,
+        &step_summary,
+        payload.as_deref(),
+        Some(&metadata),
+    );
 }
 
 fn build_upstream_tls_config(config: &ProxyConfig) -> Result<ClientConfig> {
@@ -1014,11 +1357,26 @@ fn format_host_header(host: &str, port: u16, is_https: bool) -> String {
     }
 }
 
-fn is_sse_response(headers: &HeaderMap) -> bool {
+fn is_streaming_response(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("text/event-stream")
+                || lower.contains("application/x-ndjson")
+                || lower.contains("application/ndjson")
+        })
+}
+
+fn is_json_response(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") || lower.contains("+json")
+        })
 }
 
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
@@ -1119,7 +1477,16 @@ mod tests {
         )?;
         let addr = SocketAddr::from(([127, 0, 0, 1], 45678));
         let ca_path = PathBuf::from("/tmp/blood-ca.pem");
-        let env = build_child_proxy_env(addr, &ca_path, &[], Some(&vault));
+        let bundle_path = PathBuf::from("/tmp/blood-ca-bundle.pem");
+        let default_no_proxy: Vec<String> =
+            DEFAULT_NO_PROXY.iter().map(|s| (*s).to_owned()).collect();
+        let env = build_child_proxy_env_with_bundle(
+            addr,
+            &ca_path,
+            &bundle_path,
+            &default_no_proxy,
+            Some(&vault),
+        );
 
         assert_eq!(
             env.get("HTTP_PROXY").map(String::as_str),
@@ -1134,21 +1501,34 @@ mod tests {
             Some("localhost,127.0.0.1,::1")
         );
         assert_eq!(
-            env.get("SSL_CERT_FILE").map(String::as_str),
-            Some("/tmp/blood-ca.pem")
-        );
-        assert_eq!(
             env.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
             Some("/tmp/blood-ca.pem")
         );
-        assert_eq!(
-            env.get("REQUESTS_CA_BUNDLE").map(String::as_str),
-            Some("/tmp/blood-ca.pem")
-        );
+        for key in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "AWS_CA_BUNDLE",
+            "DENO_CERT",
+            "CARGO_HTTP_CAINFO",
+            "PIP_CERT",
+        ] {
+            assert_eq!(
+                env.get(key).map(String::as_str),
+                Some("/tmp/blood-ca-bundle.pem"),
+                "missing or mismatched {key}"
+            );
+        }
         assert_eq!(
             env.get("OPENAI_API_KEY").map(String::as_str),
             Some(tok.as_str())
         );
+
+        // Explicit empty no_proxy is preserved (e.g. ReplayStrict / localhost interception).
+        let empty_env = build_child_proxy_env(addr, &ca_path, &[], None);
+        assert_eq!(empty_env.get("NO_PROXY").map(String::as_str), Some(""));
+        assert_eq!(empty_env.get("no_proxy").map(String::as_str), Some(""));
         Ok(())
     }
 }

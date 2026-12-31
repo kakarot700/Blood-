@@ -12,13 +12,17 @@ use crate::protocol::{
     evaluate_policy, mask_response_secrets, record_mcp_call_step_masked, record_mcp_result_step,
 };
 use blood_core::PolicyRule;
-use blood_proxy::{PhantomVault, VcrMode, ensure_ring_provider, ring_crypto_provider};
+use blood_proxy::{
+    PhantomVault, ResponseEncoding, SseTeeBody, VcrMode, decompress_body, ensure_ring_provider,
+    ring_crypto_provider,
+};
 use blood_store::BloodStore;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    HeaderMap, HeaderName, HeaderValue,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -72,6 +76,7 @@ impl Default for HttpMcpProxyConfig {
 pub struct HttpMcpProxyHandle {
     addr: SocketAddr,
     cassette: Arc<Mutex<McpCassette>>,
+    bg_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: tokio::task::JoinHandle<()>,
 }
@@ -95,18 +100,27 @@ impl HttpMcpProxyHandle {
         &self.cassette
     }
 
-    /// Gracefully stops the HTTP proxy.
+    /// Gracefully stops the HTTP proxy and drains background SSE recording tasks.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         let _ = self.join_handle.await;
+        let tasks = if let Ok(mut guard) = self.bg_tasks.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        };
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 }
 
 struct SharedHttpState {
     config: HttpMcpProxyConfig,
     tls_config: Arc<ClientConfig>,
+    bg_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 /// Local `hyper` Streamable-HTTP MCP proxy server.
@@ -122,7 +136,12 @@ impl HttpMcpProxy {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let addr = listener.local_addr()?;
         let cassette = Arc::clone(&config.cassette);
-        let shared = Arc::new(SharedHttpState { config, tls_config });
+        let bg_tasks = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(SharedHttpState {
+            config,
+            tls_config,
+            bg_tasks: Arc::clone(&bg_tasks),
+        });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
         let join_handle = tokio::spawn(async move {
@@ -151,6 +170,7 @@ impl HttpMcpProxy {
         Ok(HttpMcpProxyHandle {
             addr,
             cassette,
+            bg_tasks,
             shutdown_tx: Some(shutdown_tx),
             join_handle,
         })
@@ -213,6 +233,7 @@ async fn handle_mcp_passthrough(
         &req_headers,
         Bytes::new(),
         &state.tls_config,
+        config.vault.as_ref(),
     )
     .await
     {
@@ -227,8 +248,32 @@ async fn handle_mcp_passthrough(
 
     let status = upstream_resp.status();
     let mut resp_headers = upstream_resp.headers().clone();
+    let encoding = ResponseEncoding::from_header_value(
+        resp_headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let is_sse = resp_headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     strip_hop_by_hop_headers(&mut resp_headers);
     resp_headers.remove(CONTENT_LENGTH);
+    if encoding != ResponseEncoding::Identity {
+        resp_headers.remove(CONTENT_ENCODING);
+    }
+
+    if is_sse {
+        let output_mask = build_output_mask_from_config(config);
+        let (tee_tx, _tee_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tee =
+            SseTeeBody::new_with_encoding(upstream_resp.into_body(), tee_tx, output_mask, encoding);
+        let body: HttpBody = tee.map_err(|e| -> BoxError { Box::new(e) }).boxed();
+        let mut resp = Response::new(body);
+        *resp.status_mut() = status;
+        *resp.headers_mut() = resp_headers;
+        return Ok(resp);
+    }
 
     let raw_body = match upstream_resp.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -239,8 +284,13 @@ async fn handle_mcp_passthrough(
             ));
         }
     };
+    let decoded = if encoding != ResponseEncoding::Identity {
+        Bytes::from(decompress_body(encoding, &raw_body))
+    } else {
+        raw_body
+    };
 
-    let masked_bytes = mask_raw_bytes(&raw_body, config);
+    let masked_bytes = mask_raw_bytes(&decoded, config);
     let body: HttpBody = Full::new(masked_bytes)
         .map_err(|never| match never {})
         .boxed();
@@ -400,6 +450,7 @@ async fn handle_mcp_post(
         &req_headers,
         body_bytes,
         &state.tls_config,
+        config.vault.as_ref(),
     )
     .await
     {
@@ -413,17 +464,64 @@ async fn handle_mcp_post(
     };
 
     let status = upstream_resp.status();
-    let resp_session = upstream_resp
-        .headers()
+    let mut resp_headers = upstream_resp.headers().clone();
+    let encoding = ResponseEncoding::from_header_value(
+        resp_headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let resp_session = resp_headers
         .get(MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or(session_id);
-    let is_sse = upstream_resp
-        .headers()
+    let is_sse = resp_headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        strip_hop_by_hop_headers(&mut resp_headers);
+        resp_headers.remove(CONTENT_LENGTH);
+        if encoding != ResponseEncoding::Identity {
+            resp_headers.remove(CONTENT_ENCODING);
+        }
+        if let Some(sid) = &resp_session
+            && let Ok(hv) = HeaderValue::from_str(sid)
+        {
+            resp_headers.insert(HeaderName::from_static(MCP_SESSION_ID_HEADER), hv);
+        }
+
+        let output_mask = vault_snapshot
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.build_output_mask().ok());
+        let (tee_tx, mut tee_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+
+        let bg_state = Arc::clone(&state);
+        let bg_req = parsed;
+        let bg_vault = vault_snapshot;
+        let task = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            while let Some(chunk) = tee_rx.recv().await {
+                captured.extend_from_slice(&chunk);
+            }
+            if let Some(raw_rpc) = extract_jsonrpc_from_sse(&captured, bg_req.id.as_ref()) {
+                let _ = persist_and_mask(&bg_req, &raw_rpc, bg_vault.as_ref(), &bg_state.config);
+            }
+        });
+        if let Ok(mut guard) = state.bg_tasks.lock() {
+            guard.push(task);
+        }
+
+        let tee =
+            SseTeeBody::new_with_encoding(upstream_resp.into_body(), tee_tx, output_mask, encoding);
+        let body: HttpBody = tee.map_err(|e| -> BoxError { Box::new(e) }).boxed();
+        let mut resp = Response::new(body);
+        *resp.status_mut() = status;
+        *resp.headers_mut() = resp_headers;
+        return Ok(resp);
+    }
 
     let raw_body = match upstream_resp.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -434,14 +532,15 @@ async fn handle_mcp_post(
             ));
         }
     };
-
-    let rpc_resp = if is_sse {
-        extract_jsonrpc_from_sse(&raw_body)
+    let decoded_body = if encoding != ResponseEncoding::Identity {
+        Bytes::from(decompress_body(encoding, &raw_body))
     } else {
-        std::str::from_utf8(&raw_body)
-            .ok()
-            .and_then(|s| serde_json::from_str::<JsonRpcResponse>(s).ok())
+        raw_body
     };
+
+    let rpc_resp = std::str::from_utf8(&decoded_body)
+        .ok()
+        .and_then(|s| serde_json::from_str::<JsonRpcResponse>(s).ok());
 
     if let Some(raw_rpc) = rpc_resp {
         let final_rpc = match persist_and_mask(&parsed, &raw_rpc, vault_snapshot.as_ref(), config) {
@@ -453,9 +552,6 @@ async fn handle_mcp_post(
                 ));
             }
         };
-        if is_sse {
-            return Ok(sse_rpc_http_response(&final_rpc, resp_session.as_deref()));
-        }
         return Ok(json_rpc_http_response(
             status,
             &final_rpc,
@@ -464,7 +560,7 @@ async fn handle_mcp_post(
     }
 
     // Fallback for non-JSON-RPC responses (e.g. 202 Accepted or plain text): mask secrets!
-    let masked_fallback = mask_raw_bytes(&raw_body, config);
+    let masked_fallback = mask_raw_bytes(&decoded_body, config);
     let mut headers = HeaderMap::new();
     if let Some(sid) = resp_session
         && let Ok(hv) = HeaderValue::from_str(&sid)
@@ -556,6 +652,7 @@ async fn handle_mcp_post_batch(
         req_headers,
         raw_body,
         &state.tls_config,
+        config.vault.as_ref(),
     )
     .await
     {
@@ -564,13 +661,19 @@ async fn handle_mcp_post_batch(
     };
 
     let status = upstream_resp.status();
+    let encoding = ResponseEncoding::from_header_value(
+        upstream_resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+    );
     let resp_session = upstream_resp
         .headers()
         .get(MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| session_id.map(str::to_owned));
-    let upstream_bytes = match upstream_resp.into_body().collect().await {
+    let raw_upstream_bytes = match upstream_resp.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return json_error_response(
@@ -578,6 +681,11 @@ async fn handle_mcp_post_batch(
                 &format!("failed to read upstream batch response: {err}"),
             );
         }
+    };
+    let upstream_bytes = if encoding != ResponseEncoding::Identity {
+        Bytes::from(decompress_body(encoding, &raw_upstream_bytes))
+    } else {
+        raw_upstream_bytes
     };
 
     if let Ok(raw_resps) = serde_json::from_slice::<Vec<JsonRpcResponse>>(&upstream_bytes) {
@@ -604,6 +712,17 @@ async fn handle_mcp_post_batch(
 
     let masked_fallback = mask_raw_bytes(&upstream_bytes, config);
     raw_json_http_response(status, masked_fallback, resp_session.as_deref())
+}
+
+fn build_output_mask_from_config(
+    config: &HttpMcpProxyConfig,
+) -> Option<blood_proxy::StreamOutputMask> {
+    let vault_arc = config.vault.as_ref()?;
+    let vault = vault_arc.lock().ok()?;
+    if vault.is_empty() {
+        return None;
+    }
+    vault.build_output_mask().ok()
 }
 
 fn mask_raw_bytes(raw: &Bytes, config: &HttpMcpProxyConfig) -> Bytes {
@@ -662,6 +781,7 @@ async fn forward_to_upstream(
     incoming_headers: &HeaderMap,
     body: Bytes,
     tls_config: &Arc<ClientConfig>,
+    vault: Option<&Arc<Mutex<PhantomVault>>>,
 ) -> Result<Response<Incoming>> {
     let uri: Uri = upstream_url
         .parse()
@@ -672,7 +792,8 @@ async fn forward_to_upstream(
         .ok_or_else(|| McpError::Http(format!("upstream URL missing host: '{upstream_url}'")))?;
     let default_port = if is_https { 443 } else { 80 };
     let port = uri.port_u16().unwrap_or(default_port);
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let raw_path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let connect_host = host.trim_matches(|c| c == '[' || c == ']');
 
     let mut out_headers = incoming_headers.clone();
     strip_hop_by_hop_headers(&mut out_headers);
@@ -696,8 +817,20 @@ async fn forward_to_upstream(
             HeaderValue::from_static("application/json, text/event-stream"),
         );
     }
+    // Prefer uncompressed upstream responses for reliable streaming SSE parsing and masking.
+    out_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    let mut builder = Request::builder().method(method).uri(path);
+    // Inject Phantom Vault secrets into headers and query string if configured and host-authorized.
+    let path = if let Some(vault_arc) = vault
+        && let Ok(guard) = vault_arc.lock()
+    {
+        let _ = guard.inject_headers_for_host(connect_host, &mut out_headers);
+        guard.inject_url_for_host(connect_host, raw_path).text
+    } else {
+        raw_path.to_owned()
+    };
+
+    let mut builder = Request::builder().method(method).uri(path.as_str());
     if let Some(hdrs) = builder.headers_mut() {
         *hdrs = out_headers;
     }
@@ -705,7 +838,6 @@ async fn forward_to_upstream(
         .body(Full::new(body))
         .map_err(|e| McpError::Http(format!("failed to build upstream request: {e}")))?;
 
-    let connect_host = host.trim_matches(|c| c == '[' || c == ']');
     let tcp = TcpStream::connect((connect_host, port))
         .await
         .map_err(|e| McpError::Http(format!("failed to connect upstream {host}:{port}: {e}")))?;
@@ -799,18 +931,49 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn extract_jsonrpc_from_sse(raw: &[u8]) -> Option<JsonRpcResponse> {
+fn extract_jsonrpc_from_sse(
+    raw: &[u8],
+    expected_id: Option<&JsonRpcId>,
+) -> Option<JsonRpcResponse> {
     let text = std::str::from_utf8(raw).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("data:") {
-            let payload = rest.trim();
-            if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(payload) {
+    let mut current_data: Vec<&str> = Vec::new();
+    let mut last_resp: Option<JsonRpcResponse> = None;
+
+    let flush_event = |data_lines: &mut Vec<&str>,
+                       last: &mut Option<JsonRpcResponse>|
+     -> Option<JsonRpcResponse> {
+        if data_lines.is_empty() {
+            return None;
+        }
+        let joined = data_lines.join("\n");
+        data_lines.clear();
+        let trimmed = joined.trim();
+        if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
+            if expected_id.is_some_and(|id| id == &resp.id) {
                 return Some(resp);
             }
+            *last = Some(resp);
+        }
+        None
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(matched) = flush_event(&mut current_data, &mut last_resp) {
+                return Some(matched);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            current_data.push(payload);
         }
     }
-    None
+    if let Some(matched) = flush_event(&mut current_data, &mut last_resp) {
+        return Some(matched);
+    }
+    last_resp
 }
 
 fn accepted_notification_response(session_id: Option<&str>) -> Response<HttpBody> {

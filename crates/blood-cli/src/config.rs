@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use blood_core::{BloodConfig, PolicyEffect, PolicyRule};
+use blood_exec::SeccompProfile;
 use blood_proxy::DEFAULT_NO_PROXY;
 use blood_store::BloodStore;
 use serde::Deserialize;
@@ -42,8 +43,12 @@ no_proxy = ["localhost", "127.0.0.1", "::1"]
 [isolation]
 # Apply seccomp-bpf syscall filter in `--piped` mode on Linux.
 apply_seccomp = true
+# Seccomp profile: "agent" (default, allows nested sandboxes & returns ENOSYS for io_uring), "strict", or "off".
+seccomp_profile = "agent"
 
 [policy]
+# Install PATH command shims to policy-check subprocesses spawned by coding agents.
+shim_child_commands = true
 # Custom command and MCP tool policy rules:
 # [[policy.rules]]
 # id = "deny-deploy"
@@ -81,6 +86,7 @@ pub struct WorkspaceSection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySection {
+    pub shim_child_commands: Option<bool>,
     #[serde(default)]
     pub rules: Vec<TomlPolicyRule>,
 }
@@ -137,6 +143,7 @@ pub struct ProxySection {
 #[serde(deny_unknown_fields)]
 pub struct IsolationSection {
     pub apply_seccomp: Option<bool>,
+    pub seccomp_profile: Option<SeccompProfile>,
 }
 
 /// Merged runtime configuration with precedence: `.blood.toml` > `.blood/config.json` > defaults.
@@ -150,6 +157,8 @@ pub struct EffectiveConfig {
     pub timeout_secs: u64,
     pub no_proxy: Vec<String>,
     pub apply_seccomp: bool,
+    pub seccomp_profile: SeccompProfile,
+    pub shim_child_commands: bool,
 }
 
 /// Loads `.blood.toml` from `root` if present, returning `None` if the file does not exist.
@@ -177,6 +186,8 @@ pub fn load_and_apply_config(root: &Path, store: &mut BloodStore) -> Result<Effe
     let mut timeout_secs = 60_u64;
     let mut no_proxy: Vec<String> = DEFAULT_NO_PROXY.iter().map(|s| (*s).to_owned()).collect();
     let mut apply_seccomp = cfg!(target_os = "linux");
+    let mut seccomp_profile = SeccompProfile::Agent;
+    let mut shim_child_commands = true;
 
     if let Some(cfg) = toml_opt {
         if let Some(patterns) = cfg.workspace.ignore_patterns {
@@ -187,6 +198,9 @@ pub fn load_and_apply_config(root: &Path, store: &mut BloodStore) -> Result<Effe
         }
         if let Some(level) = cfg.workspace.zstd_level {
             merged.compression_level = level;
+        }
+        if let Some(shim) = cfg.policy.shim_child_commands {
+            shim_child_commands = shim;
         }
         if !cfg.policy.rules.is_empty() {
             for rule in cfg.policy.rules {
@@ -210,6 +224,9 @@ pub fn load_and_apply_config(root: &Path, store: &mut BloodStore) -> Result<Effe
         if let Some(seccomp) = cfg.isolation.apply_seccomp {
             apply_seccomp = seccomp;
         }
+        if let Some(profile) = cfg.isolation.seccomp_profile {
+            seccomp_profile = profile;
+        }
     }
 
     store.apply_config(merged.clone());
@@ -222,6 +239,8 @@ pub fn load_and_apply_config(root: &Path, store: &mut BloodStore) -> Result<Effe
         timeout_secs,
         no_proxy,
         apply_seccomp,
+        seccomp_profile,
+        shim_child_commands,
     })
 }
 

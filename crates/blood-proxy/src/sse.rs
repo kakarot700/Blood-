@@ -2,6 +2,7 @@
 //! Anthropic, OpenAI, and Gemini streaming payloads.
 
 use crate::vault::StreamOutputMask;
+use brotli_decompressor::DecompressorWriter as BrotliWriter;
 use bytes::Bytes;
 use flate2::write::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use hyper::body::{Body, Frame, SizeHint};
@@ -20,38 +21,41 @@ pub enum ResponseEncoding {
     Identity,
     Gzip,
     Deflate,
+    Brotli,
     Zstd,
 }
 
 impl ResponseEncoding {
-    /// Parses an HTTP `Content-Encoding` header value.
+    /// Parses an HTTP `Content-Encoding` header value, scanning tokens right-to-left
+    /// (outermost encoding first) and skipping `identity`.
     #[must_use]
     pub fn from_header_value(raw: Option<&str>) -> Self {
         let Some(val) = raw else {
             return Self::Identity;
         };
-        let first = val
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        match first.as_str() {
-            "gzip" | "x-gzip" => Self::Gzip,
-            "deflate" => Self::Deflate,
-            "zstd" => Self::Zstd,
-            _ => Self::Identity,
+        for token in val.split(',').rev() {
+            let lower = token.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "" | "identity" => continue,
+                "gzip" | "x-gzip" => return Self::Gzip,
+                "deflate" => return Self::Deflate,
+                "br" | "brotli" => return Self::Brotli,
+                "zstd" => return Self::Zstd,
+                _ => return Self::Identity,
+            }
         }
+        Self::Identity
     }
 }
 
 /// Decompresses a complete response body according to `encoding`.
-/// Falls back gracefully to raw bytes if decoding fails on malformed payloads.
+/// Uses `MultiGzDecoder` for multi-member gzip streams and pure-Rust `brotli-decompressor`
+/// for Brotli. Falls back gracefully to raw bytes if decoding fails on malformed payloads.
 pub fn decompress_body(encoding: ResponseEncoding, raw: &[u8]) -> Vec<u8> {
     match encoding {
         ResponseEncoding::Identity => raw.to_vec(),
         ResponseEncoding::Gzip => {
-            let mut dec = flate2::read::GzDecoder::new(raw);
+            let mut dec = flate2::read::MultiGzDecoder::new(raw);
             let mut out = Vec::new();
             if dec.read_to_end(&mut out).is_ok() {
                 out
@@ -74,6 +78,15 @@ pub fn decompress_body(encoding: ResponseEncoding, raw: &[u8]) -> Vec<u8> {
                 raw.to_vec()
             }
         }
+        ResponseEncoding::Brotli => {
+            let mut dec = brotli_decompressor::Decompressor::new(raw, 4096);
+            let mut out = Vec::new();
+            if dec.read_to_end(&mut out).is_ok() {
+                out
+            } else {
+                raw.to_vec()
+            }
+        }
         ResponseEncoding::Zstd => zstd::stream::decode_all(raw).unwrap_or_else(|_| raw.to_vec()),
     }
 }
@@ -82,6 +95,7 @@ enum StreamDecompressor {
     Gzip(Box<GzDecoder<Vec<u8>>>),
     ZlibDeflate(Box<ZlibDecoder<Vec<u8>>>),
     RawDeflate(Box<DeflateDecoder<Vec<u8>>>),
+    Brotli(Box<BrotliWriter<Vec<u8>>>),
     Zstd(Box<zstd::stream::write::Decoder<'static, Vec<u8>>>),
 }
 
@@ -92,6 +106,9 @@ impl StreamDecompressor {
             ResponseEncoding::Gzip => Some(Self::Gzip(Box::new(GzDecoder::new(Vec::new())))),
             ResponseEncoding::Deflate => {
                 Some(Self::ZlibDeflate(Box::new(ZlibDecoder::new(Vec::new()))))
+            }
+            ResponseEncoding::Brotli => {
+                Some(Self::Brotli(Box::new(BrotliWriter::new(Vec::new(), 4096))))
             }
             ResponseEncoding::Zstd => zstd::stream::write::Decoder::new(Vec::new())
                 .ok()
@@ -134,6 +151,14 @@ impl StreamDecompressor {
                     chunk.to_vec()
                 }
             }
+            Self::Brotli(dec) => {
+                if dec.write_all(chunk).is_ok() {
+                    let _ = dec.flush();
+                    std::mem::take(dec.get_mut())
+                } else {
+                    chunk.to_vec()
+                }
+            }
             Self::Zstd(dec) => {
                 if dec.write_all(chunk).is_ok() {
                     let _ = dec.flush();
@@ -150,6 +175,10 @@ impl StreamDecompressor {
             Self::Gzip(dec) => dec.finish().unwrap_or_default(),
             Self::ZlibDeflate(dec) => dec.finish().unwrap_or_default(),
             Self::RawDeflate(dec) => dec.finish().unwrap_or_default(),
+            Self::Brotli(mut dec) => {
+                let _ = dec.flush();
+                dec.into_inner().unwrap_or_default()
+            }
             Self::Zstd(mut dec) => {
                 let _ = dec.flush();
                 dec.into_inner()
@@ -158,25 +187,32 @@ impl StreamDecompressor {
     }
 }
 
-/// Detected LLM provider format for an SSE stream.
+/// Detected LLM provider format for an SSE/NDJSON stream or JSON response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProvider {
     Anthropic,
     OpenAi,
     Gemini,
+    Ollama,
     Unknown,
 }
 
-/// Token accounting extracted from streaming LLM events.
+/// Token accounting extracted from streaming or JSON LLM events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
 }
 
-/// Tool/function call reconstructed from streaming deltas.
+/// Tool/function call reconstructed from streaming deltas or JSON responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedToolCall {
     pub id: Option<String>,
@@ -184,12 +220,14 @@ pub struct CapturedToolCall {
     pub arguments_json: String,
 }
 
-/// Structured summary of a completed SSE stream.
+/// Structured summary of a completed SSE/NDJSON stream or JSON LLM response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SseSummary {
     pub provider: LlmProvider,
     pub model: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub thinking: String,
     pub tool_calls: Vec<CapturedToolCall>,
     pub usage: TokenUsage,
     pub event_count: usize,
@@ -203,7 +241,8 @@ struct PartialToolCall {
     arguments_json: String,
 }
 
-/// Incremental SSE parser consuming arbitrary byte chunks without requiring full-body buffering.
+/// Incremental SSE & NDJSON parser consuming arbitrary byte chunks without requiring
+/// full-body buffering.
 #[derive(Debug)]
 pub struct SseParser {
     line_buf: Vec<u8>,
@@ -212,6 +251,7 @@ pub struct SseParser {
     provider: LlmProvider,
     model: Option<String>,
     text: String,
+    thinking: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: TokenUsage,
     event_count: usize,
@@ -225,7 +265,7 @@ impl Default for SseParser {
 }
 
 impl SseParser {
-    /// Creates a new incremental SSE parser.
+    /// Creates a new incremental SSE/NDJSON parser.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -235,6 +275,7 @@ impl SseParser {
             provider: LlmProvider::Unknown,
             model: None,
             text: String::new(),
+            thinking: String::new(),
             tool_calls: BTreeMap::new(),
             usage: TokenUsage::default(),
             event_count: 0,
@@ -242,7 +283,7 @@ impl SseParser {
         }
     }
 
-    /// Feeds a chunk of raw SSE bytes into the parser.
+    /// Feeds a chunk of raw SSE or NDJSON bytes into the parser.
     pub fn feed(&mut self, chunk: &[u8]) {
         self.line_buf.extend_from_slice(chunk);
         while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
@@ -285,6 +326,7 @@ impl SseParser {
             provider: self.provider,
             model: self.model,
             text: self.text,
+            thinking: self.thinking,
             tool_calls,
             usage: self.usage,
             event_count: self.event_count,
@@ -306,6 +348,24 @@ impl SseParser {
         } else if let Some(rest) = line.strip_prefix("data:") {
             let data = rest.strip_prefix(' ').unwrap_or(rest);
             self.current_data.push(data.to_owned());
+        } else if self.current_data.is_empty() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && let Ok(json) = serde_json::from_str::<Value>(trimmed)
+            {
+                self.event_count += 1;
+                if self.try_parse_ollama(&json) {
+                    return;
+                }
+                if self.try_parse_openai_responses(None, &json) {
+                    return;
+                }
+                if self.try_parse_openai(&json) {
+                    return;
+                }
+                let _ = self.try_parse_gemini(&json);
+            }
         }
     }
 
@@ -336,10 +396,52 @@ impl SseParser {
         if self.try_parse_anthropic(event_name.as_deref(), &json) {
             return;
         }
+        if self.try_parse_openai_responses(event_name.as_deref(), &json) {
+            return;
+        }
         if self.try_parse_openai(&json) {
             return;
         }
-        let _ = self.try_parse_gemini(&json);
+        if self.try_parse_gemini(&json) {
+            return;
+        }
+        let _ = self.try_parse_ollama(&json);
+    }
+
+    fn recompute_anthropic_total(&mut self) {
+        if self.usage.input_tokens.is_some()
+            || self.usage.output_tokens.is_some()
+            || self.usage.cache_creation_input_tokens.is_some()
+            || self.usage.cache_read_input_tokens.is_some()
+        {
+            let total = self
+                .usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(self.usage.cache_creation_input_tokens.unwrap_or(0))
+                .saturating_add(self.usage.cache_read_input_tokens.unwrap_or(0))
+                .saturating_add(self.usage.output_tokens.unwrap_or(0));
+            self.usage.total_tokens = Some(total);
+        }
+    }
+
+    fn extract_anthropic_usage(&mut self, usage: &Value) {
+        if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
+            self.usage.input_tokens = Some(inp);
+        }
+        if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
+            self.usage.output_tokens = Some(out);
+        }
+        if let Some(cc) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.usage.cache_creation_input_tokens = Some(cc);
+        }
+        if let Some(cr) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.usage.cache_read_input_tokens = Some(cr);
+        }
+        self.recompute_anthropic_total();
     }
 
     fn try_parse_anthropic(&mut self, event_name: Option<&str>, json: &Value) -> bool {
@@ -355,12 +457,8 @@ impl SseParser {
                     if let Some(m) = msg.get("model").and_then(Value::as_str) {
                         self.model = Some(m.to_owned());
                     }
-                    if let Some(inp) = msg
-                        .get("usage")
-                        .and_then(|u| u.get("input_tokens"))
-                        .and_then(Value::as_u64)
-                    {
-                        self.usage.input_tokens = Some(inp);
+                    if let Some(u) = msg.get("usage") {
+                        self.extract_anthropic_usage(u);
                     }
                 }
                 true
@@ -373,7 +471,10 @@ impl SseParser {
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(0);
                 if let Some(block) = json.get("content_block")
-                    && block.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("tool_use" | "server_tool_use")
+                    )
                 {
                     let entry = self.tool_calls.entry(idx).or_default();
                     entry.id = block.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -397,6 +498,11 @@ impl SseParser {
                                 self.text.push_str(t);
                             }
                         }
+                        Some("thinking_delta") => {
+                            if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                                self.thinking.push_str(t);
+                            }
+                        }
                         Some("input_json_delta") => {
                             if let Some(pj) = delta.get("partial_json").and_then(Value::as_str) {
                                 let entry = self.tool_calls.entry(idx).or_default();
@@ -410,15 +516,8 @@ impl SseParser {
             }
             "message_delta" => {
                 self.provider = LlmProvider::Anthropic;
-                if let Some(out) = json
-                    .get("usage")
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    self.usage.output_tokens = Some(out);
-                    if let Some(inp) = self.usage.input_tokens {
-                        self.usage.total_tokens = Some(inp.saturating_add(out));
-                    }
+                if let Some(u) = json.get("usage") {
+                    self.extract_anthropic_usage(u);
                 }
                 true
             }
@@ -427,70 +526,171 @@ impl SseParser {
                 self.completed = true;
                 true
             }
-            "content_block_stop" | "ping" => {
-                self.provider = LlmProvider::Anthropic;
+            "content_block_stop" | "ping" | "error" => {
+                if self.provider == LlmProvider::Unknown
+                    || kind != "error"
+                    || json.get("error").is_some()
+                {
+                    self.provider = LlmProvider::Anthropic;
+                }
                 true
             }
             _ => false,
         }
     }
 
-    fn try_parse_openai(&mut self, json: &Value) -> bool {
-        let Some(choices) = json.get("choices").and_then(Value::as_array) else {
+    fn try_parse_openai_responses(&mut self, event_name: Option<&str>, json: &Value) -> bool {
+        let kind = event_name.or_else(|| json.get("type").and_then(Value::as_str));
+        let Some(kind) = kind else {
             return false;
         };
+        if !kind.starts_with("response.") {
+            return false;
+        }
+        self.provider = LlmProvider::OpenAi;
+
+        match kind {
+            "response.created" | "response.in_progress" => {
+                if let Some(resp) = json.get("response")
+                    && let Some(m) = resp.get("model").and_then(Value::as_str)
+                {
+                    self.model = Some(m.to_owned());
+                }
+            }
+            "response.output_text.delta" => {
+                if let Some(delta) = json.get("delta").and_then(Value::as_str) {
+                    self.text.push_str(delta);
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(delta) = json.get("delta").and_then(Value::as_str) {
+                    self.thinking.push_str(delta);
+                }
+            }
+            "response.output_item.added" => {
+                let idx = json
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(self.tool_calls.len());
+                if let Some(item) = json.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+                {
+                    let entry = self.tool_calls.entry(idx).or_default();
+                    entry.id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        entry.name = name.to_owned();
+                    }
+                    if let Some(args) = item.get("arguments").and_then(Value::as_str)
+                        && !args.is_empty()
+                    {
+                        entry.arguments_json.push_str(args);
+                    }
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let idx = json
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                if let Some(delta) = json.get("delta").and_then(Value::as_str) {
+                    let entry = self.tool_calls.entry(idx).or_default();
+                    entry.arguments_json.push_str(delta);
+                }
+            }
+            "response.completed" | "response.done" | "response.incomplete" | "response.failed" => {
+                self.completed = true;
+                if let Some(resp) = json.get("response") {
+                    if let Some(m) = resp.get("model").and_then(Value::as_str) {
+                        self.model = Some(m.to_owned());
+                    }
+                    if let Some(usage) = resp.get("usage") {
+                        extract_openai_responses_usage(usage, &mut self.usage);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        true
+    }
+
+    fn try_parse_openai(&mut self, json: &Value) -> bool {
+        let choices_opt = json.get("choices").and_then(Value::as_array);
+        let is_chat_chunk = json
+            .get("object")
+            .and_then(Value::as_str)
+            .is_some_and(|o| o.starts_with("chat.completion"));
+        let is_usage_only_chunk = choices_opt.is_none()
+            && json.get("usage").is_some()
+            && (is_chat_chunk
+                || self.provider == LlmProvider::OpenAi
+                || json
+                    .get("usage")
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .is_some());
+
+        if choices_opt.is_none() && !is_usage_only_chunk {
+            return false;
+        }
         self.provider = LlmProvider::OpenAi;
 
         if let Some(m) = json.get("model").and_then(Value::as_str) {
             self.model = Some(m.to_owned());
         }
 
-        for choice in choices {
-            if let Some(delta) = choice.get("delta") {
-                if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                    self.text.push_str(content);
-                }
-                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        let idx = tc
-                            .get("index")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(0);
-                        let entry = self.tool_calls.entry(idx).or_default();
-                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                            entry.id = Some(id.to_owned());
-                        }
-                        if let Some(func) = tc.get("function") {
-                            if let Some(name) = func.get("name").and_then(Value::as_str) {
-                                entry.name.push_str(name);
+        if let Some(choices) = choices_opt {
+            for choice in choices {
+                if let Some(delta) = choice.get("delta") {
+                    if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                        self.text.push_str(content);
+                    }
+                    if let Some(reasoning) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                    {
+                        self.thinking.push_str(reasoning);
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok())
+                                .unwrap_or(0);
+                            let entry = self.tool_calls.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                entry.id = Some(id.to_owned());
                             }
-                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                entry.arguments_json.push_str(args);
+                            if let Some(func) = tc.get("function") {
+                                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                    entry.name.push_str(name);
+                                }
+                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                    entry.arguments_json.push_str(args);
+                                }
                             }
                         }
                     }
                 }
-            }
-            if choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .is_some()
-            {
-                self.completed = true;
+                if choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    self.completed = true;
+                }
             }
         }
 
         if let Some(usage) = json.get("usage") {
-            if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.input_tokens = Some(p);
-            }
-            if let Some(c) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.usage.output_tokens = Some(c);
-            }
-            if let Some(t) = usage.get("total_tokens").and_then(Value::as_u64) {
-                self.usage.total_tokens = Some(t);
-            }
+            extract_openai_chat_usage(usage, &mut self.usage);
         }
 
         true
@@ -513,8 +713,13 @@ impl SseParser {
                 .and_then(Value::as_array)
             {
                 for part in parts {
+                    let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        self.text.push_str(text);
+                        if is_thought {
+                            self.thinking.push_str(text);
+                        } else {
+                            self.text.push_str(text);
+                        }
                     }
                     if let Some(fc) = part.get("functionCall")
                         && let Some(name) = fc.get("name").and_then(Value::as_str)
@@ -541,19 +746,375 @@ impl SseParser {
         }
 
         if let Some(usage) = json.get("usageMetadata") {
-            if let Some(p) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-                self.usage.input_tokens = Some(p);
-            }
-            if let Some(c) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                self.usage.output_tokens = Some(c);
-            }
-            if let Some(t) = usage.get("totalTokenCount").and_then(Value::as_u64) {
-                self.usage.total_tokens = Some(t);
-            }
+            extract_gemini_usage(usage, &mut self.usage);
         }
 
         true
     }
+
+    fn try_parse_ollama(&mut self, json: &Value) -> bool {
+        let Some(model) = json.get("model").and_then(Value::as_str) else {
+            return false;
+        };
+        let has_ollama_shape = json.get("done").is_some()
+            && (json.get("message").is_some() || json.get("response").is_some());
+        if !has_ollama_shape {
+            return false;
+        }
+        self.provider = LlmProvider::Ollama;
+        self.model = Some(model.to_owned());
+
+        if let Some(msg) = json.get("message") {
+            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                self.text.push_str(content);
+            }
+            if let Some(thinking) = msg.get("thinking").and_then(Value::as_str) {
+                self.thinking.push_str(thinking);
+            }
+            if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    if let Some(func) = tc.get("function")
+                        && let Some(name) = func.get("name").and_then(Value::as_str)
+                    {
+                        let next_idx = self.tool_calls.len();
+                        let args_json = func
+                            .get("arguments")
+                            .map(|v| {
+                                if let Some(s) = v.as_str() {
+                                    s.to_owned()
+                                } else {
+                                    serde_json::to_string(v).unwrap_or_default()
+                                }
+                            })
+                            .unwrap_or_else(|| "{}".to_owned());
+                        self.tool_calls.insert(
+                            next_idx,
+                            PartialToolCall {
+                                id: None,
+                                name: name.to_owned(),
+                                arguments_json: args_json,
+                            },
+                        );
+                    }
+                }
+            }
+        } else if let Some(resp_text) = json.get("response").and_then(Value::as_str) {
+            self.text.push_str(resp_text);
+        }
+
+        if json.get("done").and_then(Value::as_bool) == Some(true) {
+            self.completed = true;
+        }
+        if let Some(inp) = json.get("prompt_eval_count").and_then(Value::as_u64) {
+            self.usage.input_tokens = Some(inp);
+        }
+        if let Some(out) = json.get("eval_count").and_then(Value::as_u64) {
+            self.usage.output_tokens = Some(out);
+        }
+        if self.usage.input_tokens.is_some() || self.usage.output_tokens.is_some() {
+            self.usage.total_tokens = Some(
+                self.usage
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.usage.output_tokens.unwrap_or(0)),
+            );
+        }
+
+        true
+    }
+}
+
+fn extract_openai_responses_usage(usage: &Value, dst: &mut TokenUsage) {
+    if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
+        dst.input_tokens = Some(inp);
+    }
+    if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
+        dst.output_tokens = Some(out);
+    }
+    if let Some(tot) = usage.get("total_tokens").and_then(Value::as_u64) {
+        dst.total_tokens = Some(tot);
+    }
+    if let Some(cached) = usage
+        .get("input_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+    {
+        dst.cache_read_input_tokens = Some(cached);
+    }
+    if let Some(reasoning) = usage
+        .get("output_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+    {
+        dst.reasoning_tokens = Some(reasoning);
+    }
+}
+
+fn extract_openai_chat_usage(usage: &Value, dst: &mut TokenUsage) {
+    if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+        dst.input_tokens = Some(p);
+    }
+    if let Some(c) = usage.get("completion_tokens").and_then(Value::as_u64) {
+        dst.output_tokens = Some(c);
+    }
+    if let Some(t) = usage.get("total_tokens").and_then(Value::as_u64) {
+        dst.total_tokens = Some(t);
+    }
+    if let Some(cached) = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+    {
+        dst.cache_read_input_tokens = Some(cached);
+    }
+    if let Some(reasoning) = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+    {
+        dst.reasoning_tokens = Some(reasoning);
+    }
+}
+
+fn extract_gemini_usage(usage: &Value, dst: &mut TokenUsage) {
+    if let Some(p) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+        dst.input_tokens = Some(p);
+    }
+    if let Some(c) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
+        dst.output_tokens = Some(c);
+    }
+    if let Some(t) = usage.get("totalTokenCount").and_then(Value::as_u64) {
+        dst.total_tokens = Some(t);
+    }
+    if let Some(thoughts) = usage.get("thoughtsTokenCount").and_then(Value::as_u64) {
+        dst.reasoning_tokens = Some(thoughts);
+    }
+    if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+        dst.cache_read_input_tokens = Some(cached);
+    }
+}
+
+/// Parses a non-streaming `application/json` LLM response body into an [`SseSummary`].
+///
+/// Supports Anthropic Messages JSON, OpenAI Chat Completions JSON, OpenAI Responses JSON
+/// (`object == "response"`), Gemini `generateContent` JSON, and Ollama `/api/chat` /
+/// `/api/generate` JSON. Returns `None` for non-LLM JSON payloads.
+#[must_use]
+pub fn parse_json_llm_response(bytes: &[u8]) -> Option<SseSummary> {
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = json.as_object()?;
+
+    // 1. Anthropic Messages JSON: `type == "message"` and `content` array.
+    if obj.get("type").and_then(Value::as_str) == Some("message")
+        && let Some(content) = obj.get("content").and_then(Value::as_array)
+    {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut tool_calls = Vec::new();
+        for block in content {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(t);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                        thinking.push_str(t);
+                    }
+                }
+                Some("tool_use" | "server_tool_use") => {
+                    if let Some(name) = block.get("name").and_then(Value::as_str) {
+                        let args_json = block
+                            .get("input")
+                            .map(|v| serde_json::to_string(v).unwrap_or_default())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        tool_calls.push(CapturedToolCall {
+                            id: block.get("id").and_then(Value::as_str).map(str::to_owned),
+                            name: name.to_owned(),
+                            arguments_json: args_json,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut usage = TokenUsage::default();
+        if let Some(u) = obj.get("usage") {
+            if let Some(inp) = u.get("input_tokens").and_then(Value::as_u64) {
+                usage.input_tokens = Some(inp);
+            }
+            if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
+                usage.output_tokens = Some(out);
+            }
+            if let Some(cc) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                usage.cache_creation_input_tokens = Some(cc);
+            }
+            if let Some(cr) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                usage.cache_read_input_tokens = Some(cr);
+            }
+            let total = usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+                .saturating_add(usage.output_tokens.unwrap_or(0));
+            if total > 0 {
+                usage.total_tokens = Some(total);
+            }
+        }
+        return Some(SseSummary {
+            provider: LlmProvider::Anthropic,
+            model: obj.get("model").and_then(Value::as_str).map(str::to_owned),
+            text,
+            thinking,
+            tool_calls,
+            usage,
+            event_count: 1,
+            completed: true,
+        });
+    }
+
+    // 2. OpenAI Responses JSON: `object == "response"` and `output` array.
+    if obj.get("object").and_then(Value::as_str) == Some("response")
+        && let Some(output) = obj.get("output").and_then(Value::as_array)
+    {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut tool_calls = Vec::new();
+        for item in output {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                text.push_str(t);
+                            }
+                        }
+                    }
+                }
+                Some("reasoning") => {
+                    if let Some(summaries) = item.get("summary").and_then(Value::as_array) {
+                        for s in summaries {
+                            if let Some(t) = s.get("text").and_then(Value::as_str) {
+                                thinking.push_str(t);
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        let args_json = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}")
+                            .to_owned();
+                        tool_calls.push(CapturedToolCall {
+                            id: item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            name: name.to_owned(),
+                            arguments_json: args_json,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut usage = TokenUsage::default();
+        if let Some(u) = obj.get("usage") {
+            extract_openai_responses_usage(u, &mut usage);
+        }
+        return Some(SseSummary {
+            provider: LlmProvider::OpenAi,
+            model: obj.get("model").and_then(Value::as_str).map(str::to_owned),
+            text,
+            thinking,
+            tool_calls,
+            usage,
+            event_count: 1,
+            completed: true,
+        });
+    }
+
+    // 3. OpenAI Chat Completions JSON: `choices` array.
+    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut tool_calls = Vec::new();
+        for choice in choices {
+            if let Some(msg) = choice.get("message") {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    text.push_str(c);
+                }
+                if let Some(r) = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
+                    thinking.push_str(r);
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if let Some(func) = tc.get("function")
+                            && let Some(name) = func.get("name").and_then(Value::as_str)
+                        {
+                            tool_calls.push(CapturedToolCall {
+                                id: tc.get("id").and_then(Value::as_str).map(str::to_owned),
+                                name: name.to_owned(),
+                                arguments_json: func
+                                    .get("arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("{}")
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut usage = TokenUsage::default();
+        if let Some(u) = obj.get("usage") {
+            extract_openai_chat_usage(u, &mut usage);
+        }
+        return Some(SseSummary {
+            provider: LlmProvider::OpenAi,
+            model: obj.get("model").and_then(Value::as_str).map(str::to_owned),
+            text,
+            thinking,
+            tool_calls,
+            usage,
+            event_count: 1,
+            completed: true,
+        });
+    }
+
+    // 4. Gemini JSON: `candidates` array.
+    if obj.get("candidates").and_then(Value::as_array).is_some() {
+        let mut parser = SseParser::new();
+        parser.event_count = 1;
+        if parser.try_parse_gemini(&json) {
+            let mut summary = parser.finish();
+            summary.completed = true;
+            return Some(summary);
+        }
+    }
+
+    // 5. Ollama JSON: `model` + `done` + (`message` or `response`).
+    if obj.get("model").is_some()
+        && obj.get("done").is_some()
+        && (obj.get("message").is_some() || obj.get("response").is_some())
+    {
+        let mut parser = SseParser::new();
+        parser.event_count = 1;
+        if parser.try_parse_ollama(&json) {
+            return Some(parser.finish());
+        }
+    }
+
+    None
 }
 
 /// Zero-buffer `hyper::body::Body` wrapper that forwards every upstream SSE frame immediately

@@ -1,24 +1,32 @@
-//! Execution (`blood run`) and hermetic offline VCR replay (`blood replay`) command handlers.
+//! Execution (`blood run`), hermetic offline VCR replay (`blood replay`), and internal
+//! PATH command shim (`blood __shim`) handlers.
 
 use crate::config::load_and_apply_config;
 use anyhow::{Result, bail};
-use blood_core::{StepId, StepKind, now_ms};
+use blood_core::{ExitCode, StepId, StepKind, now_ms};
 use blood_exec::{
     CircuitBreakerConfig, CircuitBreakerState, CommandPolicyGuard, CommandSupervisor, ExecError,
-    ExecMode, ExecRequest, IsolationTier, PolicyConfig,
+    ExecMode, ExecRequest, IsolationTier, PolicyConfig, PolicyDecision,
 };
 use blood_proxy::{
-    EphemeralCa, MitmProxy, PhantomVault, ProxyConfig, VCR_ARTIFACT_KIND, VcrCassette, VcrExchange,
-    VcrMode,
+    DEFAULT_NO_PROXY, EphemeralCa, MitmProxy, PhantomVault, ProxyConfig, VCR_ARTIFACT_KIND,
+    VcrCassette, VcrExchange, VcrMode,
 };
 use blood_store::{BloodStore, DirtyTracker};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
-use tempfile::NamedTempFile;
+use std::sync::{Arc, Mutex, mpsc};
+use tempfile::{NamedTempFile, TempDir};
+
+/// Environment variable storing the active `blood` PATH shim directory.
+const BLOOD_SHIM_DIR_ENV: &str = "BLOOD_SHIM_DIR";
+
+/// Commands shimmed in `PATH` when `shim_child_commands` is enabled.
+const SHIMMED_COMMANDS: &[&str] = &["sh", "bash", "rm", "git", "curl", "wget", "dd", "chmod"];
 
 /// Options for `blood run`.
 pub struct RunOptions {
@@ -30,6 +38,9 @@ pub struct RunOptions {
     pub max_repeats: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub piped: bool,
+    pub no_proxy: bool,
+    pub no_shims: bool,
+    pub json_output: bool,
     pub command: Vec<String>,
 }
 
@@ -54,6 +65,8 @@ pub struct RunOutput {
     pub files_changed: usize,
     pub vcr_exchanges_recorded: usize,
     pub output: String,
+    #[serde(skip)]
+    pub streamed_live: bool,
 }
 
 /// Structured output emitted by `blood replay`.
@@ -68,27 +81,126 @@ pub struct ReplayOutput {
     pub output: String,
 }
 
-/// RAII temporary CA certificate file stored inside `.blood/` with unique random name
-/// and `0o600` permissions via `tempfile::NamedTempFile::new_in`.
-struct TempCaFile {
-    file: NamedTempFile,
+/// Pair of RAII `0o600` temporary CA files stored inside `.blood/`:
+/// - `ephemeral_ca_file`: ephemeral CA + any pre-existing `NODE_EXTRA_CA_CERTS` (for Node.js).
+/// - `ca_bundle_file`: ephemeral CA + system root CAs (for `SSL_CERT_FILE`, Python, curl, git, etc.).
+struct TempCaFiles {
+    ephemeral_ca_file: NamedTempFile,
+    ca_bundle_file: NamedTempFile,
 }
 
-impl TempCaFile {
-    fn write(root: &Path, pem: &str) -> Result<Self> {
+impl TempCaFiles {
+    fn write(root: &Path, ca: &EphemeralCa) -> Result<Self> {
         let dir = root.join(".blood");
         fs::create_dir_all(&dir)?;
-        let mut file = tempfile::Builder::new()
+
+        // Node.js `NODE_EXTRA_CA_CERTS` appends to its built-in roots; preserve any user-configured
+        // `NODE_EXTRA_CA_CERTS` file if already present in the parent environment.
+        let mut node_extra_pem = ca.ca_cert_pem().to_owned();
+        if let Ok(existing_path) = std::env::var("NODE_EXTRA_CA_CERTS")
+            && !existing_path.is_empty()
+            && let Ok(existing_pem) = fs::read_to_string(&existing_path)
+        {
+            if !node_extra_pem.ends_with('\n') {
+                node_extra_pem.push('\n');
+            }
+            node_extra_pem.push_str(&existing_pem);
+        }
+
+        let mut ephemeral_ca_file = tempfile::Builder::new()
             .prefix("ephemeral-ca-")
             .suffix(".pem")
             .tempfile_in(&dir)?;
-        file.write_all(pem.as_bytes())?;
-        file.flush()?;
-        Ok(Self { file })
+        ephemeral_ca_file.write_all(node_extra_pem.as_bytes())?;
+        ephemeral_ca_file.flush()?;
+
+        let bundle_pem = ca.ca_bundle_pem();
+        let mut ca_bundle_file = tempfile::Builder::new()
+            .prefix("ca-bundle-")
+            .suffix(".pem")
+            .tempfile_in(&dir)?;
+        ca_bundle_file.write_all(bundle_pem.as_bytes())?;
+        ca_bundle_file.flush()?;
+
+        Ok(Self {
+            ephemeral_ca_file,
+            ca_bundle_file,
+        })
+    }
+
+    fn ephemeral_path(&self) -> &Path {
+        self.ephemeral_ca_file.path()
+    }
+
+    fn bundle_path(&self) -> &Path {
+        self.ca_bundle_file.path()
+    }
+}
+
+/// RAII temporary directory containing executable `PATH` shims for policy-checking child commands.
+struct TempShimDir {
+    dir: TempDir,
+}
+
+impl TempShimDir {
+    #[cfg(unix)]
+    fn create(root: &Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp_parent = root.join(".blood").join("tmp");
+        fs::create_dir_all(&tmp_parent)?;
+        let dir = tempfile::Builder::new()
+            .prefix("shims-")
+            .tempdir_in(&tmp_parent)?;
+
+        let blood_exe = std::env::current_exe()?;
+        let exe_escaped = shell_escape_single(&blood_exe.to_string_lossy());
+        let root_escaped = shell_escape_single(&root.to_string_lossy());
+
+        for &prog in SHIMMED_COMMANDS {
+            let script_path = dir.path().join(prog);
+            let script = format!(
+                "#!/bin/sh\nexec {exe_escaped} --dir {root_escaped} __shim {prog} \"$@\"\n"
+            );
+            fs::write(&script_path, script)?;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+        }
+
+        Ok(Self { dir })
+    }
+
+    #[cfg(not(unix))]
+    fn create(root: &Path) -> Result<Self> {
+        let tmp_parent = root.join(".blood").join("tmp");
+        fs::create_dir_all(&tmp_parent)?;
+        let dir = tempfile::Builder::new()
+            .prefix("shims-")
+            .tempdir_in(&tmp_parent)?;
+        Ok(Self { dir })
     }
 
     fn path(&self) -> &Path {
-        self.file.path()
+        self.dir.path()
+    }
+}
+
+/// RAII guard restoring terminal mode when exiting interactive PTY execution.
+struct RawModeGuard {
+    active: bool,
+}
+
+impl RawModeGuard {
+    fn enter() -> Self {
+        let active = crossterm::terminal::enable_raw_mode().is_ok();
+        Self { active }
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
     }
 }
 
@@ -99,7 +211,7 @@ struct SignalWatcher {
 }
 
 impl SignalWatcher {
-    fn install(rt: &tokio::runtime::Runtime) -> Self {
+    fn install(rt: &tokio::runtime::Runtime, interactive: bool) -> Self {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let signal_exit_code = Arc::new(AtomicI32::new(130));
         let flag_clone = Arc::clone(&cancel_flag);
@@ -110,28 +222,60 @@ impl SignalWatcher {
             {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut sigterm = signal(SignalKind::terminate()).ok();
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        code_clone.store(130, Ordering::SeqCst);
-                        flag_clone.store(true, Ordering::SeqCst);
-                    }
-                    _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
+                let mut sighup = signal(SignalKind::hangup()).ok();
+                if interactive {
+                    // In interactive raw-mode PTY sessions, Ctrl-C flows to the child PTY;
+                    // only cancel on SIGTERM or SIGHUP.
+                    tokio::select! {
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            code_clone.store(143, Ordering::SeqCst);
+                            flag_clone.store(true, Ordering::SeqCst);
                         }
-                    } => {
-                        code_clone.store(143, Ordering::SeqCst);
-                        flag_clone.store(true, Ordering::SeqCst);
+                        _ = async {
+                            if let Some(ref mut s) = sighup {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            code_clone.store(129, Ordering::SeqCst);
+                            flag_clone.store(true, Ordering::SeqCst);
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            code_clone.store(130, Ordering::SeqCst);
+                            flag_clone.store(true, Ordering::SeqCst);
+                        }
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            code_clone.store(143, Ordering::SeqCst);
+                            flag_clone.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             }
             #[cfg(not(unix))]
             {
-                let _ = tokio::signal::ctrl_c().await;
-                code_clone.store(130, Ordering::SeqCst);
-                flag_clone.store(true, Ordering::SeqCst);
+                if interactive {
+                    std::future::pending::<()>().await;
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                    code_clone.store(130, Ordering::SeqCst);
+                    flag_clone.store(true, Ordering::SeqCst);
+                }
             }
         });
 
@@ -172,46 +316,90 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
     };
     let policy_guard = CommandPolicyGuard::new(root, policy_cfg);
 
-    let timeout_secs = opts.timeout_secs.unwrap_or(effective.timeout_secs);
-    let mut request = build_exec_request(&opts.command, root, opts.piped, timeout_secs)?;
+    let interactive = !opts.piped
+        && !opts.json_output
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+
+    let timeout_secs_opt = if interactive {
+        // Interactive coding-agent sessions have no artificial 60s timeout unless explicitly set.
+        opts.timeout_secs
+    } else {
+        Some(opts.timeout_secs.unwrap_or(effective.timeout_secs))
+    };
+
+    let mut request = build_exec_request(&opts.command, root, opts.piped, timeout_secs_opt)?;
     request.apply_seccomp = effective.apply_seccomp;
+    request.seccomp_profile = effective.seccomp_profile;
     request = request.with_vault(&vault);
+    // Scrub ALL_PROXY so tools do not bypass our HTTP/HTTPS MITM proxy via inherited SOCKS proxies.
+    request.scrub_env_keys.push("ALL_PROXY".to_owned());
+    request.scrub_env_keys.push("all_proxy".to_owned());
+
+    let partial_output_sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+    request.partial_output = Some(Arc::clone(&partial_output_sink));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    let sig_watcher = SignalWatcher::install(&rt);
+    let sig_watcher = SignalWatcher::install(&rt, interactive);
     request.cancel_flag = Some(Arc::clone(&sig_watcher.cancel_flag));
 
-    let ca = Arc::new(EphemeralCa::generate()?);
-    let ca_file = TempCaFile::write(root, ca.ca_cert_pem())?;
-    let vault_arc = Arc::new(Mutex::new(vault.clone()));
-    let cassette_arc = Arc::new(Mutex::new(VcrCassette::new()));
+    // Set up interactive PTY forwarding, live stdout, raw mode, and SIGWINCH resize listener.
+    let mut _raw_mode_guard: Option<RawModeGuard> = None;
+    let mut sigwinch_task: Option<tokio::task::JoinHandle<()>> = None;
+    if interactive {
+        request.forward_stdin = true;
+        request.stream_stdout = true;
+        if let Ok((cols, rows)) = crossterm::terminal::size() {
+            request.pty_cols = cols;
+            request.pty_rows = rows;
+        }
+        _raw_mode_guard = Some(RawModeGuard::enter());
 
-    let proxy_cfg = ProxyConfig {
-        no_proxy: effective.no_proxy.clone(),
-        vcr_mode: if opts.vcr_record {
-            VcrMode::Record
-        } else {
-            VcrMode::Passthrough
-        },
-        ..ProxyConfig::default()
-    };
-
-    let proxy_handle = rt.block_on(MitmProxy::start(
-        proxy_cfg,
-        Arc::clone(&ca),
-        Arc::clone(&vault_arc),
-        Arc::clone(&cassette_arc),
-        None,
-    ))?;
-
-    let proxy_url = proxy_handle.proxy_url();
-    let proxy_env = proxy_handle.child_env_vars(ca_file.path())?;
-    for (k, v) in proxy_env {
-        request.env.insert(k, v);
+        #[cfg(unix)]
+        {
+            let (resize_tx, resize_rx) = mpsc::channel::<(u16, u16)>();
+            request.pty_resize_rx = Some(Arc::new(Mutex::new(Some(resize_rx))));
+            sigwinch_task = Some(rt.spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                if let Ok(mut sigwinch) = signal(SignalKind::window_change()) {
+                    while sigwinch.recv().await.is_some() {
+                        if let Ok((cols, rows)) = crossterm::terminal::size()
+                            && resize_tx.send((rows, cols)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
     }
+
+    // Install PATH command shims if enabled (Unix).
+    let _shim_dir = if !opts.no_shims && effective.shim_child_commands && cfg!(unix) {
+        let dir = TempShimDir::create(root)?;
+        let shim_path_str = dir.path().to_string_lossy().into_owned();
+        let existing_path = request
+            .env
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let new_path = if existing_path.is_empty() {
+            shim_path_str.clone()
+        } else {
+            format!("{shim_path_str}:{existing_path}")
+        };
+        request.env.insert("PATH".to_owned(), new_path);
+        request
+            .env
+            .insert(BLOOD_SHIM_DIR_ENV.to_owned(), shim_path_str);
+        Some(dir)
+    } else {
+        None
+    };
 
     // Precedence: CLI flags > .blood.toml > defaults.
     let mut breaker_cfg = CircuitBreakerConfig::default();
@@ -228,41 +416,164 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
     let mut breaker = CircuitBreakerState::new(breaker_cfg, started_ms);
     hydrate_breaker_from_store(&store, &mut breaker);
 
-    let dirty_tracker = DirtyTracker::watch(root).ok();
+    let store_arc = Arc::new(Mutex::new(store));
+    let breaker_arc = Arc::new(Mutex::new(breaker));
+    let breaker_tripped_err: Arc<Mutex<Option<ExecError>>> = Arc::new(Mutex::new(None));
+    let dirty_tracker = DirtyTracker::watch(root).ok().map(Arc::new);
+
+    // Optionally start local MITM proxy with live store recording, per-turn snapshots & cost breakers.
+    let cassette_arc = Arc::new(Mutex::new(VcrCassette::new()));
+    let (proxy_handle, ca_files, proxy_url) = if opts.no_proxy {
+        (None, None, String::new())
+    } else {
+        let ca = Arc::new(EphemeralCa::generate()?);
+        let ca_files = TempCaFiles::write(root, &ca)?;
+        let vault_arc = Arc::new(Mutex::new(vault.clone()));
+
+        let merged_no_proxy = merge_no_proxy_hosts(&effective.no_proxy);
+
+        let cb_store = Arc::clone(&store_arc);
+        let cb_breaker = Arc::clone(&breaker_arc);
+        let cb_tripped = Arc::clone(&breaker_tripped_err);
+        let cb_cancel = Arc::clone(&sig_watcher.cancel_flag);
+        let cb_dirty = dirty_tracker.clone();
+
+        let proxy_cfg = ProxyConfig {
+            no_proxy: merged_no_proxy,
+            vcr_mode: if opts.vcr_record {
+                VcrMode::Record
+            } else {
+                VcrMode::Passthrough
+            },
+            on_llm_turn: Some(Arc::new(move |summary, cost_usd| {
+                // 1. Capture incremental filesystem snapshot for dirty paths changed during this turn.
+                if let Some(ref tracker) = cb_dirty {
+                    let paths = tracker.take_dirty();
+                    if !paths.is_empty()
+                        && let Ok(mut st) = cb_store.lock()
+                    {
+                        let model_label = summary.model.as_deref().unwrap_or("llm");
+                        let _ = st.snapshot_working_tree(
+                            &format!("Per-turn snapshot ({model_label})"),
+                            StepKind::FsSnapshot,
+                            Some(paths.as_slice()),
+                        );
+                    }
+                }
+                // 2. Enforce live step/cost circuit breakers immediately on each LLM turn.
+                let ts_ms = u64::try_from(now_ms()).unwrap_or(0);
+                if let Ok(mut brk) = cb_breaker.lock()
+                    && let Err(err) = brk.record_step(None, cost_usd.unwrap_or(0.0), ts_ms)
+                {
+                    if let Ok(mut tripped) = cb_tripped.lock()
+                        && tripped.is_none()
+                    {
+                        *tripped = Some(err);
+                    }
+                    cb_cancel.store(true, Ordering::SeqCst);
+                }
+            })),
+            ..ProxyConfig::default()
+        };
+
+        let handle = rt.block_on(MitmProxy::start(
+            proxy_cfg,
+            Arc::clone(&ca),
+            Arc::clone(&vault_arc),
+            Arc::clone(&cassette_arc),
+            Some(Arc::clone(&store_arc)),
+        ))?;
+
+        let url = handle.proxy_url();
+        let proxy_env =
+            handle.child_env_vars_with_bundle(ca_files.ephemeral_path(), ca_files.bundle_path())?;
+        for (k, v) in proxy_env {
+            request.env.insert(k, v);
+        }
+        (Some(handle), Some(ca_files), url)
+    };
+
+    let display_cmd = format_command_summary(&opts.command);
+
+    // Pre-check circuit breaker before spawning (without holding any lock during child execution).
+    {
+        let mut brk = breaker_arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("breaker lock poisoned"))?;
+        brk.check_wall_time_monotonic()?;
+        brk.record_command(&display_cmd, u64::try_from(now_ms()).unwrap_or(0))?;
+    }
 
     let supervisor = CommandSupervisor::new(root)
         .with_policy_guard(Some(policy_guard))
         .with_vault_mask(&vault)?;
 
-    let display_cmd = format_command_summary(&opts.command);
     let started_exec_ms = now_ms();
-    let exec_result = supervisor.run(&request, Some(&mut breaker), Some(&mut store));
+    // Pass `None` for breaker/store so locks are never held while the child runs and proxy
+    // callbacks record live per-turn steps/snapshots.
+    let exec_result = supervisor.run(&request, None, None);
 
-    // Always drain & shut down proxy and drop ephemeral CA file before persisting or returning.
-    rt.block_on(proxy_handle.shutdown());
-    let recorded_exchanges: Vec<VcrExchange> = cassette_arc
-        .lock()
-        .map(|guard| guard.exchanges().to_vec())
-        .unwrap_or_default();
-    drop(ca_file);
+    // Restore terminal mode and stop resize listener before printing summary.
+    drop(_raw_mode_guard);
+    if let Some(task) = sigwinch_task {
+        task.abort();
+    }
+
+    // Always drain & shut down proxy and drop ephemeral CA files before persisting or returning.
+    if let Some(handle) = proxy_handle {
+        rt.block_on(handle.shutdown());
+    }
+    drop(ca_files);
+
+    let vcr_exchanges_recorded = if opts.vcr_record {
+        cassette_arc
+            .lock()
+            .map(|guard| guard.exchanges().len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     let signal_code = sig_watcher.exit_code();
     sig_watcher.stop();
 
-    // Persist recorded VCR exchanges even if the command timed out, was cancelled, or tripped a breaker.
-    let mut vcr_exchanges_recorded = 0_usize;
-    if opts.vcr_record {
-        for exchange in &recorded_exchanges {
-            let _ = VcrCassette::persist_exchange(&mut store, exchange)?;
-            vcr_exchanges_recorded += 1;
-        }
-    }
+    let mut store = store_arc
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+
+    // Check if a live per-turn circuit breaker tripped and cancelled the child.
+    let live_breaker_err = breaker_tripped_err.lock().ok().and_then(|mut g| g.take());
 
     match exec_result {
         Ok(outcome) => {
+            if let Some(breaker_err) = live_breaker_err {
+                let _ = capture_post_run_snapshot(
+                    &mut store,
+                    dirty_tracker.as_deref(),
+                    &format!("Partial snapshot on live breaker ({display_cmd})"),
+                );
+                return Err(breaker_err.into());
+            }
+
+            let step_meta = serde_json::json!({
+                "command": outcome.command,
+                "exit_code": outcome.exit_code,
+                "duration_ms": outcome.duration_ms,
+            })
+            .to_string();
+            let exec_step = store.record_step(
+                StepKind::ExecCommand,
+                &format!(
+                    "exec (exit {}, {}ms): {}",
+                    outcome.exit_code, outcome.duration_ms, outcome.command
+                ),
+                Some(outcome.output.as_bytes()),
+                Some(&step_meta),
+            )?;
+
             let (snapshot_step_id, files_changed) = capture_post_run_snapshot(
                 &mut store,
-                dirty_tracker.as_ref(),
+                dirty_tracker.as_deref(),
                 &format!("Post-run snapshot: {}", outcome.command),
             )?;
 
@@ -272,14 +583,30 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
                 duration_ms: outcome.duration_ms,
                 isolation_tier: outcome.isolation_tier,
                 proxy_url,
-                step_id: outcome.step_id,
+                step_id: Some(exec_step.id.to_string()),
                 snapshot_step_id,
                 files_changed,
                 vcr_exchanges_recorded,
                 output: outcome.output,
+                streamed_live: interactive,
             })
         }
         Err(ExecError::Cancelled) => {
+            let partial_bytes = partial_output_sink
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let partial_str = String::from_utf8_lossy(&partial_bytes).into_owned();
+
+            if let Some(breaker_err) = live_breaker_err {
+                let _ = capture_post_run_snapshot(
+                    &mut store,
+                    dirty_tracker.as_deref(),
+                    &format!("Partial snapshot on live breaker ({display_cmd})"),
+                );
+                return Err(breaker_err.into());
+            }
+
             let duration_ms = u64::try_from((now_ms() - started_exec_ms).max(0)).unwrap_or(0);
             let meta = serde_json::json!({
                 "command": display_cmd,
@@ -292,13 +619,17 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
                 .record_step(
                     StepKind::ExecCommand,
                     &format!("Aborted (signal {signal_code}): {display_cmd}"),
-                    None,
+                    if partial_bytes.is_empty() {
+                        None
+                    } else {
+                        Some(partial_bytes.as_slice())
+                    },
                     Some(&meta),
                 )
                 .ok();
             let (snapshot_step_id, files_changed) = capture_post_run_snapshot(
                 &mut store,
-                dirty_tracker.as_ref(),
+                dirty_tracker.as_deref(),
                 &format!("Partial post-signal snapshot: {display_cmd}"),
             )?;
 
@@ -319,19 +650,148 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
                 snapshot_step_id,
                 files_changed,
                 vcr_exchanges_recorded,
-                output: String::new(),
+                output: partial_str,
+                streamed_live: interactive,
             })
+        }
+        Err(ExecError::PolicyDenied {
+            rule,
+            command,
+            reason,
+        }) => {
+            let meta = serde_json::json!({
+                "policy_denied": true,
+                "rule": rule,
+                "command": command,
+                "reason": reason,
+            })
+            .to_string();
+            let _ = store.record_step(
+                StepKind::PolicyDenial,
+                &format!("DENIED [{rule}]: {command}"),
+                None,
+                Some(&meta),
+            );
+            Err(ExecError::PolicyDenied {
+                rule,
+                command,
+                reason,
+            }
+            .into())
         }
         Err(err) => {
             // Persist any partial working-tree modifications before propagating timeout/breaker/policy error.
             let _ = capture_post_run_snapshot(
                 &mut store,
-                dirty_tracker.as_ref(),
+                dirty_tracker.as_deref(),
                 &format!("Partial snapshot on error ({display_cmd})"),
             );
             Err(err.into())
         }
     }
+}
+
+/// Executes `blood __shim <program> [args...]` to policy-check nested child commands before
+/// delegating to the real binary on `PATH`.
+pub fn execute_internal_shim(root: &Path, program: &str, args: &[String]) -> Result<i32> {
+    let custom_rules = if let Ok(mut store) = BloodStore::open(root)
+        && let Ok(eff) = load_and_apply_config(root, &mut store)
+    {
+        eff.blood_config.policies
+    } else {
+        Vec::new()
+    };
+
+    let policy_cfg = PolicyConfig {
+        custom_rules,
+        ..PolicyConfig::default()
+    };
+    let guard = CommandPolicyGuard::new(root, policy_cfg);
+    match guard.evaluate_argv(program, args)? {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny {
+            rule,
+            command,
+            reason,
+            ..
+        } => {
+            if let Ok(mut store) = BloodStore::open(root) {
+                let meta = serde_json::json!({
+                    "policy_denied": true,
+                    "via_shim": true,
+                    "rule": rule,
+                    "command": command,
+                    "reason": reason,
+                })
+                .to_string();
+                let _ = store.record_step(
+                    StepKind::PolicyDenial,
+                    &format!("DENIED [{rule}] (shim): {command}"),
+                    None,
+                    Some(&meta),
+                );
+            }
+            eprintln!("blood policy denied [{rule}]: {reason} (command: {command})");
+            return Ok(ExitCode::POLICY_DENIED);
+        }
+    }
+
+    let shim_dir = std::env::var_os(BLOOD_SHIM_DIR_ENV).map(PathBuf::from);
+    let real_bin = resolve_real_executable(program, shim_dir.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("command not found in PATH: {program}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&real_bin).args(args).exec();
+        Err(anyhow::anyhow!(
+            "failed to exec {}: {err}",
+            real_bin.display()
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&real_bin).args(args).status()?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+/// Resolves `program` on `PATH` while skipping `shim_dir` so shims never recurse infinitely.
+fn resolve_real_executable(program: &str, shim_dir: Option<&Path>) -> Option<PathBuf> {
+    let prog_path = Path::new(program);
+    if prog_path.components().count() > 1 {
+        return prog_path.is_file().then(|| prog_path.to_path_buf());
+    }
+
+    let shim_canon = shim_dir.and_then(|d| fs::canonicalize(d).ok().or(Some(d.to_path_buf())));
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if let Some(ref sc) = shim_canon {
+            let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if &dir_canon == sc {
+                continue;
+            }
+        }
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// Executes `blood replay`.
@@ -348,23 +808,26 @@ pub fn execute_replay(root: &Path, opts: ReplayOptions) -> Result<ReplayOutput> 
     let policy_guard = CommandPolicyGuard::new(root, policy_cfg);
 
     let timeout_secs = opts.timeout_secs.unwrap_or(effective.timeout_secs);
-    let mut request = build_exec_request(&opts.command, root, opts.piped, timeout_secs)?;
+    let mut request = build_exec_request(&opts.command, root, opts.piped, Some(timeout_secs))?;
     request.apply_seccomp = effective.apply_seccomp;
+    request.seccomp_profile = effective.seccomp_profile;
+    request.scrub_env_keys.push("ALL_PROXY".to_owned());
+    request.scrub_env_keys.push("all_proxy".to_owned());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    let sig_watcher = SignalWatcher::install(&rt);
+    let sig_watcher = SignalWatcher::install(&rt, false);
     request.cancel_flag = Some(Arc::clone(&sig_watcher.cancel_flag));
 
     let ca = Arc::new(EphemeralCa::generate()?);
-    let ca_file = TempCaFile::write(root, ca.ca_cert_pem())?;
+    let ca_files = TempCaFiles::write(root, &ca)?;
     let vault_arc = Arc::new(Mutex::new(PhantomVault::new()));
     let cassette_arc = Arc::new(Mutex::new(cassette));
 
     let proxy_cfg = ProxyConfig {
-        no_proxy: effective.no_proxy.clone(),
+        no_proxy: merge_no_proxy_hosts(&effective.no_proxy),
         vcr_mode: VcrMode::ReplayStrict,
         ..ProxyConfig::default()
     };
@@ -377,7 +840,8 @@ pub fn execute_replay(root: &Path, opts: ReplayOptions) -> Result<ReplayOutput> 
         None,
     ))?;
 
-    let proxy_env = proxy_handle.child_env_vars(ca_file.path())?;
+    let proxy_env = proxy_handle
+        .child_env_vars_with_bundle(ca_files.ephemeral_path(), ca_files.bundle_path())?;
     for (k, v) in proxy_env {
         request.env.insert(k, v);
     }
@@ -393,7 +857,7 @@ pub fn execute_replay(root: &Path, opts: ReplayOptions) -> Result<ReplayOutput> 
         .lock()
         .map(|guard| guard.replayed_count())
         .unwrap_or(0);
-    drop(ca_file);
+    drop(ca_files);
 
     let signal_code = sig_watcher.exit_code();
     sig_watcher.stop();
@@ -422,6 +886,42 @@ pub fn execute_replay(root: &Path, opts: ReplayOptions) -> Result<ReplayOutput> 
         }
         Err(err) => Err(err.into()),
     }
+}
+
+/// Merges `DEFAULT_NO_PROXY`, `.blood.toml` `proxy.no_proxy`, and parent `NO_PROXY`/`no_proxy`
+/// environment variables, deduplicating case-insensitively while preserving order.
+pub fn merge_no_proxy_hosts(config_no_proxy: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<String> = Vec::new();
+
+    let mut push_entry = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen.insert(lower) {
+            merged.push(trimmed.to_owned());
+        }
+    };
+
+    for &entry in DEFAULT_NO_PROXY {
+        push_entry(entry);
+    }
+    for entry in config_no_proxy {
+        for part in entry.split(',') {
+            push_entry(part);
+        }
+    }
+    for env_key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(val) = std::env::var(env_key) {
+            for part in val.split(',') {
+                push_entry(part);
+            }
+        }
+    }
+
+    merged
 }
 
 fn capture_post_run_snapshot(
@@ -566,7 +1066,7 @@ fn build_exec_request(
     command: &[String],
     root: &Path,
     piped: bool,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
 ) -> Result<ExecRequest> {
     let Some((program, rest)) = command.split_first() else {
         bail!("missing command after `--`");
@@ -576,18 +1076,36 @@ fn build_exec_request(
     } else {
         ExecMode::Pty
     };
-    let timeout_ms = timeout_secs.saturating_mul(1_000);
 
     // Always preserve the exact requested binary (e.g. `bash` vs `sh`) and arguments;
     // `CommandSupervisor::run` uses `CommandPolicyGuard::evaluate_argv` which recursively
     // inspects `sh -c` / `bash -c` scripts via `tree-sitter-bash`.
-    let mut req = ExecRequest::shell(program.clone(), root)
-        .with_mode(mode)
-        .with_timeout_ms(timeout_ms);
+    let mut req = ExecRequest::shell(program.clone(), root).with_mode(mode);
+    req.timeout_ms = timeout_secs.map(|s| s.saturating_mul(1_000));
     req.args = Some(rest.to_vec());
     Ok(req)
 }
 
+fn shell_escape_single(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn shell_escape_display(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_owned();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'@')
+    }) {
+        return arg.to_owned();
+    }
+    shell_escape_single(arg)
+}
+
 fn format_command_summary(command: &[String]) -> String {
-    command.join(" ")
+    command
+        .iter()
+        .map(|a| shell_escape_display(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }

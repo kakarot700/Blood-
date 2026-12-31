@@ -4,6 +4,7 @@
 
 pub mod ca;
 pub mod error;
+pub mod pricing;
 pub mod proxy;
 pub mod sse;
 pub mod vault;
@@ -14,13 +15,15 @@ pub use ca::{
     ring_crypto_provider,
 };
 pub use error::{ProxyError, Result};
+pub use pricing::{estimate_cost_usd, normalize_model_name};
 pub use proxy::{
-    DEFAULT_NO_PROXY, MitmProxy, ProxyConfig, ProxyHandle, ProxyState, build_child_proxy_env,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_NO_PROXY, LlmTurnCallback, MitmProxy, ProxyConfig,
+    ProxyHandle, ProxyState, build_child_proxy_env, build_child_proxy_env_with_bundle,
     should_bypass_proxy, should_bypass_proxy_for_port,
 };
 pub use sse::{
     CapturedToolCall, LlmProvider, ResponseEncoding, SseParser, SseSummary, SseTeeBody, TokenUsage,
-    decompress_body,
+    decompress_body, parse_json_llm_response,
 };
 pub use vault::{
     InjectedText, InjectionReport, PhantomVault, SecretEntry, StreamOutputMask,

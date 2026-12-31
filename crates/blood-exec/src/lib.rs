@@ -14,10 +14,10 @@ pub mod supervisor;
 pub use breaker::{BreakerKind, CircuitBreakerConfig, CircuitBreakerState, normalize_command};
 pub use error::{ExecError, Result};
 pub use isolation::{
-    BLOCKED_SYSCALL_NAMES, IsolationCapabilities, IsolationTier, probe_capabilities,
+    BLOCKED_SYSCALL_NAMES, IsolationCapabilities, IsolationTier, SeccompProfile, probe_capabilities,
 };
 #[cfg(target_os = "linux")]
-pub use isolation::{apply_seccomp_program, build_default_seccomp_filter};
+pub use isolation::{apply_seccomp_program, build_default_seccomp_filter, build_seccomp_filters};
 pub use policy::{CommandPolicyGuard, PolicyConfig, PolicyDecision};
 pub use supervisor::{
     CommandSupervisor, ExecMode, ExecOutcome, ExecRequest, process_alive, process_group_alive,

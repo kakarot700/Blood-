@@ -338,6 +338,7 @@ async fn https_mitm_sse_tee_and_vault_end_to_end() -> Result<()> {
         vcr_mode: VcrMode::Passthrough,
         mask_responses: true,
         upstream_tls_roots: Some(Arc::new(mock.ca.client_root_store()?)),
+        ..ProxyConfig::default()
     };
 
     let handle = MitmProxy::start(
@@ -449,6 +450,7 @@ async fn hermetic_vcr_records_and_replays_after_mock_server_shutdown() -> Result
         vcr_mode: VcrMode::Record,
         mask_responses: true,
         upstream_tls_roots: Some(Arc::new(mock.ca.client_root_store()?)),
+        ..ProxyConfig::default()
     };
 
     let record_proxy = MitmProxy::start(
@@ -492,6 +494,7 @@ async fn hermetic_vcr_records_and_replays_after_mock_server_shutdown() -> Result
         vcr_mode: VcrMode::ReplayStrict,
         mask_responses: true,
         upstream_tls_roots: None,
+        ..ProxyConfig::default()
     };
 
     let replay_proxy = MitmProxy::start(

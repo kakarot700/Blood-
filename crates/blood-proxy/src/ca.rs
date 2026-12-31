@@ -134,10 +134,30 @@ impl EphemeralCa {
         })
     }
 
-    /// Returns the root CA certificate in PEM format for `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`.
+    /// Returns the root CA certificate in PEM format for `NODE_EXTRA_CA_CERTS`.
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_cert_pem
+    }
+
+    /// Returns a combined PEM trust bundle containing the host's system root CAs (or a
+    /// fallback derived from `webpki_roots::TLS_SERVER_ROOTS`) concatenated with this
+    /// ephemeral MITM root CA.
+    ///
+    /// Use this bundle for environment variables that *replace* the default OS trust store
+    /// (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
+    /// `AWS_CA_BUNDLE`, `DENO_CERT`, `CARGO_HTTP_CAINFO`, `PIP_CERT`) so that `NO_PROXY`
+    /// hosts and non-proxied HTTPS connections continue to verify against public CAs.
+    #[must_use]
+    pub fn ca_bundle_pem(&self) -> String {
+        let system_pem = load_system_root_cas_pem();
+        let mut bundle = String::with_capacity(system_pem.len() + self.ca_cert_pem.len() + 2);
+        bundle.push_str(system_pem.trim_end());
+        if !bundle.is_empty() {
+            bundle.push('\n');
+        }
+        bundle.push_str(&self.ca_cert_pem);
+        bundle
     }
 
     /// Returns the root CA certificate in DER format.
@@ -254,6 +274,52 @@ impl EphemeralCa {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(config)
     }
+}
+
+/// Standard OS root CA bundle locations checked when building a combined trust bundle.
+const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+];
+
+fn load_system_root_cas_pem() -> String {
+    if let Ok(env_path) = std::env::var("SSL_CERT_FILE") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty()
+            && let Ok(contents) = std::fs::read_to_string(trimmed)
+            && contents.contains("BEGIN CERTIFICATE")
+        {
+            return contents;
+        }
+    }
+
+    for path in SYSTEM_CA_BUNDLE_PATHS {
+        if let Ok(contents) = std::fs::read_to_string(path)
+            && contents.contains("BEGIN CERTIFICATE")
+        {
+            return contents;
+        }
+    }
+
+    // Fallback: PEM-encode `webpki_roots::TLS_SERVER_ROOTS` trust anchors so the bundle
+    // always includes root anchor material even in minimal/scratch containers.
+    use base64::Engine as _;
+    let mut out = String::new();
+    for anchor in webpki_roots::TLS_SERVER_ROOTS {
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode(anchor.subject_public_key_info.as_ref());
+        out.push_str("-----BEGIN PUBLIC KEY-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("-----END PUBLIC KEY-----\n");
+    }
+    out
 }
 
 /// Normalizes a hostname or authority string by stripping port, IPv6 brackets, trailing FQDN

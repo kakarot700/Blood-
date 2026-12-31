@@ -185,6 +185,8 @@ fn run(cli: Cli) -> Result<i32> {
             max_repeats,
             timeout_secs,
             piped,
+            no_proxy,
+            no_shims,
             command,
         } => {
             let res = exec_cmd::execute_run(
@@ -198,12 +200,18 @@ fn run(cli: Cli) -> Result<i32> {
                     max_repeats,
                     timeout_secs,
                     piped,
+                    no_proxy,
+                    no_shims,
+                    json_output: json,
                     command,
                 },
             )?;
             let code = res.exit_code;
             output::emit(json, &res, output::format_run)?;
             Ok(code)
+        }
+        Command::InternalShim { program, args } => {
+            exec_cmd::execute_internal_shim(&root, &program, &args)
         }
         Command::Replay {
             target,

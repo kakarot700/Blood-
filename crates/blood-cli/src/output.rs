@@ -55,7 +55,7 @@ pub fn format_init(status: &WorkspaceStatus) -> String {
 #[must_use]
 pub fn format_run(res: &RunOutput) -> String {
     let mut out = String::new();
-    if !res.output.is_empty() {
+    if !res.streamed_live && !res.output.is_empty() {
         out.push_str(&res.output);
         if !res.output.ends_with('\n') {
             out.push('\n');

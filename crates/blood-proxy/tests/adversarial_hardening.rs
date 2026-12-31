@@ -268,6 +268,7 @@ async fn proxy_decompresses_gzip_masks_body_and_headers_and_returns_502_on_faile
             vcr_mode: VcrMode::Record,
             mask_responses: true,
             upstream_tls_roots: None,
+            ..ProxyConfig::default()
         },
         ca,
         Arc::new(Mutex::new(vault)),
@@ -332,6 +333,7 @@ async fn proxy_decompresses_gzip_masks_body_and_headers_and_returns_502_on_faile
             vcr_mode: VcrMode::Passthrough,
             mask_responses: true,
             upstream_tls_roots: None,
+            ..ProxyConfig::default()
         },
         Arc::new(EphemeralCa::generate()?),
         Arc::new(Mutex::new(PhantomVault::new())),
@@ -362,6 +364,7 @@ async fn proxy_decompresses_gzip_masks_body_and_headers_and_returns_502_on_faile
             vcr_mode: VcrMode::ReplayStrict,
             mask_responses: true,
             upstream_tls_roots: None,
+            ..ProxyConfig::default()
         },
         Arc::new(EphemeralCa::generate()?),
         Arc::new(Mutex::new(PhantomVault::new())),

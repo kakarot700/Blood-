@@ -13,6 +13,40 @@ use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetA
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 
+/// Configurable seccomp-bpf syscall filtering profile for supervised child processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeccompProfile {
+    /// Coding-agent-friendly default: blocks kernel takeover/ptrace/BPF/module syscalls with
+    /// `EPERM` and `io_uring_setup` with `ENOSYS` (so Node.js/libuv falls back to `epoll`),
+    /// while permitting `unshare`, `setns`, `mount`, `umount2`, and `keyctl`.
+    #[default]
+    Agent,
+    /// Strict sandbox: blocks all administrative/namespace/keyring syscalls with `EPERM` and
+    /// `io_uring_setup` with `ENOSYS`.
+    Strict,
+    /// Disables seccomp-bpf installation entirely.
+    Off,
+}
+
+impl SeccompProfile {
+    /// Canonical snake_case identifier.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Strict => "strict",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for SeccompProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Active or recommended host isolation tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,19 +278,50 @@ fn probe_user_namespaces() -> (bool, Option<String>) {
 /// syscalls (`ptrace`, `kexec_load`, `mount`, `reboot`, `init_module`, `bpf`, etc.) with `EPERM`.
 #[cfg(target_os = "linux")]
 pub fn build_default_seccomp_filter() -> Result<BpfProgram> {
-    let (target_arch, denied_syscalls) = arch_denied_syscalls()?;
+    let (target_arch, denied_syscalls) = arch_denied_syscalls(SeccompProfile::Strict)?;
+    compile_errno_filter(target_arch, denied_syscalls, 1)
+}
 
+/// Builds the list of `seccompiler::BpfProgram` filters for the requested [`SeccompProfile`].
+///
+/// Returns an empty vector for [`SeccompProfile::Off`]. For [`SeccompProfile::Agent`] and
+/// [`SeccompProfile::Strict`], returns two filters:
+/// 1. `EPERM` (1) for blocked administrative/escape syscalls.
+/// 2. `ENOSYS` (38) for `io_uring_setup` so libuv / Node.js / Bun cleanly fall back to `epoll`.
+#[cfg(target_os = "linux")]
+pub fn build_seccomp_filters(profile: SeccompProfile) -> Result<Vec<BpfProgram>> {
+    if profile == SeccompProfile::Off {
+        return Ok(Vec::new());
+    }
+    let (target_arch, eperm_syscalls) = arch_denied_syscalls(profile)?;
+    let enosys_syscalls = arch_enosys_syscalls()?;
+
+    let mut programs = Vec::with_capacity(2);
+    if !eperm_syscalls.is_empty() {
+        programs.push(compile_errno_filter(target_arch, eperm_syscalls, 1)?);
+    }
+    if !enosys_syscalls.is_empty() {
+        programs.push(compile_errno_filter(target_arch, enosys_syscalls, 38)?);
+    }
+    Ok(programs)
+}
+
+#[cfg(target_os = "linux")]
+fn compile_errno_filter(
+    target_arch: TargetArch,
+    syscalls: &[i64],
+    errno_val: u32,
+) -> Result<BpfProgram> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for &syscall_nr in denied_syscalls {
+    for &syscall_nr in syscalls {
         // Empty rule vector means unconditionally match this syscall number.
         rules.insert(syscall_nr, Vec::new());
     }
 
-    let eperm: u32 = 1; // POSIX EPERM
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
-        SeccompAction::Errno(eperm),
+        SeccompAction::Errno(errno_val),
         target_arch,
     )
     .map_err(|e| ExecError::Isolation(format!("failed to construct seccomp filter: {e}")))?;
@@ -277,7 +342,25 @@ pub fn apply_seccomp_program(program: &BpfProgram) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn arch_denied_syscalls() -> Result<(TargetArch, &'static [i64])> {
+fn arch_enosys_syscalls() -> Result<&'static [i64]> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        // io_uring_setup is syscall 425 on both x86_64 and aarch64.
+        const IO_URING_ENOSYS: &[i64] = &[425];
+        Ok(IO_URING_ENOSYS)
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Err(ExecError::Isolation(format!(
+            "unsupported Linux architecture '{}' for seccomp-bpf filter",
+            std::env::consts::ARCH
+        )))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn arch_denied_syscalls(profile: SeccompProfile) -> Result<(TargetArch, &'static [i64])> {
     #[cfg(target_arch = "x86_64")]
     {
         // Linux x86_64 syscall numbers (asm/unistd_64.h):
@@ -285,12 +368,22 @@ fn arch_denied_syscalls() -> Result<(TargetArch, &'static [i64])> {
         // swapon=167, swapoff=168, reboot=169, init_module=175, delete_module=176,
         // clock_settime=227, kexec_load=246, keyctl=250, unshare=272, open_by_handle_at=304,
         // setns=308, process_vm_readv=310, process_vm_writev=311, finit_module=313,
-        // kexec_file_load=320, bpf=321, userfaultfd=323, io_uring_setup=425
-        const X86_64_DENIED: &[i64] = &[
+        // kexec_file_load=320, bpf=321, userfaultfd=323
+        const X86_64_STRICT: &[i64] = &[
             101, 155, 161, 164, 165, 166, 167, 168, 169, 175, 176, 227, 246, 250, 272, 304, 308,
-            310, 311, 313, 320, 321, 323, 425,
+            310, 311, 313, 320, 321, 323,
         ];
-        Ok((TargetArch::x86_64, X86_64_DENIED))
+        // Agent profile permits unshare(272), setns(308), mount(165), umount2(166), keyctl(250).
+        const X86_64_AGENT: &[i64] = &[
+            101, 155, 161, 164, 167, 168, 169, 175, 176, 227, 246, 304, 310, 311, 313, 320, 321,
+            323,
+        ];
+        let list = match profile {
+            SeccompProfile::Strict => X86_64_STRICT,
+            SeccompProfile::Agent => X86_64_AGENT,
+            SeccompProfile::Off => &[],
+        };
+        Ok((TargetArch::x86_64, list))
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -300,16 +393,26 @@ fn arch_denied_syscalls() -> Result<(TargetArch, &'static [i64])> {
         // init_module=105, delete_module=106, clock_settime=112, ptrace=117, reboot=142,
         // settimeofday=170, keyctl=219, swapon=224, swapoff=225, open_by_handle_at=265,
         // setns=268, process_vm_readv=270, process_vm_writev=271, finit_module=273, bpf=280,
-        // userfaultfd=282, kexec_file_load=294, io_uring_setup=425
-        const AARCH64_DENIED: &[i64] = &[
+        // userfaultfd=282, kexec_file_load=294
+        const AARCH64_STRICT: &[i64] = &[
             39, 40, 41, 51, 97, 104, 105, 106, 112, 117, 142, 170, 219, 224, 225, 265, 268, 270,
-            271, 273, 280, 282, 294, 425,
+            271, 273, 280, 282, 294,
         ];
-        Ok((TargetArch::aarch64, AARCH64_DENIED))
+        // Agent profile permits umount2(39), mount(40), unshare(97), keyctl(219), setns(268).
+        const AARCH64_AGENT: &[i64] = &[
+            41, 51, 104, 105, 106, 112, 117, 142, 170, 224, 225, 265, 270, 271, 273, 280, 282, 294,
+        ];
+        let list = match profile {
+            SeccompProfile::Strict => AARCH64_STRICT,
+            SeccompProfile::Agent => AARCH64_AGENT,
+            SeccompProfile::Off => &[],
+        };
+        Ok((TargetArch::aarch64, list))
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
+        let _ = profile;
         Err(ExecError::Isolation(format!(
             "unsupported Linux architecture '{}' for seccomp-bpf filter",
             std::env::consts::ARCH

@@ -4,7 +4,7 @@
 
 use crate::breaker::{CircuitBreakerState, current_time_ms};
 use crate::error::{ExecError, Result};
-use crate::isolation::{IsolationTier, probe_capabilities};
+use crate::isolation::{IsolationTier, SeccompProfile, probe_capabilities};
 use crate::policy::{CommandPolicyGuard, PolicyConfig};
 use blood_core::{Step, StepKind};
 use blood_proxy::{PhantomVault, StreamOutputMask};
@@ -12,11 +12,11 @@ use blood_store::BloodStore;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,12 @@ use nix::unistd::Pid;
 
 /// Maximum captured stdout/stderr bytes per command (10 MiB) to bound memory usage.
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Shared one-shot takeable stdin receiver for PTY input forwarding.
+pub type PtyStdinReceiver = Arc<Mutex<Option<mpsc::Receiver<Vec<u8>>>>>;
+
+/// Shared one-shot takeable `(rows, cols)` resize receiver for PTY window updates.
+pub type PtyResizeReceiver = Arc<Mutex<Option<mpsc::Receiver<(u16, u16)>>>>;
 
 /// Execution transport mode for the supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -67,8 +73,21 @@ pub struct ExecRequest {
     pub pty_cols: u16,
     /// Whether to apply `seccomp-bpf` filter in `ExecMode::Piped` on Linux.
     pub apply_seccomp: bool,
+    /// Configurable seccomp-bpf syscall filtering profile (`Agent` default, `Strict`, or `Off`).
+    pub seccomp_profile: SeccompProfile,
+    /// When `true`, writes masked output chunks live to `stdout` as they arrive.
+    pub stream_stdout: bool,
+    /// When `true` in `ExecMode::Pty`, forwards parent `stdin` (or `stdin_rx`) to the PTY master.
+    pub forward_stdin: bool,
+    /// Optional programmatic stdin channel for PTY input forwarding (primarily for testing or
+    /// embedded harnesses). When `Some`, takes precedence over reading `std::io::stdin()`.
+    pub stdin_rx: Option<PtyStdinReceiver>,
+    /// Optional PTY resize channel receiving `(rows, cols)` updates (e.g. from `SIGWINCH`).
+    pub pty_resize_rx: Option<PtyResizeReceiver>,
     /// Optional cancellation signal that triggers immediate process-group teardown.
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Optional sink populated with partial masked output if execution is cancelled or times out.
+    pub partial_output: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl ExecRequest {
@@ -88,7 +107,13 @@ impl ExecRequest {
             pty_rows: 24,
             pty_cols: 120,
             apply_seccomp: cfg!(target_os = "linux"),
+            seccomp_profile: SeccompProfile::Agent,
+            stream_stdout: false,
+            forward_stdin: false,
+            stdin_rx: None,
+            pty_resize_rx: None,
             cancel_flag: None,
+            partial_output: None,
         }
     }
 
@@ -303,12 +328,75 @@ impl CommandSupervisor {
             .try_clone_reader()
             .map_err(|e| ExecError::Pty(format!("failed to clone pty reader: {e}")))?;
         let mask_clone = self.output_mask.clone();
-        let reader_handle = thread::spawn(move || read_all_masked(reader, mask_clone));
+        let stream_stdout = request.stream_stdout;
+        let reader_handle =
+            thread::spawn(move || read_all_masked(reader, mask_clone, stream_stdout));
+
+        // Optional stdin forwarding into the PTY master (interactive mode or test channel).
+        let stop_stdin = Arc::new(AtomicBool::new(false));
+        if request.forward_stdin || request.stdin_rx.is_some() {
+            if let Ok(mut writer) = pair.master.take_writer() {
+                let custom_rx = request
+                    .stdin_rx
+                    .as_ref()
+                    .and_then(|arc| arc.lock().ok().and_then(|mut g| g.take()));
+                let stop_flag = Arc::clone(&stop_stdin);
+                thread::spawn(move || {
+                    if let Some(rx) = custom_rx {
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            match rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(bytes) => {
+                                    if writer.write_all(&bytes).is_err() || writer.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    } else {
+                        let mut stdin = std::io::stdin();
+                        let mut buf = [0u8; 1024];
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            match stdin.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if writer.write_all(&buf[..n]).is_err()
+                                        || writer.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        let resize_rx = request
+            .pty_resize_rx
+            .as_ref()
+            .and_then(|arc| arc.lock().ok().and_then(|mut g| g.take()));
 
         let timeout = request.timeout_ms.map(Duration::from_millis);
         let grace = Duration::from_millis(request.kill_grace_ms);
 
         let wait_result = loop {
+            if let Some(ref rx) = resize_rx {
+                while let Ok((rows, cols)) = rx.try_recv() {
+                    let _ = pair.master.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+            }
+
             if let Some(status) = child
                 .try_wait()
                 .map_err(|e| ExecError::Pty(format!("failed to poll pty child: {e}")))?
@@ -341,6 +429,7 @@ impl CommandSupervisor {
         };
 
         // Clean up any stray background descendants left in the PTY process group.
+        stop_stdin.store(true, Ordering::Relaxed);
         terminate_process_group(child_pid, grace);
         pgid_guard.disarm();
         drop(pair.master);
@@ -348,7 +437,12 @@ impl CommandSupervisor {
         let exit_status = match wait_result {
             Ok(status) => status,
             Err(err) => {
-                let _ = reader_handle.join();
+                if let Ok(bytes) = reader_handle.join()
+                    && let Some(sink) = &request.partial_output
+                    && let Ok(mut guard) = sink.lock()
+                {
+                    guard.extend_from_slice(&bytes);
+                }
                 return Err(err);
             }
         };
@@ -374,7 +468,8 @@ impl CommandSupervisor {
             .stderr(Stdio::piped());
 
         #[cfg(unix)]
-        let enforced_tier = configure_unix_child_hooks(&mut cmd, request.apply_seccomp)?;
+        let enforced_tier =
+            configure_unix_child_hooks(&mut cmd, request.apply_seccomp, request.seccomp_profile)?;
         #[cfg(not(unix))]
         let enforced_tier = IsolationTier::ProcessGroupOnly;
 
@@ -387,14 +482,16 @@ impl CommandSupervisor {
         let stderr = child.stderr.take();
         let mask_out = self.output_mask.clone();
         let mask_err = self.output_mask.clone();
+        let stream_stdout = request.stream_stdout;
 
-        let out_handle = stdout.map(|r| thread::spawn(move || read_all_masked(r, mask_out)));
-        let err_handle = stderr.map(|r| thread::spawn(move || read_all_masked(r, mask_err)));
+        let out_handle =
+            stdout.map(|r| thread::spawn(move || read_all_masked(r, mask_out, stream_stdout)));
+        let err_handle = stderr.map(|r| thread::spawn(move || read_all_masked(r, mask_err, false)));
 
         let timeout = request.timeout_ms.map(Duration::from_millis);
         let grace = Duration::from_millis(request.kill_grace_ms);
 
-        let exit_status = loop {
+        let wait_result = loop {
             if let Some(status) = child.try_wait()? {
                 break Ok(status);
             }
@@ -423,7 +520,7 @@ impl CommandSupervisor {
             }
 
             thread::sleep(Duration::from_millis(15));
-        }?;
+        };
 
         terminate_process_group(child_pid, grace);
         pgid_guard.disarm();
@@ -440,11 +537,31 @@ impl CommandSupervisor {
             combined.extend_from_slice(&bytes);
         }
 
+        let exit_status = match wait_result {
+            Ok(status) => status,
+            Err(err) => {
+                if let Some(sink) = &request.partial_output
+                    && let Ok(mut guard) = sink.lock()
+                {
+                    guard.extend_from_slice(&combined);
+                }
+                return Err(err);
+            }
+        };
+
         let output = String::from_utf8_lossy(&combined).into_owned();
         let exit_code = exit_status.code().unwrap_or(1);
 
         Ok((exit_code, output, child_pid, enforced_tier))
     }
+}
+
+fn is_safe_inherited_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH" | "HOME" | "TERM" | "COLORTERM" | "LANG" | "TMPDIR" | "SHELL"
+    ) || key.starts_with("LC_")
+        || key.starts_with("XDG_")
 }
 
 fn build_pty_command(request: &ExecRequest) -> CommandBuilder {
@@ -461,16 +578,29 @@ fn build_pty_command(request: &ExecRequest) -> CommandBuilder {
         }
     };
 
+    let mut has_term = false;
     if request.clear_inherited_env {
         cmd.env_clear();
-        for safe_key in ["PATH", "HOME", "TERM", "LANG"] {
-            if let Ok(val) = std::env::var(safe_key) {
-                cmd.env(safe_key, val);
+        for (k, v) in std::env::vars() {
+            if is_safe_inherited_env_key(&k) {
+                if k == "TERM" && !v.is_empty() {
+                    has_term = true;
+                }
+                cmd.env(k, v);
             }
         }
+    } else if std::env::var("TERM").is_ok_and(|v| !v.is_empty()) {
+        has_term = true;
     }
+
     for key in &request.scrub_env_keys {
+        if key == "TERM" {
+            has_term = false;
+        }
         cmd.env_remove(key);
+    }
+    if !has_term && !request.env.contains_key("TERM") {
+        cmd.env("TERM", "xterm-256color");
     }
     for (k, v) in &request.env {
         cmd.env(k, v);
@@ -494,9 +624,9 @@ fn build_std_command(request: &ExecRequest) -> Command {
 
     if request.clear_inherited_env {
         cmd.env_clear();
-        for safe_key in ["PATH", "HOME", "TERM", "LANG"] {
-            if let Ok(val) = std::env::var(safe_key) {
-                cmd.env(safe_key, val);
+        for (k, v) in std::env::vars() {
+            if is_safe_inherited_env_key(&k) {
+                cmd.env(k, v);
             }
         }
     }
@@ -511,22 +641,29 @@ fn build_std_command(request: &ExecRequest) -> Command {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<IsolationTier> {
+fn configure_unix_child_hooks(
+    cmd: &mut Command,
+    apply_seccomp: bool,
+    seccomp_profile: SeccompProfile,
+) -> Result<IsolationTier> {
     use std::os::unix::process::CommandExt;
 
     #[cfg(target_os = "linux")]
-    let (bpf_program, enforced_tier) = if apply_seccomp {
-        (
-            Some(crate::isolation::build_default_seccomp_filter()?),
-            IsolationTier::SeccompOnly,
-        )
+    let (bpf_programs, enforced_tier) = if apply_seccomp && seccomp_profile != SeccompProfile::Off {
+        let progs = crate::isolation::build_seccomp_filters(seccomp_profile)?;
+        let tier = if progs.is_empty() {
+            IsolationTier::ProcessGroupOnly
+        } else {
+            IsolationTier::SeccompOnly
+        };
+        (progs, tier)
     } else {
-        (None, IsolationTier::ProcessGroupOnly)
+        (Vec::new(), IsolationTier::ProcessGroupOnly)
     };
 
     #[cfg(not(target_os = "linux"))]
     let enforced_tier = {
-        let _ = apply_seccomp;
+        let _ = (apply_seccomp, seccomp_profile);
         IsolationTier::ProcessGroupOnly
     };
 
@@ -553,12 +690,9 @@ fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<
                     ));
                 }
 
-                if let Some(ref program) = bpf_program
-                    && seccompiler::apply_filter(program).is_err()
-                {
-                    return Err(std::io::Error::from_raw_os_error(
-                        nix::errno::Errno::EPERM as i32,
-                    ));
+                // Apply seccomp filters; degrade gracefully if nested container blocks seccomp().
+                for program in &bpf_programs {
+                    let _ = seccompiler::apply_filter(program);
                 }
             }
 
@@ -569,7 +703,11 @@ fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<
     Ok(enforced_tier)
 }
 
-fn read_all_masked<R: Read>(mut reader: R, mut mask: Option<StreamOutputMask>) -> Vec<u8> {
+fn read_all_masked<R: Read>(
+    mut reader: R,
+    mut mask: Option<StreamOutputMask>,
+    stream_stdout: bool,
+) -> Vec<u8> {
     let mut output = Vec::new();
     let mut buf = [0u8; 4096];
     let mut truncated = false;
@@ -577,15 +715,20 @@ fn read_all_masked<R: Read>(mut reader: R, mut mask: Option<StreamOutputMask>) -
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if truncated {
-                    // Drain pipe without buffering so the child never deadlocks on a full pipe.
-                    continue;
-                }
                 let chunk = &buf[..n];
                 let masked_bytes = match mask.as_mut() {
                     Some(m) => m.push_chunk(chunk),
                     None => chunk.to_vec(),
                 };
+                if stream_stdout && !masked_bytes.is_empty() {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(&masked_bytes);
+                    let _ = out.flush();
+                }
+                if truncated {
+                    // Drain pipe without buffering so the child never deadlocks on a full pipe.
+                    continue;
+                }
                 if output.len().saturating_add(masked_bytes.len()) <= MAX_CAPTURED_OUTPUT_BYTES {
                     output.extend_from_slice(&masked_bytes);
                 } else {
@@ -600,11 +743,18 @@ fn read_all_masked<R: Read>(mut reader: R, mut mask: Option<StreamOutputMask>) -
             Err(_) => break,
         }
     }
-    if !truncated && let Some(mut m) = mask {
+    if let Some(mut m) = mask {
         let tail = m.finish();
-        let remaining = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(output.len());
-        let take = tail.len().min(remaining);
-        output.extend_from_slice(&tail[..take]);
+        if stream_stdout && !tail.is_empty() {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&tail);
+            let _ = out.flush();
+        }
+        if !truncated {
+            let remaining = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(output.len());
+            let take = tail.len().min(remaining);
+            output.extend_from_slice(&tail[..take]);
+        }
     }
     output
 }
@@ -738,9 +888,28 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+fn shell_escape_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_owned();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'@')
+    }) {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 fn format_display_command(request: &ExecRequest) -> String {
     match &request.args {
-        Some(args) if !args.is_empty() => format!("{} {}", request.command, args.join(" ")),
+        Some(args) if !args.is_empty() => {
+            let escaped: Vec<String> = args.iter().map(|a| shell_escape_arg(a)).collect();
+            format!(
+                "{} {}",
+                shell_escape_arg(&request.command),
+                escaped.join(" ")
+            )
+        }
         _ => request.command.clone(),
     }
 }

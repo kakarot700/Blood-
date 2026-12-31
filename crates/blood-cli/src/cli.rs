@@ -143,6 +143,14 @@ pub enum Command {
         #[arg(long)]
         piped: bool,
 
+        /// Skip starting the local MITM proxy (no TLS interception or HTTP VCR).
+        #[arg(long)]
+        no_proxy: bool,
+
+        /// Disable PATH command shims for policy-checking nested child commands.
+        #[arg(long)]
+        no_shims: bool,
+
         /// Command and arguments to execute (after `--`).
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -307,4 +315,15 @@ pub enum Command {
 
     /// Run integrity diagnostics on SQLite, CAS blobs, config, MCP, and Linux isolation tiers.
     Doctor,
+
+    /// Internal PATH command shim entrypoint for policy-checking nested child commands.
+    #[command(name = "__shim", hide = true)]
+    InternalShim {
+        /// Target program name (e.g. `bash`, `rm`, `git`).
+        program: String,
+
+        /// Arguments passed to the target program.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
