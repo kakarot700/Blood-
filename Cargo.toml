@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -30,12 +30,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-blood-core = { version = "0.2.0", path = "crates/blood-core" }
-blood-store = { version = "0.2.0", path = "crates/blood-store" }
-blood-proxy = { version = "0.2.0", path = "crates/blood-proxy" }
-blood-mcp = { version = "0.2.0", path = "crates/blood-mcp" }
-blood-exec = { version = "0.2.0", path = "crates/blood-exec" }
-blood-verify = { version = "0.2.0", path = "crates/blood-verify" }
+blood-core = { version = "0.2.1", path = "crates/blood-core" }
+blood-store = { version = "0.2.1", path = "crates/blood-store" }
+blood-proxy = { version = "0.2.1", path = "crates/blood-proxy" }
+blood-mcp = { version = "0.2.1", path = "crates/blood-mcp" }
+blood-exec = { version = "0.2.1", path = "crates/blood-exec" }
+blood-verify = { version = "0.2.1", path = "crates/blood-verify" }
 
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 blake3 = "1.8.9"
@@ -48,7 +48,7 @@ thiserror = "2.0.27"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "0.8"
+toml = "1.2"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1.13.1", features = ["full"] }
@@ -58,13 +58,13 @@ bytes = "1"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 ring = "0.17"
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 flate2 = "1.0"
-brotli-decompressor = "5"
-crossterm = { version = "0.28", default-features = false, features = ["windows"] }
+brotli-decompressor = "6"
+crossterm = { version = "0.29", default-features = false, features = ["windows"] }
 base64 = "0.23"
-getrandom = "0.2"
+getrandom = "0.4"
 time = "0.3"
 aho-corasick = "1.1.5"
 portable-pty = "0.9.0"

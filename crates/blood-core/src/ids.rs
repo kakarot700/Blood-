@@ -27,7 +27,7 @@ pub fn generate_prefixed_id(prefix: &str) -> String {
     let pid = std::process::id();
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut entropy = [0u8; 4];
-    let rand_u32 = if getrandom::getrandom(&mut entropy).is_ok() {
+    let rand_u32 = if getrandom::fill(&mut entropy).is_ok() {
         u32::from_be_bytes(entropy)
     } else {
         // Fallback mix if OS RNG is temporarily unavailable.
