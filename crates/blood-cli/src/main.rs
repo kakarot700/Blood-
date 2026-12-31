@@ -488,6 +488,7 @@ fn run(cli: Cli) -> Result<i32> {
             strict,
             proof,
             verify_signature,
+            no_verify_signature,
             signing_key,
         } => {
             let proof = proof.or(proof_file);
@@ -509,6 +510,7 @@ fn run(cli: Cli) -> Result<i32> {
                 let res = verify_cmd::execute_verify_proof(
                     &proof_path,
                     verify_signature,
+                    no_verify_signature,
                     signing_key.as_deref(),
                     Some(&root),
                 )?;
@@ -517,6 +519,12 @@ fn run(cli: Cli) -> Result<i32> {
                 } else {
                     ExitCode::VERIFY_FAILED
                 };
+                if let Some(ref warning) = res.warning
+                    && effective == VerifyFormat::Concise
+                    && rctx.quiet == 0
+                {
+                    eprintln!("{warning}");
+                }
                 let rendered = match effective {
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                     VerifyFormat::Concise => output::format_verify_proof_concise(&res),
@@ -809,10 +817,17 @@ fn run(cli: Cli) -> Result<i32> {
                 Ok(ExitCode::OK)
             }
         }
-        Command::Gc { dry_run } => {
+        Command::Gc {
+            dry_run,
+            prune_corrupt,
+        } => {
             let mut store = BloodStore::open(&root)?;
             let _ = config::load_and_apply_config(&root, &mut store)?;
-            let report = store.gc(dry_run)?;
+            let report = store.gc_with_options(
+                dry_run,
+                blood_store::DEFAULT_GC_GRACE_SECS,
+                prune_corrupt,
+            )?;
             output::emit(&rctx, &report, output::format_gc)?;
             Ok(ExitCode::OK)
         }
@@ -946,6 +961,16 @@ fn apply_doctor_fixes(
         fixes_applied.push(DoctorFix {
             action: "pruned_stale_temp_files".to_owned(),
             details: format!("removed {pruned} stale temporary file(s) in .blood/"),
+        });
+    }
+
+    let quarantined = store.quarantine_corrupt_orphan_blobs()?;
+    if quarantined > 0 {
+        fixes_applied.push(DoctorFix {
+            action: "quarantined_corrupt_blobs".to_owned(),
+            details: format!(
+                "moved {quarantined} unreferenced corrupt blob(s) to .blood/quarantine/"
+            ),
         });
     }
 

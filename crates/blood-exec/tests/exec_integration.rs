@@ -153,7 +153,7 @@ fn circuit_breaker_trips_on_steps_cost_and_thrash_loop() {
         CircuitBreakerConfig {
             max_steps: None,
             max_cost_usd: None,
-            max_consecutive_repeats: Some(3),
+            max_consecutive_repeats: Some(2),
             max_wall_time_ms: None,
             window_size: 8,
         },

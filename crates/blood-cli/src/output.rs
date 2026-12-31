@@ -591,19 +591,30 @@ pub fn format_blame(lines: &[LineProvenance], _ctx: &RenderContext) -> String {
 #[must_use]
 pub fn format_gc(report: &GcReport, _ctx: &RenderContext) -> String {
     let mode = if report.dry_run { " (dry-run)" } else { "" };
-    format!(
-        "GC{mode}: reachable={}, unreachable={}, deleted={}, reclaimed={} bytes\n",
-        report.reachable_blobs,
-        report.unreachable_blobs,
-        report.deleted_blobs,
-        report.reclaimed_bytes
-    )
+    if report.corrupt_blobs_pruned > 0 {
+        format!(
+            "GC{mode}: reachable={}, unreachable={}, deleted={}, corrupt_pruned={}, reclaimed={} bytes\n",
+            report.reachable_blobs,
+            report.unreachable_blobs,
+            report.deleted_blobs,
+            report.corrupt_blobs_pruned,
+            report.reclaimed_bytes
+        )
+    } else {
+        format!(
+            "GC{mode}: reachable={}, unreachable={}, deleted={}, reclaimed={} bytes\n",
+            report.reachable_blobs,
+            report.unreachable_blobs,
+            report.deleted_blobs,
+            report.reclaimed_bytes
+        )
+    }
 }
 
 /// Renders `blood verify --proof <PATH>` output in human-readable format.
 #[must_use]
 pub fn format_verify_proof(res: &ProofVerifyOutput, ctx: &RenderContext) -> String {
-    if res.valid {
+    let mut out = if res.valid {
         format!(
             "Proof {} ({}, mode={}, schema={}, report_passed={}, attestation={})\n",
             ctx.green("VALID"),
@@ -623,7 +634,11 @@ pub fn format_verify_proof(res: &ProofVerifyOutput, ctx: &RenderContext) -> Stri
             res.attestation_mode.as_str(),
             escape_controls(res.reason.as_deref().unwrap_or("verification failed")),
         )
+    };
+    if let Some(ref warning) = res.warning {
+        out.push_str(&format!("{}\n", ctx.yellow(&escape_controls(warning))));
     }
+    out
 }
 
 /// Renders `blood verify --proof <PATH>` output in concise single-line format.
@@ -658,7 +673,14 @@ pub fn format_verify_proof_github(res: &ProofVerifyOutput) -> String {
             "Proof bundle valid (mode={mode}, attestation={})",
             res.attestation_hash.as_deref().unwrap_or("none")
         ));
-        format!("::notice title=blood (proof),file={file_prop}::{msg}\n")
+        let mut out = format!("::notice title=blood (proof),file={file_prop}::{msg}\n");
+        if let Some(ref warning) = res.warning {
+            let warn_msg = blood_verify::escape_github_message(warning);
+            out.push_str(&format!(
+                "::warning title=blood (proof),file={file_prop}::{warn_msg}\n"
+            ));
+        }
+        out
     } else {
         let msg = blood_verify::escape_github_message(
             res.reason.as_deref().unwrap_or("proof verification failed"),

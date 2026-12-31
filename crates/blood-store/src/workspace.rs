@@ -80,6 +80,8 @@ pub struct GcReport {
     pub unreachable_blobs: usize,
     pub deleted_blobs: usize,
     pub reclaimed_bytes: u64,
+    #[serde(default)]
+    pub corrupt_blobs_pruned: usize,
 }
 
 /// Outcome of a single `doctor` health check.
@@ -1167,12 +1169,25 @@ impl BloodStore {
     /// not referenced in SQLite or any reachable tree manifest (unless `dry_run` is `true`),
     /// skipping blobs newer than [`DEFAULT_GC_GRACE_SECS`] seconds for multi-process safety.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport> {
-        self.gc_with_grace(dry_run, DEFAULT_GC_GRACE_SECS)
+        self.gc_with_options(dry_run, DEFAULT_GC_GRACE_SECS, false)
     }
 
     /// Runs mark-and-sweep garbage collection with an explicit mtime grace period (in seconds).
     /// Pass `grace_secs = 0` to collect freshly written unreferenced blobs immediately.
     pub fn gc_with_grace(&self, dry_run: bool, grace_secs: u64) -> Result<GcReport> {
+        self.gc_with_options(dry_run, grace_secs, false)
+    }
+
+    /// Runs mark-and-sweep garbage collection with explicit grace period and corrupt-orphan pruning.
+    ///
+    /// When `prune_corrupt` is `true`, unreferenced blobs that fail CAS framing/BLAKE3 verification
+    /// are pruned immediately (bypassing `grace_secs`, while still respecting `dry_run`).
+    pub fn gc_with_options(
+        &self,
+        dry_run: bool,
+        grace_secs: u64,
+        prune_corrupt: bool,
+    ) -> Result<GcReport> {
         // 1. Enumerate on-disk CAS blobs BEFORE opening the SQLite read snapshot so any blob
         // written concurrently by another process after this point will not be falsely swept.
         let on_disk = self.cas.list_all_hashes_with_mtime()?;
@@ -1193,10 +1208,12 @@ impl BloodStore {
         let mut unreachable_blobs = 0_usize;
         let mut deleted_blobs = 0_usize;
         let mut reclaimed_bytes = 0_u64;
+        let mut corrupt_blobs_pruned = 0_usize;
 
         for (hash, size, mtime) in &on_disk {
             if !reachable.contains(hash) {
-                if grace_secs > 0 {
+                let is_corrupt_orphan = prune_corrupt && self.cas.get(hash).is_err();
+                if !is_corrupt_orphan && grace_secs > 0 {
                     let age = now.duration_since(*mtime).unwrap_or(Duration::ZERO);
                     if age < grace {
                         continue;
@@ -1208,6 +1225,9 @@ impl BloodStore {
                 } else {
                     reclaimed_bytes += self.cas.delete(hash)?;
                     deleted_blobs += 1;
+                    if is_corrupt_orphan {
+                        corrupt_blobs_pruned += 1;
+                    }
                 }
             }
         }
@@ -1220,7 +1240,44 @@ impl BloodStore {
             unreachable_blobs,
             deleted_blobs,
             reclaimed_bytes,
+            corrupt_blobs_pruned,
         })
+    }
+
+    /// Moves unreferenced corrupt orphan blobs out of `.blood/objects/` into `.blood/quarantine/`
+    /// so `blood doctor --fix` / `--repair` can remediate unreferenced CAS corruption without
+    /// touching any reachable blob.
+    pub fn quarantine_corrupt_orphan_blobs(&self) -> Result<usize> {
+        let on_disk = self.cas.list_all_hashes_with_mtime()?;
+        let tx = self.conn.unchecked_transaction().map_err(|e| {
+            BloodError::Storage(format!("failed to open quarantine read transaction: {e}"))
+        })?;
+        let reachable = collect_reachable_blobs_conn(&tx, &self.cas)?;
+        let _ = tx.finish();
+
+        let quarantine_dir = self.root.join(BLOOD_DIR).join("quarantine");
+        let mut quarantined = 0_usize;
+
+        for (hash, _, _) in &on_disk {
+            if reachable.contains(hash) {
+                continue;
+            }
+            if self.cas.get(hash).is_err() {
+                let src = self.cas.object_path(hash);
+                if !src.is_file() {
+                    continue;
+                }
+                fs::create_dir_all(&quarantine_dir)?;
+                let dst = quarantine_dir.join(hash.as_str());
+                if fs::rename(&src, &dst).is_err() {
+                    fs::copy(&src, &dst)?;
+                    fs::remove_file(&src)?;
+                }
+                quarantined += 1;
+            }
+        }
+
+        Ok(quarantined)
     }
 
     /// Runs diagnostic health checks across config, SQLite WAL/FK/integrity, CAS hashes,

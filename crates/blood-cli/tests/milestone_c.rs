@@ -327,14 +327,35 @@ fn keyed_proof_bundle_verify_signature_formats_and_quiet_flags()
     assert_eq!(exp_val["attestation_mode"], "keyed-verified");
     assert!(root.join(".blood/signing.key").is_file());
 
-    // 1. Verify without --verify-signature reports `unkeyed` mode
-    let v_unkeyed =
+    // 1. Default verify with local .blood/signing.key verifies signature automatically (`keyed-verified`)
+    let v_default =
         run_blood_with_env(root, &["--json", "verify", "--proof", proof_str], &[], &[])?;
+    assert_eq!(v_default.status.code(), Some(ExitCode::OK));
+    let vd_val: Value = serde_json::from_slice(&v_default.stdout)?;
+    assert_eq!(vd_val["valid"], true);
+    assert_eq!(vd_val["attestation_mode"], "keyed-verified");
+    assert_eq!(vd_val["signature_present"], true);
+    assert_eq!(vd_val["signature_verified"], true);
+
+    // 1b. Verify with --no-verify-signature opts out and reports `unkeyed` mode with a warning
+    let v_unkeyed = run_blood_with_env(
+        root,
+        &[
+            "--json",
+            "verify",
+            "--proof",
+            proof_str,
+            "--no-verify-signature",
+        ],
+        &[],
+        &[],
+    )?;
     assert_eq!(v_unkeyed.status.code(), Some(ExitCode::OK));
     let vu_val: Value = serde_json::from_slice(&v_unkeyed.stdout)?;
     assert_eq!(vu_val["valid"], true);
     assert_eq!(vu_val["attestation_mode"], "unkeyed");
     assert_eq!(vu_val["signature_present"], true);
+    assert!(vu_val["warning"].as_str().is_some());
 
     // 2. Verify with --verify-signature reports `keyed-verified`
     let v_keyed = run_blood_with_env(

@@ -197,7 +197,7 @@ fn run_max_repeats_trips_exit_4_and_secret_env_masks_without_argv_leak()
     assert!(out_str.contains("BLOOD_SECRET_MY_API_TOKEN_"));
     assert!(!out_str.contains("super-secret-env-token-99999"));
 
-    // Second identical run with --max-repeats 2 must trip circuit breaker (exit code 4)
+    // Second identical run with --max-repeats 2 is still allowed (N repeats allowed; trips on N+1)
     let second = Command::new(bin)
         .env("MY_API_TOKEN", "super-secret-env-token-99999")
         .arg("--dir")
@@ -218,11 +218,37 @@ fn run_max_repeats_trips_exit_4_and_secret_env_masks_without_argv_leak()
         .output()?;
     assert_eq!(
         second.status.code(),
-        Some(ExitCode::CIRCUIT_BREAKER),
-        "expected exit 4 on 2nd consecutive repeat, stderr: {}",
+        Some(ExitCode::OK),
+        "expected exit 0 on 2nd consecutive repeat with --max-repeats 2, stderr: {}",
         String::from_utf8_lossy(&second.stderr)
     );
-    let cb_json: Value = serde_json::from_slice(&second.stderr)?;
+
+    // Third identical run with --max-repeats 2 must trip circuit breaker (exit code 4)
+    let third = Command::new(bin)
+        .env("MY_API_TOKEN", "super-secret-env-token-99999")
+        .arg("--dir")
+        .arg(root)
+        .args([
+            "--json",
+            "run",
+            "--piped",
+            "--max-repeats",
+            "2",
+            "--secret-env",
+            "MY_API_TOKEN@api.example.com",
+            "--",
+            "sh",
+            "-c",
+            "echo repeated-cmd && echo \"env=$MY_API_TOKEN\"",
+        ])
+        .output()?;
+    assert_eq!(
+        third.status.code(),
+        Some(ExitCode::CIRCUIT_BREAKER),
+        "expected exit 4 on 3rd consecutive repeat, stderr: {}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    let cb_json: Value = serde_json::from_slice(&third.stderr)?;
     assert_eq!(cb_json["code_kind"], "circuit_breaker_tripped");
 
     Ok(())
