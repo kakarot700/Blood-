@@ -113,7 +113,15 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     assert!(fake_home.join(".claude/settings.json.bak").is_file());
     assert!(fake_home.join(".cursor/hooks.json").is_file());
     assert!(fake_home.join(".codex/hooks.json").is_file());
-    assert!(fake_home.join(".config/opencode/hooks.json").is_file());
+    // OpenCode v2 ignores hooks.json: install-hooks must install the JS
+    // plugin instead, and must not create the dead hooks.json.
+    let oc_plugin = fake_home.join(".config/opencode/plugins/blood.js");
+    assert!(oc_plugin.is_file());
+    let oc_content = fs::read_to_string(&oc_plugin)?;
+    assert!(oc_content.contains("blood.hook"));
+    assert!(oc_content.contains("ctx.tool.transform"));
+    assert!(oc_content.contains("hook-event"));
+    assert!(!fake_home.join(".config/opencode/hooks.json").exists());
     assert!(fake_home.join(".codeium/windsurf/hooks.json").is_file());
     assert!(fake_home.join(".gemini/settings.json").is_file());
     assert!(fake_home.join(".copilot/hooks.json").is_file());
@@ -129,6 +137,8 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     let claude_after = fs::read_to_string(&claude_settings)?;
     assert!(claude_after.contains("user-hook"));
     assert!(!claude_after.contains("blood hook-event"));
+    // Uninstall removes Blood's OpenCode plugin file.
+    assert!(!fake_home.join(".config/opencode/plugins/blood.js").exists());
 
     // 4. `blood hook-event` AST block on destructive command.
     let mut child = Command::new(blood_bin())

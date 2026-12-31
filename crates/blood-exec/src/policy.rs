@@ -8,6 +8,9 @@
 use crate::error::{ExecError, Result};
 use blood_core::{PolicyEffect, PolicyRule};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
@@ -93,10 +96,10 @@ impl CommandPolicyGuard {
     /// Creates a new policy guard rooted at `workspace_root` with the given `config`.
     #[must_use]
     pub fn new(workspace_root: impl Into<PathBuf>, config: PolicyConfig) -> Self {
-        let workspace_root = normalize_lexical(&workspace_root.into());
+        let workspace_root = resolve_path_symlinks(&workspace_root.into());
         let home_dir = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|p| normalize_lexical(&p))
+            .map(|p| resolve_path_symlinks(&p))
             .unwrap_or_else(|| PathBuf::from("/root"));
         Self {
             workspace_root,
@@ -108,7 +111,7 @@ impl CommandPolicyGuard {
     /// Overrides the home directory used when resolving `~` / `$HOME` paths (useful for deterministic tests).
     #[must_use]
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
-        self.home_dir = normalize_lexical(&home_dir.into());
+        self.home_dir = resolve_path_symlinks(&home_dir.into());
         self
     }
 
@@ -1618,18 +1621,24 @@ impl VirtualCwd {
         };
 
         if expanded_str == "~" {
-            return (normalize_lexical(&self.home_dir), true);
+            return (resolve_path_symlinks(&self.home_dir), true);
         }
         if let Some(rest) = expanded_str.strip_prefix("~/") {
-            return (normalize_lexical(&self.home_dir.join(rest)), true);
+            return (resolve_path_symlinks(&self.home_dir.join(rest)), true);
         }
         if Path::new(&expanded_str).is_absolute() {
-            return (normalize_lexical(Path::new(&expanded_str)), true);
+            return (resolve_path_symlinks(Path::new(&expanded_str)), true);
         }
         if self.tainted {
-            return (normalize_lexical(&self.current.join(&expanded_str)), false);
+            return (
+                resolve_path_symlinks(&self.current.join(&expanded_str)),
+                false,
+            );
         }
-        (normalize_lexical(&self.current.join(&expanded_str)), true)
+        (
+            resolve_path_symlinks(&self.current.join(&expanded_str)),
+            true,
+        )
     }
 
     fn expand_known_vars(&self, raw: &str) -> Option<String> {
@@ -1734,6 +1743,76 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         PathBuf::from("/")
     } else {
         out
+    }
+}
+
+/// One path segment queued for symlink-aware resolution.
+enum PathSeg {
+    Normal(OsString),
+    Parent,
+}
+
+fn path_segs(path: &Path) -> VecDeque<PathSeg> {
+    let mut queue = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => queue.push_back(PathSeg::Parent),
+            Component::Normal(seg) => queue.push_back(PathSeg::Normal(seg.to_os_string())),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+        }
+    }
+    queue
+}
+
+/// Resolves `.`/`..` and every existing symlink component in `path`, including
+/// components that do not exist yet (realpath -m semantics).
+///
+/// Lexical-only normalization lets a workspace symlink such as `alias -> .blood`
+/// slip past protected-path checks (`alias/pwned.txt` looks like a normal
+/// workspace file). Component-wise resolution expands each symlink as it is
+/// encountered, so `alias` resolves to the real `.blood` directory before any
+/// protected-path or outside-workspace comparison runs. Symlink loops stop
+/// expanding after 40 hops and keep the unresolved remainder lexically.
+fn resolve_path_symlinks(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return normalize_lexical(path);
+    }
+    let mut queue = path_segs(path);
+    let mut resolved = PathBuf::from("/");
+    let mut expansions = 0usize;
+    while let Some(seg) = queue.pop_front() {
+        match seg {
+            PathSeg::Parent => {
+                resolved.pop();
+            }
+            PathSeg::Normal(name) => {
+                let candidate = resolved.join(&name);
+                let is_link = fs::symlink_metadata(&candidate)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let link_target = if is_link && expansions < 40 {
+                    fs::read_link(&candidate).ok()
+                } else {
+                    None
+                };
+                if let Some(target) = link_target {
+                    expansions += 1;
+                    let mut front = path_segs(&target);
+                    if target.is_absolute() {
+                        resolved = PathBuf::from("/");
+                    }
+                    front.extend(queue);
+                    queue = front;
+                    continue;
+                }
+                resolved = candidate;
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        resolved
     }
 }
 
@@ -2670,6 +2749,42 @@ mod tests {
 
         let allowed = guard.evaluate("pushd /tmp && popd && rm -rf ./build")?;
         assert!(allowed.is_allowed());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_alias_into_protected_dir_is_blocked() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".blood"))?;
+        fs::create_dir_all(root.join(".git"))?;
+        fs::write(root.join(".blood/secret.txt"), "x")?;
+        // Directory alias and file alias both pointing into protected .blood/.
+        std::os::unix::fs::symlink(root.join(".blood"), root.join("alias"))?;
+        std::os::unix::fs::symlink(root.join(".blood/secret.txt"), root.join("secret_link.txt"))?;
+        // Relative symlink whose target walks up and back into .blood/.
+        fs::create_dir_all(root.join("sub"))?;
+        std::os::unix::fs::symlink("../.blood", root.join("sub/up_alias"))?;
+
+        let guard = CommandPolicyGuard::new(root, PolicyConfig::default());
+        // Redirect through the directory alias must hit the protected-path rule.
+        assert!(!guard.evaluate("echo pwned > alias/pwned.txt")?.is_allowed());
+        // Redirect through a symlinked file into .blood must also block.
+        assert!(!guard.evaluate("echo pwned > secret_link.txt")?.is_allowed());
+        // Redirect through the relative up-and-over alias must block.
+        assert!(
+            !guard
+                .evaluate("echo pwned > sub/up_alias/pwned.txt")?
+                .is_allowed()
+        );
+        // rm through the alias must block as a protected-path target.
+        assert!(!guard.evaluate("rm -rf alias")?.is_allowed());
+        assert!(!guard.evaluate("rm alias/secret.txt")?.is_allowed());
+        // Benign workspace paths stay allowed.
+        assert!(guard.evaluate("echo ok > notes.txt")?.is_allowed());
+        assert!(guard.evaluate("echo ok > sub/notes.txt")?.is_allowed());
         Ok(())
     }
 

@@ -106,6 +106,18 @@ impl HookAgent {
         }
     }
 
+    /// Relative JS plugin path installed for agents that load plugins instead
+    /// of a JSON hook config. OpenCode v2 never reads Claude-style
+    /// `hooks.json`, so `blood setup` / `install-hooks` installs a plugin for
+    /// OpenCode and never writes its `hooks.json` (see `apply_opencode_plugin_file`).
+    #[must_use]
+    pub const fn plugin_path_rel(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCode => Some(".config/opencode/plugins/blood.js"),
+            _ => None,
+        }
+    }
+
     /// Event hook keys registered for this agent.
     #[must_use]
     pub const fn hook_events(self) -> &'static [&'static str] {
@@ -202,8 +214,23 @@ pub fn execute_install_hooks(
     };
 
     for agent in agents {
-        let path = home_dir.join(agent.config_path_rel());
-        match apply_agent_hook_file(agent, &path, opts.dry_run, opts.uninstall) {
+        let result = if agent == HookAgent::OpenCode {
+            match agent.plugin_path_rel() {
+                Some(rel) => {
+                    apply_opencode_plugin_file(&home_dir.join(rel), opts.dry_run, opts.uninstall)
+                }
+                None => apply_agent_hook_file(
+                    agent,
+                    &home_dir.join(agent.config_path_rel()),
+                    opts.dry_run,
+                    opts.uninstall,
+                ),
+            }
+        } else {
+            let path = home_dir.join(agent.config_path_rel());
+            apply_agent_hook_file(agent, &path, opts.dry_run, opts.uninstall)
+        };
+        match result {
             Ok(res) => targets.push(res),
             Err(err) => warnings.push(format!("{}: {err}", agent.slug())),
         }
@@ -286,6 +313,194 @@ fn is_blood_hook_entry(val: &Value) -> bool {
         return true;
     }
     false
+}
+
+/// JS template for the OpenCode plugin installed by `blood setup`.
+/// `__BLOOD_SETUP_BIN__` is replaced with the JSON-quoted path of the `blood`
+/// binary running setup, so the plugin finds Blood even when OpenCode's
+/// process PATH does not include Blood's install directory (verified live:
+/// OpenCode strips workspace-local PATH entries).
+const OPENCODE_PLUGIN_TEMPLATE: &str = r#"// blood-opencode-plugin: installed by `blood setup` / `blood install-hooks`.
+// OpenCode v2 ignores Claude-style hooks.json, so Blood hooks every tool via
+// ctx.tool.transform: PreToolUse -> `blood hook-event opencode` (an explicit
+// deny throws and blocks the tool), PostToolUse -> checkpoint. Fail-open on
+// any spawn/parse error except an explicit PreToolUse deny.
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const SETUP_BLOOD_BIN = __BLOOD_SETUP_BIN__;
+
+function resolveBloodBin() {
+  const candidates = [
+    process.env.BLOOD_BIN,
+    SETUP_BLOOD_BIN,
+    join(homedir(), ".cargo", "bin", "blood"),
+    join(homedir(), ".local", "bin", "blood"),
+    "/usr/local/bin/blood",
+  ];
+  for (const c of candidates) {
+    try { if (c && existsSync(c)) return c; } catch {}
+  }
+  return "blood";
+}
+
+export const BloodHook = async (ctx) => {
+  const cands = [
+    ctx?.location?.directory,
+    typeof ctx?.worktree === "string" ? ctx.worktree : null,
+    ctx?.worktree?.directory,
+    ctx?.worktree?.path,
+    ctx?.directory,
+    process.cwd(),
+  ];
+  const dir = cands.find((c) => typeof c === "string" && c.length > 0) || process.cwd();
+  async function send(eventName, toolId, args) {
+    let hasBlood = false;
+    try { hasBlood = existsSync(join(dir, ".blood", "blood.db")); } catch {}
+    if (!hasBlood) return;
+    const payload = JSON.stringify({ hook_event_name: eventName, cwd: dir, tool_name: toolId, tool_input: args ?? {} });
+    const env = { ...process.env };
+    delete env.BLOOD_BYPASS;
+    delete env.__BLOOD_ACTIVE;
+    let out = "";
+    try {
+      const res = spawnSync(resolveBloodBin(), ["hook-event", "opencode"], { input: payload, cwd: dir, encoding: "utf8", env, timeout: 10000 });
+      out = (res.stdout || "").trim();
+    } catch { return; }
+    if (eventName.toLowerCase().includes("pre") && out) {
+      try {
+        const j = JSON.parse(out);
+        if (j.decision === "block" || j?.hookSpecificOutput?.permissionDecision === "deny") {
+          throw new Error(j.reason || j?.hookSpecificOutput?.permissionDecisionReason || "Blocked by Blood policy");
+        }
+      } catch (e) { if (String(e?.message || "").includes("Blood")) throw e; }
+    }
+  }
+  try {
+    await ctx.tool.transform(async (registry) => {
+      for (const tool of registry.list()) {
+        const toolId = tool?.id || tool?.name;
+        if (!toolId) continue;
+        try {
+          registry.update(toolId, (draft) => {
+            const orig = draft.execute;
+            draft.execute = async (args, callCtx) => {
+              await send("PreToolUse", toolId, args);
+              const result = await orig(args, callCtx);
+              await send("PostToolUse", toolId, args);
+              return result;
+            };
+          });
+        } catch {}
+      }
+    });
+  } catch {}
+  return {};
+};
+
+export default { id: "blood.hook", setup: BloodHook };
+"#;
+
+fn opencode_plugin_content() -> String {
+    let blood_bin = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "blood".to_owned());
+    let blood_bin_json =
+        serde_json::to_string(&blood_bin).unwrap_or_else(|_| "\"blood\"".to_owned());
+    OPENCODE_PLUGIN_TEMPLATE.replace("__BLOOD_SETUP_BIN__", &blood_bin_json)
+}
+
+/// Installs (or removes) the OpenCode JS plugin at `path`
+/// (`~/.config/opencode/plugins/blood.js`). Uninstall only removes a file
+/// that is actually Blood's plugin (identified by the `blood.hook` id), so a
+/// user file with the same name is never deleted.
+fn apply_opencode_plugin_file(
+    path: &Path,
+    dry_run: bool,
+    uninstall: bool,
+) -> Result<HookTargetResult> {
+    let existed = path.exists();
+    if uninstall {
+        if !existed {
+            return Ok(HookTargetResult {
+                target: "opencode".to_owned(),
+                path: path.display().to_string(),
+                status: "not_found".to_owned(),
+                backup_path: None,
+                preview: None,
+            });
+        }
+        let original = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if !original.contains("blood.hook") {
+            return Ok(HookTargetResult {
+                target: "opencode".to_owned(),
+                path: path.display().to_string(),
+                status: "unchanged".to_owned(),
+                backup_path: None,
+                preview: None,
+            });
+        }
+        if dry_run {
+            return Ok(HookTargetResult {
+                target: "opencode".to_owned(),
+                path: path.display().to_string(),
+                status: "would_uninstall".to_owned(),
+                backup_path: None,
+                preview: Some(unified_preview(path, &original, "")),
+            });
+        }
+        let bak_path = PathBuf::from(format!("{}.bak", path.display()));
+        let mut backup_path = None;
+        if !bak_path.exists() {
+            fs::copy(path, &bak_path)
+                .with_context(|| format!("failed to write backup {}", bak_path.display()))?;
+            backup_path = Some(bak_path.display().to_string());
+        }
+        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+        return Ok(HookTargetResult {
+            target: "opencode".to_owned(),
+            path: path.display().to_string(),
+            status: "uninstalled".to_owned(),
+            backup_path,
+            preview: None,
+        });
+    }
+
+    let rendered = opencode_plugin_content();
+    let original = if existed {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
+    } else {
+        String::new()
+    };
+    if existed && original == rendered {
+        return Ok(HookTargetResult {
+            target: "opencode".to_owned(),
+            path: path.display().to_string(),
+            status: "unchanged".to_owned(),
+            backup_path: None,
+            preview: None,
+        });
+    }
+    if dry_run {
+        return Ok(HookTargetResult {
+            target: "opencode".to_owned(),
+            path: path.display().to_string(),
+            status: "would_install".to_owned(),
+            backup_path: None,
+            preview: Some(unified_preview(path, &original, &rendered)),
+        });
+    }
+    let backup_path = atomic_write_with_backup(path, &original, existed, &rendered)?;
+    Ok(HookTargetResult {
+        target: "opencode".to_owned(),
+        path: path.display().to_string(),
+        status: "installed".to_owned(),
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        preview: None,
+    })
 }
 
 fn apply_agent_hook_file(
