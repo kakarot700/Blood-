@@ -18,6 +18,7 @@ workspace = true
 blake3.workspace = true
 blood-core.workspace = true
 blood-store.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true

@@ -280,8 +280,10 @@ impl EphemeralCa {
 const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
     "/etc/ssl/cert.pem",
     "/etc/ssl/ca-bundle.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
 ];
 
 fn load_system_root_cas_pem() -> String {
@@ -303,50 +305,46 @@ fn load_system_root_cas_pem() -> String {
         }
     }
 
-    // Fallback: PEM-encode `webpki_roots::TLS_SERVER_ROOTS` trust anchors so the bundle
-    // always includes root anchor material even in minimal/scratch containers.
-    use base64::Engine as _;
-    let mut out = String::new();
-    for anchor in webpki_roots::TLS_SERVER_ROOTS {
-        let b64 = base64::engine::general_purpose::STANDARD
-            .encode(anchor.subject_public_key_info.as_ref());
-        out.push_str("-----BEGIN PUBLIC KEY-----\n");
-        for chunk in b64.as_bytes().chunks(64) {
-            if let Ok(line) = std::str::from_utf8(chunk) {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        out.push_str("-----END PUBLIC KEY-----\n");
-    }
-    out
+    // Do not emit invalid `BEGIN PUBLIC KEY` PEM blocks if no system certificate bundle exists;
+    // `ca_bundle_pem` will still contain the valid ephemeral MITM root CA certificate.
+    String::new()
 }
 
-/// Normalizes a hostname or authority string by stripping port, IPv6 brackets, trailing FQDN
-/// dot, and lowercasing.
+/// Normalizes a hostname or authority string by strictly parsing as an IP address or RFC 3986
+/// `Authority` (rejecting userinfo `@`, paths `/`, and invalid characters), stripping port,
+/// IPv6 brackets, trailing FQDN dot, and lowercasing. Returns an empty string for malformed
+/// or spoofed authorities.
 #[must_use]
 pub fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        return rest[..end].to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    // Split host:port for non-IPv6 inputs.
-    let without_port = if trimmed.matches(':').count() == 1
-        && let Some((host, _port)) = trimmed.split_once(':')
-    {
-        host
-    } else {
-        trimmed
+    if trimmed.bytes().any(|b| {
+        matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+            || b.is_ascii_whitespace()
+            || b.is_ascii_control()
+    }) {
+        return String::new();
+    }
+    // Accept bare IPv4/IPv6 literals directly (e.g. `::1` without brackets).
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return trimmed.to_ascii_lowercase();
+    }
+    let Ok(authority) = trimmed.parse::<hyper::http::uri::Authority>() else {
+        return String::new();
     };
-    without_port.trim_end_matches('.').to_ascii_lowercase()
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    host.to_ascii_lowercase()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn ca_mints_and_caches_host_certs_with_bounded_lru() -> Result<()> {
@@ -354,26 +352,49 @@ mod tests {
         assert!(ca.ca_cert_pem().contains("BEGIN CERTIFICATE"));
 
         let cfg1 = ca.server_config_for_host("api.anthropic.com:443")?;
-        let t0 = Instant::now();
-        let cfg1_hit = ca.server_config_for_host("API.ANTHROPIC.COM")?;
-        let hit_elapsed = t0.elapsed();
-        assert!(Arc::ptr_eq(&cfg1, &cfg1_hit));
-        assert!(
-            hit_elapsed.as_micros() < 500,
-            "cache hit should be very fast, took {:?}",
-            hit_elapsed
-        );
+        assert_eq!(ca.cached_host_count()?, 1);
 
-        let _cfg2 = ca.server_config_for_host("127.0.0.1")?;
+        // Normalized cache hit must return the exact same Arc<ServerConfig> without growing cache.
+        let cfg1_hit = ca.server_config_for_host("API.ANTHROPIC.COM")?;
+        assert!(Arc::ptr_eq(&cfg1, &cfg1_hit));
+        assert_eq!(ca.cached_host_count()?, 1);
+
+        let cfg2 = ca.server_config_for_host("127.0.0.1")?;
         assert_eq!(ca.cached_host_count()?, 2);
 
         // Touch api.anthropic.com so 127.0.0.1 becomes LRU, then insert a third host.
-        let _ = ca.server_config_for_host("api.anthropic.com")?;
-        let _cfg3 = ca.server_config_for_host("api.openai.com")?;
+        let cfg1_touch = ca.server_config_for_host("api.anthropic.com")?;
+        assert!(Arc::ptr_eq(&cfg1, &cfg1_touch));
+        let cfg3 = ca.server_config_for_host("api.openai.com")?;
         assert_eq!(ca.cached_host_count()?, 2);
 
+        // api.anthropic.com and api.openai.com remain cached.
         let cfg1_still = ca.server_config_for_host("api.anthropic.com")?;
         assert!(Arc::ptr_eq(&cfg1, &cfg1_still));
+        let cfg3_hit = ca.server_config_for_host("api.openai.com:443")?;
+        assert!(Arc::ptr_eq(&cfg3, &cfg3_hit));
+
+        // 127.0.0.1 was evicted, so requesting it again mints a fresh ServerConfig.
+        let cfg2_reminted = ca.server_config_for_host("127.0.0.1")?;
+        assert!(!Arc::ptr_eq(&cfg2, &cfg2_reminted));
+        assert_eq!(ca.cached_host_count()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_host_rejects_authority_spoofing_and_ca_bundle_has_no_public_key_blocks()
+    -> Result<()> {
+        assert_eq!(normalize_host("api.openai.com:x@evil.com"), "");
+        assert_eq!(normalize_host("[api.openai.com]@evil.com"), "");
+        assert_eq!(normalize_host("api.openai.com/evil"), "");
+        assert_eq!(normalize_host("API.OpenAI.COM.:443"), "api.openai.com");
+        assert_eq!(normalize_host("[::1]:443"), "::1");
+        assert_eq!(normalize_host("::1"), "::1");
+
+        let ca = EphemeralCa::generate()?;
+        let bundle = ca.ca_bundle_pem();
+        assert!(bundle.contains("BEGIN CERTIFICATE"));
+        assert!(!bundle.contains("BEGIN PUBLIC KEY"));
         Ok(())
     }
 }

@@ -48,69 +48,162 @@ impl ResponseEncoding {
     }
 }
 
-/// Decompresses a complete response body according to `encoding`.
-/// Uses `MultiGzDecoder` for multi-member gzip streams and pure-Rust `brotli-decompressor`
-/// for Brotli. Falls back gracefully to raw bytes if decoding fails on malformed payloads.
-pub fn decompress_body(encoding: ResponseEncoding, raw: &[u8]) -> Vec<u8> {
+/// Default maximum decompressed response body size (64 MiB) to guard against decompression bombs.
+pub const MAX_DECOMPRESSED_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut limited = reader.take(limit);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+/// Decompresses a complete response body according to `encoding`, capping decompressed output
+/// at `max_bytes`. Returns `None` if the decompressed payload exceeds `max_bytes`.
+/// Falls back to raw bytes if decoding fails on malformed payloads.
+#[must_use]
+pub fn decompress_body_bounded(
+    encoding: ResponseEncoding,
+    raw: &[u8],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     match encoding {
-        ResponseEncoding::Identity => raw.to_vec(),
-        ResponseEncoding::Gzip => {
-            let mut dec = flate2::read::MultiGzDecoder::new(raw);
-            let mut out = Vec::new();
-            if dec.read_to_end(&mut out).is_ok() {
-                out
+        ResponseEncoding::Identity => {
+            if raw.len() > max_bytes {
+                None
             } else {
-                raw.to_vec()
+                Some(raw.to_vec())
+            }
+        }
+        ResponseEncoding::Gzip => {
+            let dec = flate2::read::MultiGzDecoder::new(raw);
+            match read_bounded(dec, max_bytes) {
+                Ok(res) => res,
+                Err(_) => Some(raw.to_vec()),
             }
         }
         ResponseEncoding::Deflate => {
             // Try zlib-wrapped deflate first (RFC 1950), then raw deflate (RFC 1951).
-            let mut zdec = flate2::read::ZlibDecoder::new(raw);
-            let mut out = Vec::new();
-            if zdec.read_to_end(&mut out).is_ok() {
-                return out;
+            let zdec = flate2::read::ZlibDecoder::new(raw);
+            if let Ok(res) = read_bounded(zdec, max_bytes) {
+                return res;
             }
-            let mut ddec = flate2::read::DeflateDecoder::new(raw);
-            let mut out_raw = Vec::new();
-            if ddec.read_to_end(&mut out_raw).is_ok() {
-                out_raw
-            } else {
-                raw.to_vec()
+            let ddec = flate2::read::DeflateDecoder::new(raw);
+            match read_bounded(ddec, max_bytes) {
+                Ok(res) => res,
+                Err(_) => Some(raw.to_vec()),
             }
         }
         ResponseEncoding::Brotli => {
-            let mut dec = brotli_decompressor::Decompressor::new(raw, 4096);
-            let mut out = Vec::new();
-            if dec.read_to_end(&mut out).is_ok() {
-                out
-            } else {
-                raw.to_vec()
+            let dec = brotli_decompressor::Decompressor::new(raw, 4096);
+            match read_bounded(dec, max_bytes) {
+                Ok(res) => res,
+                Err(_) => Some(raw.to_vec()),
             }
         }
-        ResponseEncoding::Zstd => zstd::stream::decode_all(raw).unwrap_or_else(|_| raw.to_vec()),
+        ResponseEncoding::Zstd => {
+            let Ok(dec) = zstd::stream::read::Decoder::new(raw) else {
+                return Some(raw.to_vec());
+            };
+            match read_bounded(dec, max_bytes) {
+                Ok(res) => res,
+                Err(_) => Some(raw.to_vec()),
+            }
+        }
+    }
+}
+
+/// Decompresses a complete response body according to `encoding`, capped at
+/// [`MAX_DECOMPRESSED_BODY_BYTES`].
+/// Uses `MultiGzDecoder` for multi-member gzip streams and pure-Rust `brotli-decompressor`
+/// for Brotli. Falls back gracefully to raw bytes if decoding fails on malformed payloads,
+/// or returns an empty buffer if the payload exceeds [`MAX_DECOMPRESSED_BODY_BYTES`].
+pub fn decompress_body(encoding: ResponseEncoding, raw: &[u8]) -> Vec<u8> {
+    decompress_body_bounded(encoding, raw, MAX_DECOMPRESSED_BODY_BYTES).unwrap_or_default()
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    total_written: usize,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            total_written: 0,
+            max_bytes,
+            overflowed: false,
+        }
+    }
+
+    fn take_buf(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    fn into_buf(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.overflowed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "decompressed stream exceeded maximum allowed size",
+            ));
+        }
+        let remaining = self.max_bytes.saturating_sub(self.total_written);
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.total_written = self.max_bytes;
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "decompressed stream exceeded maximum allowed size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        self.total_written += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
 enum StreamDecompressor {
-    Gzip(Box<GzDecoder<Vec<u8>>>),
-    ZlibDeflate(Box<ZlibDecoder<Vec<u8>>>),
-    RawDeflate(Box<DeflateDecoder<Vec<u8>>>),
-    Brotli(Box<BrotliWriter<Vec<u8>>>),
-    Zstd(Box<zstd::stream::write::Decoder<'static, Vec<u8>>>),
+    Gzip(Box<GzDecoder<BoundedVecWriter>>),
+    ZlibDeflate(Box<ZlibDecoder<BoundedVecWriter>>),
+    RawDeflate(Box<DeflateDecoder<BoundedVecWriter>>),
+    Brotli(Box<BrotliWriter<BoundedVecWriter>>),
+    Zstd(Box<zstd::stream::write::Decoder<'static, BoundedVecWriter>>),
 }
 
 impl StreamDecompressor {
     fn new(encoding: ResponseEncoding) -> Option<Self> {
+        let cap = MAX_DECOMPRESSED_BODY_BYTES;
         match encoding {
             ResponseEncoding::Identity => None,
-            ResponseEncoding::Gzip => Some(Self::Gzip(Box::new(GzDecoder::new(Vec::new())))),
-            ResponseEncoding::Deflate => {
-                Some(Self::ZlibDeflate(Box::new(ZlibDecoder::new(Vec::new()))))
-            }
-            ResponseEncoding::Brotli => {
-                Some(Self::Brotli(Box::new(BrotliWriter::new(Vec::new(), 4096))))
-            }
-            ResponseEncoding::Zstd => zstd::stream::write::Decoder::new(Vec::new())
+            ResponseEncoding::Gzip => Some(Self::Gzip(Box::new(GzDecoder::new(
+                BoundedVecWriter::new(cap),
+            )))),
+            ResponseEncoding::Deflate => Some(Self::ZlibDeflate(Box::new(ZlibDecoder::new(
+                BoundedVecWriter::new(cap),
+            )))),
+            ResponseEncoding::Brotli => Some(Self::Brotli(Box::new(BrotliWriter::new(
+                BoundedVecWriter::new(cap),
+                4096,
+            )))),
+            ResponseEncoding::Zstd => zstd::stream::write::Decoder::new(BoundedVecWriter::new(cap))
                 .ok()
                 .map(|d| Self::Zstd(Box::new(d))),
         }
@@ -119,23 +212,36 @@ impl StreamDecompressor {
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         match self {
             Self::Gzip(dec) => {
+                if dec.get_ref().overflowed {
+                    return Vec::new();
+                }
                 if dec.write_all(chunk).is_ok() {
                     let _ = dec.flush();
-                    std::mem::take(dec.get_mut())
+                    dec.get_mut().take_buf()
+                } else if dec.get_ref().overflowed {
+                    dec.get_mut().take_buf()
                 } else {
                     chunk.to_vec()
                 }
             }
             Self::ZlibDeflate(dec) => {
+                if dec.get_ref().overflowed {
+                    return Vec::new();
+                }
                 if dec.write_all(chunk).is_ok() {
                     let _ = dec.flush();
-                    std::mem::take(dec.get_mut())
+                    dec.get_mut().take_buf()
+                } else if dec.get_ref().overflowed {
+                    dec.get_mut().take_buf()
                 } else {
                     // Fallback to raw deflate if zlib header was absent.
-                    let mut raw_dec = DeflateDecoder::new(Vec::new());
+                    let mut raw_dec =
+                        DeflateDecoder::new(BoundedVecWriter::new(MAX_DECOMPRESSED_BODY_BYTES));
                     let out = if raw_dec.write_all(chunk).is_ok() {
                         let _ = raw_dec.flush();
-                        std::mem::take(raw_dec.get_mut())
+                        raw_dec.get_mut().take_buf()
+                    } else if raw_dec.get_ref().overflowed {
+                        raw_dec.get_mut().take_buf()
                     } else {
                         chunk.to_vec()
                     };
@@ -144,25 +250,40 @@ impl StreamDecompressor {
                 }
             }
             Self::RawDeflate(dec) => {
+                if dec.get_ref().overflowed {
+                    return Vec::new();
+                }
                 if dec.write_all(chunk).is_ok() {
                     let _ = dec.flush();
-                    std::mem::take(dec.get_mut())
+                    dec.get_mut().take_buf()
+                } else if dec.get_ref().overflowed {
+                    dec.get_mut().take_buf()
                 } else {
                     chunk.to_vec()
                 }
             }
             Self::Brotli(dec) => {
+                if dec.get_ref().overflowed {
+                    return Vec::new();
+                }
                 if dec.write_all(chunk).is_ok() {
                     let _ = dec.flush();
-                    std::mem::take(dec.get_mut())
+                    dec.get_mut().take_buf()
+                } else if dec.get_ref().overflowed {
+                    dec.get_mut().take_buf()
                 } else {
                     chunk.to_vec()
                 }
             }
             Self::Zstd(dec) => {
+                if dec.get_ref().overflowed {
+                    return Vec::new();
+                }
                 if dec.write_all(chunk).is_ok() {
                     let _ = dec.flush();
-                    std::mem::take(dec.get_mut())
+                    dec.get_mut().take_buf()
+                } else if dec.get_ref().overflowed {
+                    dec.get_mut().take_buf()
                 } else {
                     chunk.to_vec()
                 }
@@ -172,16 +293,27 @@ impl StreamDecompressor {
 
     fn finish(self) -> Vec<u8> {
         match self {
-            Self::Gzip(dec) => dec.finish().unwrap_or_default(),
-            Self::ZlibDeflate(dec) => dec.finish().unwrap_or_default(),
-            Self::RawDeflate(dec) => dec.finish().unwrap_or_default(),
+            Self::Gzip(dec) => dec
+                .finish()
+                .map(BoundedVecWriter::into_buf)
+                .unwrap_or_default(),
+            Self::ZlibDeflate(dec) => dec
+                .finish()
+                .map(BoundedVecWriter::into_buf)
+                .unwrap_or_default(),
+            Self::RawDeflate(dec) => dec
+                .finish()
+                .map(BoundedVecWriter::into_buf)
+                .unwrap_or_default(),
             Self::Brotli(mut dec) => {
                 let _ = dec.flush();
-                dec.into_inner().unwrap_or_default()
+                dec.into_inner()
+                    .map(BoundedVecWriter::into_buf)
+                    .unwrap_or_default()
             }
             Self::Zstd(mut dec) => {
                 let _ = dec.flush();
-                dec.into_inner()
+                dec.into_inner().into_buf()
             }
         }
     }
@@ -1345,5 +1477,24 @@ mod tests {
         assert_eq!(summary.tool_calls.len(), 1);
         assert_eq!(summary.tool_calls[0].name, "get_weather");
         assert!(summary.completed);
+    }
+
+    #[test]
+    fn decompress_body_bounded_rejects_gzip_and_zstd_bombs() {
+        let payload = vec![b'A'; 128 * 1024];
+
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        assert!(gz_enc.write_all(&payload).is_ok());
+        let gz_bytes = gz_enc.finish().unwrap_or_default();
+        assert!(gz_bytes.len() < 4096);
+        assert!(decompress_body_bounded(ResponseEncoding::Gzip, &gz_bytes, 4096).is_none());
+        assert_eq!(
+            decompress_body_bounded(ResponseEncoding::Gzip, &gz_bytes, 256 * 1024).map(|v| v.len()),
+            Some(payload.len())
+        );
+
+        let zstd_bytes = zstd::stream::encode_all(payload.as_slice(), 3).unwrap_or_default();
+        assert!(zstd_bytes.len() < 4096);
+        assert!(decompress_body_bounded(ResponseEncoding::Zstd, &zstd_bytes, 4096).is_none());
     }
 }

@@ -20,6 +20,6 @@ pub use isolation::{
 pub use isolation::{apply_seccomp_program, build_default_seccomp_filter, build_seccomp_filters};
 pub use policy::{CommandPolicyGuard, PolicyConfig, PolicyDecision};
 pub use supervisor::{
-    CommandSupervisor, ExecMode, ExecOutcome, ExecRequest, process_alive, process_group_alive,
-    terminate_process_group,
+    CommandSupervisor, ExecMode, ExecOutcome, ExecRequest, SeccompEnforcementOutcome,
+    evaluate_seccomp_install_result, process_alive, process_group_alive, terminate_process_group,
 };

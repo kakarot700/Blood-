@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in blood
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include exact reproduction steps and `blood --version` output.
+  - type: input
+    id: version
+    attributes:
+      label: Blood Version
+      description: Output of `blood --version`
+      placeholder: "blood 0.2.0 (3757902b x86_64-unknown-linux-gnu)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS & Architecture
+      placeholder: "Ubuntu 24.04 x86_64 / macOS 15 arm64 / Windows 11 x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact commands and minimal fixture to reproduce the issue
+      placeholder: |
+        1. Run `blood ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      placeholder: Describe what you expected to happen and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output / `blood doctor`
+      render: shell
+      placeholder: Paste terminal output (ensure no real secrets are included)
+    validations:
+      required: false

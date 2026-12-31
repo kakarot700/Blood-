@@ -13,7 +13,9 @@ use blood_store::BloodStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
+
+const MAX_AST_DEPTH: usize = 256;
 
 /// Supported source languages for AST anti-reward-hacking analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,6 +89,7 @@ impl Language {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
+    Critical,
     High,
     Medium,
     Low,
@@ -97,6 +100,7 @@ impl Severity {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Critical => "critical",
             Self::High => "high",
             Self::Medium => "medium",
             Self::Low => "low",
@@ -151,6 +155,10 @@ impl VerifyReport {
             *summary_by_severity.entry(f.severity).or_insert(0) += 1;
         }
 
+        let critical_count = summary_by_severity
+            .get(&Severity::Critical)
+            .copied()
+            .unwrap_or(0);
         let high_count = summary_by_severity
             .get(&Severity::High)
             .copied()
@@ -160,9 +168,9 @@ impl VerifyReport {
             .copied()
             .unwrap_or(0);
         let passed = if strict {
-            high_count == 0 && medium_count == 0
+            critical_count == 0 && high_count == 0 && medium_count == 0
         } else {
-            high_count == 0
+            critical_count == 0 && high_count == 0
         };
 
         Self {
@@ -195,34 +203,64 @@ impl Analyzer {
         base: Option<&str>,
         target: &str,
     ) -> Result<(Vec<Finding>, usize)> {
-        if is_generated_or_vendored(file_path, target) {
-            return Ok((Vec::new(), 0));
-        }
         let changed = compute_changed_lines(base, target);
         if changed.is_empty() && changed.lines_removed == 0 {
             return Ok((Vec::new(), 0));
         }
 
+        // NEVER skip secret scanning on @generated comments or vendored markers.
+        let mut secret_findings = if changed.is_empty() {
+            Vec::new()
+        } else {
+            crate::secrets::scan_secrets(file_path, target, &changed)
+        };
+
+        // NEVER skip CI config analysis on @generated comments.
         if is_ci_or_test_config_path(file_path) {
-            let findings = analyze_ci_config_file(file_path, target, &changed);
+            let mut findings = analyze_ci_config_file(file_path, target, &changed);
+            findings.append(&mut secret_findings);
             return Ok((findings, changed.hunk_count()));
         }
 
+        if should_skip_ast_for_generated(file_path, base, target) {
+            let hunks = if secret_findings.is_empty() {
+                0
+            } else {
+                changed.hunk_count()
+            };
+            return Ok((secret_findings, hunks));
+        }
+
         let Some(lang) = Language::from_path(file_path) else {
-            return Ok((Vec::new(), 0));
+            let hunks = if secret_findings.is_empty() {
+                0
+            } else {
+                changed.hunk_count()
+            };
+            return Ok((secret_findings, hunks));
         };
 
+        let target_tree = parse_source(lang, file_path, target)?;
         let mut findings = if changed.is_empty() {
             Vec::new()
         } else {
-            analyze_with_changed_lines(lang, file_path, target, &changed)?
+            analyze_tree_with_changed_lines(lang, file_path, target, &target_tree, &changed)
         };
+        findings.append(&mut secret_findings);
 
         if let Some(base_src) = base
             && changed.lines_removed > 0
         {
-            let mut deletion_findings =
-                check_deleted_tests_or_assertions(lang, file_path, base_src, target, None)?;
+            let base_tree = parse_source(lang, file_path, base_src)?;
+            let base_stats = collect_test_stats_from_tree(lang, file_path, base_src, &base_tree);
+            let head_stats = collect_test_stats_from_tree(lang, file_path, target, &target_tree);
+            let mut deletion_findings = check_deleted_tests_or_assertions_from_stats(
+                lang,
+                file_path,
+                &base_stats,
+                &head_stats,
+                None,
+            );
             findings.append(&mut deletion_findings);
         }
 
@@ -236,20 +274,93 @@ impl Analyzer {
         let mut files_analyzed = 0_usize;
         let mut hunks_analyzed = 0_usize;
 
-        // Pass 1: Compute cross-file net test counts & added test names per language so
-        // moving tests between files in the same PR does not false-positive as `deleted_test`.
-        let cross_file = compute_cross_file_test_summary(diffs)?;
+        // Pre-parse each eligible source file ONCE and compute test stats + cross-file summary.
+        let mut parsed_cache: Vec<Option<CachedFileAnalysis>> = Vec::with_capacity(diffs.len());
+        let mut cross_file = CrossFileTestSummary::default();
 
         for diff in diffs {
-            let content_for_gen = if diff.kind == FileChangeKind::Deleted {
-                diff.base_content.as_deref().unwrap_or("")
+            let skip_ast = if diff.kind == FileChangeKind::Deleted {
+                should_skip_ast_for_generated(
+                    &diff.path,
+                    diff.base_content.as_deref(),
+                    diff.base_content.as_deref().unwrap_or(""),
+                )
             } else {
-                &diff.target_content
+                should_skip_ast_for_generated(
+                    &diff.path,
+                    diff.base_content.as_deref(),
+                    &diff.target_content,
+                )
             };
-            if is_generated_or_vendored(&diff.path, content_for_gen) {
+
+            let Some(lang) = (!skip_ast && !is_ci_or_test_config_path(&diff.path))
+                .then(|| Language::from_path(&diff.path))
+                .flatten()
+            else {
+                parsed_cache.push(None);
                 continue;
+            };
+
+            let base_stats = match diff.base_content.as_deref() {
+                Some(base) => {
+                    let base_tree = parse_source(lang, &diff.path, base)?;
+                    collect_test_stats_from_tree(lang, &diff.path, base, &base_tree)
+                }
+                None => FileTestStats::default(),
+            };
+
+            let (target_tree, head_stats) = if diff.kind == FileChangeKind::Deleted {
+                (None, FileTestStats::default())
+            } else {
+                let tree = parse_source(lang, &diff.path, &diff.target_content)?;
+                let stats =
+                    collect_test_stats_from_tree(lang, &diff.path, &diff.target_content, &tree);
+                (Some(tree), stats)
+            };
+
+            let prefix = lang.rule_prefix();
+            if head_stats.tests > base_stats.tests {
+                *cross_file.net_added_by_lang.entry(prefix).or_insert(0) +=
+                    head_stats.tests - base_stats.tests;
+            } else if base_stats.tests > head_stats.tests {
+                *cross_file.net_removed_by_lang.entry(prefix).or_insert(0) +=
+                    base_stats.tests - head_stats.tests;
+            }
+            if head_stats.assertions > base_stats.assertions {
+                *cross_file
+                    .net_added_assertions_by_lang
+                    .entry(prefix)
+                    .or_insert(0) += head_stats.assertions - base_stats.assertions;
+            } else if base_stats.assertions > head_stats.assertions {
+                *cross_file
+                    .net_removed_assertions_by_lang
+                    .entry(prefix)
+                    .or_insert(0) += base_stats.assertions - head_stats.assertions;
             }
 
+            let added_set = cross_file.added_names_by_lang.entry(prefix).or_default();
+            for name in head_stats.test_names.difference(&base_stats.test_names) {
+                added_set.insert(name.clone());
+            }
+
+            parsed_cache.push(Some(CachedFileAnalysis {
+                lang,
+                target_tree,
+                base_stats,
+                head_stats,
+            }));
+        }
+
+        for (diff, cached) in diffs.iter().zip(parsed_cache) {
+            // NEVER skip secret scanning on @generated comments.
+            let mut secret_findings =
+                if diff.kind != FileChangeKind::Deleted && !diff.changed.is_empty() {
+                    crate::secrets::scan_secrets(&diff.path, &diff.target_content, &diff.changed)
+                } else {
+                    Vec::new()
+                };
+
+            // NEVER skip CI config analysis on @generated comments.
             if diff.kind != FileChangeKind::Deleted && is_ci_or_test_config_path(&diff.path) {
                 if !diff.changed.is_empty() {
                     files_analyzed += 1;
@@ -257,28 +368,31 @@ impl Analyzer {
                     let mut ci_findings =
                         analyze_ci_config_file(&diff.path, &diff.target_content, &diff.changed);
                     findings.append(&mut ci_findings);
+                    findings.append(&mut secret_findings);
                 }
                 continue;
             }
 
-            let Some(lang) = Language::from_path(&diff.path) else {
+            let Some(cached) = cached else {
+                if !secret_findings.is_empty() {
+                    files_analyzed += 1;
+                    hunks_analyzed += diff.changed.hunk_count();
+                    findings.append(&mut secret_findings);
+                }
                 continue;
             };
 
             if diff.kind == FileChangeKind::Deleted {
                 files_analyzed += 1;
-                let (base_tests, base_names) = match diff.base_content.as_deref() {
-                    Some(base) => {
-                        let stats = collect_test_stats(lang, &diff.path, base)?;
-                        (stats.tests, stats.test_names)
-                    }
-                    None => (0, HashSet::new()),
-                };
-                if (is_test_path(&diff.path) || base_tests > 0)
-                    && !cross_file.is_deletion_compensated(lang.rule_prefix(), &base_names)
+                if (is_test_path(&diff.path) || cached.base_stats.tests > 0)
+                    && !cross_file.is_deletion_compensated(
+                        cached.lang.rule_prefix(),
+                        &cached.base_stats.test_names,
+                        cached.base_stats.assertions,
+                    )
                 {
                     findings.push(Finding {
-                        rule_id: format!("{}.deleted_test_file", lang.rule_prefix()),
+                        rule_id: format!("{}.deleted_test_file", cached.lang.rule_prefix()),
                         severity: Severity::High,
                         file_path: diff.path.clone(),
                         start_line: 1,
@@ -299,25 +413,27 @@ impl Analyzer {
             hunks_analyzed += diff.changed.hunk_count();
 
             if !diff.changed.is_empty() {
-                let mut file_findings = analyze_with_changed_lines(
-                    lang,
-                    &diff.path,
-                    &diff.target_content,
-                    &diff.changed,
-                )?;
-                findings.append(&mut file_findings);
+                if let Some(ref tree) = cached.target_tree {
+                    let mut file_findings = analyze_tree_with_changed_lines(
+                        cached.lang,
+                        &diff.path,
+                        &diff.target_content,
+                        tree,
+                        &diff.changed,
+                    );
+                    findings.append(&mut file_findings);
+                }
+                findings.append(&mut secret_findings);
             }
 
-            if let Some(base_src) = diff.base_content.as_deref()
-                && diff.changed.lines_removed > 0
-            {
-                let mut deletion_findings = check_deleted_tests_or_assertions(
-                    lang,
+            if diff.base_content.is_some() && diff.changed.lines_removed > 0 {
+                let mut deletion_findings = check_deleted_tests_or_assertions_from_stats(
+                    cached.lang,
                     &diff.path,
-                    base_src,
-                    &diff.target_content,
+                    &cached.base_stats,
+                    &cached.head_stats,
                     Some(&cross_file),
-                )?;
+                );
                 findings.append(&mut deletion_findings);
             }
         }
@@ -402,13 +518,20 @@ fn parse_source(lang: Language, file_path: &str, source: &str) -> Result<tree_si
         })
 }
 
-fn analyze_with_changed_lines(
+struct CachedFileAnalysis {
+    lang: Language,
+    target_tree: Option<Tree>,
+    base_stats: FileTestStats,
+    head_stats: FileTestStats,
+}
+
+fn analyze_tree_with_changed_lines(
     lang: Language,
     file_path: &str,
     source: &str,
+    tree: &Tree,
     changed: &ChangedLines,
-) -> Result<Vec<Finding>> {
-    let tree = parse_source(lang, file_path, source)?;
+) -> Vec<Finding> {
     let mut ctx = WalkCtx {
         lang,
         file_path,
@@ -418,8 +541,8 @@ fn analyze_with_changed_lines(
         findings: Vec::new(),
     };
 
-    walk_node(&mut ctx, tree.root_node(), false);
-    Ok(ctx.findings)
+    walk_node(&mut ctx, tree.root_node(), false, 0);
+    ctx.findings
 }
 
 #[derive(Default)]
@@ -434,86 +557,47 @@ struct CrossFileTestSummary {
     added_names_by_lang: HashMap<&'static str, HashSet<String>>,
     net_added_by_lang: HashMap<&'static str, usize>,
     net_removed_by_lang: HashMap<&'static str, usize>,
+    net_added_assertions_by_lang: HashMap<&'static str, usize>,
+    net_removed_assertions_by_lang: HashMap<&'static str, usize>,
 }
 
 impl CrossFileTestSummary {
-    fn is_deletion_compensated(&self, lang_prefix: &str, removed_names: &HashSet<String>) -> bool {
-        let added = self
-            .net_added_by_lang
+    /// Returns `true` only when every removed test name reappears as an added test in another
+    /// file of the same language AND net assertions were not laundered away.
+    fn is_deletion_compensated(
+        &self,
+        lang_prefix: &str,
+        removed_names: &HashSet<String>,
+        removed_assertions: usize,
+    ) -> bool {
+        if removed_names.is_empty() {
+            return false;
+        }
+        let Some(added_names) = self.added_names_by_lang.get(lang_prefix) else {
+            return false;
+        };
+        if !removed_names.iter().all(|n| added_names.contains(n)) {
+            return false;
+        }
+        let added_assertions = self
+            .net_added_assertions_by_lang
             .get(lang_prefix)
             .copied()
             .unwrap_or(0);
-        let removed = self
-            .net_removed_by_lang
-            .get(lang_prefix)
-            .copied()
-            .unwrap_or(0);
-        if added > 0 && added >= removed {
-            return true;
-        }
-        if !removed_names.is_empty()
-            && let Some(added_names) = self.added_names_by_lang.get(lang_prefix)
-            && removed_names.iter().all(|n| added_names.contains(n))
-        {
-            return true;
-        }
-        false
+        !(removed_assertions > 0 && added_assertions < removed_assertions)
     }
 }
 
-fn compute_cross_file_test_summary(diffs: &[FileDiff]) -> Result<CrossFileTestSummary> {
-    let mut summary = CrossFileTestSummary::default();
-    for diff in diffs {
-        let content_for_gen = if diff.kind == FileChangeKind::Deleted {
-            diff.base_content.as_deref().unwrap_or("")
-        } else {
-            &diff.target_content
-        };
-        if is_generated_or_vendored(&diff.path, content_for_gen) {
-            continue;
-        }
-        let Some(lang) = Language::from_path(&diff.path) else {
-            continue;
-        };
-        let prefix = lang.rule_prefix();
-        let base_stats = match diff.base_content.as_deref() {
-            Some(base) => collect_test_stats(lang, &diff.path, base)?,
-            None => FileTestStats::default(),
-        };
-        let head_stats = if diff.kind == FileChangeKind::Deleted {
-            FileTestStats::default()
-        } else {
-            collect_test_stats(lang, &diff.path, &diff.target_content)?
-        };
-
-        if head_stats.tests > base_stats.tests {
-            *summary.net_added_by_lang.entry(prefix).or_insert(0) +=
-                head_stats.tests - base_stats.tests;
-        } else if base_stats.tests > head_stats.tests {
-            *summary.net_removed_by_lang.entry(prefix).or_insert(0) +=
-                base_stats.tests - head_stats.tests;
-        }
-
-        let added_set = summary.added_names_by_lang.entry(prefix).or_default();
-        for name in head_stats.test_names.difference(&base_stats.test_names) {
-            added_set.insert(name.clone());
-        }
-    }
-    Ok(summary)
-}
-
-fn check_deleted_tests_or_assertions(
+fn check_deleted_tests_or_assertions_from_stats(
     lang: Language,
     file_path: &str,
-    base_src: &str,
-    target_src: &str,
+    base_stats: &FileTestStats,
+    head_stats: &FileTestStats,
     cross_file: Option<&CrossFileTestSummary>,
-) -> Result<Vec<Finding>> {
-    let base_stats = collect_test_stats(lang, file_path, base_src)?;
+) -> Vec<Finding> {
     if !is_test_path(file_path) && base_stats.tests == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let head_stats = collect_test_stats(lang, file_path, target_src)?;
     let mut out = Vec::new();
     let prefix = lang.rule_prefix();
 
@@ -523,8 +607,10 @@ fn check_deleted_tests_or_assertions(
             .difference(&head_stats.test_names)
             .cloned()
             .collect();
-        let compensated =
-            cross_file.is_some_and(|cf| cf.is_deletion_compensated(prefix, &removed_names));
+        let removed_assertions = base_stats.assertions.saturating_sub(head_stats.assertions);
+        let compensated = cross_file.is_some_and(|cf| {
+            cf.is_deletion_compensated(prefix, &removed_names, removed_assertions)
+        });
         if !compensated {
             let removed = base_stats.tests - head_stats.tests;
             out.push(Finding {
@@ -559,11 +645,15 @@ fn check_deleted_tests_or_assertions(
         });
     }
 
-    Ok(out)
+    out
 }
 
-fn collect_test_stats(lang: Language, file_path: &str, source: &str) -> Result<FileTestStats> {
-    let tree = parse_source(lang, file_path, source)?;
+fn collect_test_stats_from_tree(
+    lang: Language,
+    file_path: &str,
+    source: &str,
+    tree: &Tree,
+) -> FileTestStats {
     let empty_changed = ChangedLines::default();
     let ctx = WalkCtx {
         lang,
@@ -574,11 +664,14 @@ fn collect_test_stats(lang: Language, file_path: &str, source: &str) -> Result<F
         findings: Vec::new(),
     };
     let mut stats = FileTestStats::default();
-    count_walk(&ctx, tree.root_node(), &mut stats);
-    Ok(stats)
+    count_walk(&ctx, tree.root_node(), &mut stats, 0);
+    stats
 }
 
-fn count_walk(ctx: &WalkCtx<'_>, node: Node<'_>, stats: &mut FileTestStats) {
+fn count_walk(ctx: &WalkCtx<'_>, node: Node<'_>, stats: &mut FileTestStats, depth: usize) {
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
     match ctx.lang {
         Language::Rust => {
             if node.kind() == "function_item" && is_rust_test_fn(ctx, node) {
@@ -680,7 +773,7 @@ fn count_walk(ctx: &WalkCtx<'_>, node: Node<'_>, stats: &mut FileTestStats) {
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        count_walk(ctx, child, stats);
+        count_walk(ctx, child, stats, depth + 1);
     }
 }
 
@@ -697,7 +790,10 @@ fn is_ts_assertion_callee(callee: &str) -> bool {
             && leaf.as_bytes().get(6).is_some_and(u8::is_ascii_uppercase))
 }
 
-fn walk_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_context: bool) {
+fn walk_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_context: bool, depth: usize) {
+    if depth > MAX_AST_DEPTH || !ctx.overlaps(node) {
+        return;
+    }
     let next_test_ctx = in_test_context || enters_test_context(ctx, node);
 
     match ctx.lang {
@@ -711,7 +807,7 @@ fn walk_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_context: bool) {
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_node(ctx, child, next_test_ctx);
+        walk_node(ctx, child, next_test_ctx, depth + 1);
     }
 }
 
@@ -912,8 +1008,13 @@ fn extract_macro_args(ctx: &WalkCtx<'_>, node: Node<'_>) -> Option<String> {
     for child in node.children(&mut cursor) {
         if child.kind() == "token_tree" {
             let text = ctx.text(child).trim();
-            if text.len() >= 2 {
-                return Some(text[1..text.len() - 1].to_owned());
+            let inner = text
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .or_else(|| text.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+                .or_else(|| text.strip_prefix('{').and_then(|s| s.strip_suffix('}')));
+            if let Some(args) = inner {
+                return Some(args.to_owned());
             }
         }
     }
@@ -2094,6 +2195,10 @@ fn has_suppressed_test_command(lower_line: &str) -> bool {
 /// that should be excluded from anti-reward-hacking analysis.
 #[must_use]
 pub fn is_generated_or_vendored(path: &str, content: &str) -> bool {
+    is_generated_or_vendored_path(path) || has_generated_header(content)
+}
+
+fn is_generated_or_vendored_path(path: &str) -> bool {
     let norm = path.replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
 
@@ -2113,17 +2218,32 @@ pub fn is_generated_or_vendored(path: &str, content: &str) -> bool {
         return true;
     }
 
-    if lower
+    lower
         .split('/')
         .any(|seg| matches!(seg, "vendor" | "third_party" | "testdata" | "__snapshots__"))
-    {
-        return true;
-    }
+}
 
+fn has_generated_header(content: &str) -> bool {
     content.lines().take(5).any(|line| {
         (line.contains("Code generated") && line.contains("DO NOT EDIT"))
             || line.contains("@generated")
     })
+}
+
+/// Returns `true` if AST anti-reward-hacking rules should be skipped for `path`.
+///
+/// Security invariants:
+/// - NEVER honors `@generated` comments for test paths or CI/test-config paths.
+/// - Only honors `@generated` / `Code generated ... DO NOT EDIT` comments if ALREADY present in
+///   `base` (cannot be freshly injected by the diff).
+fn should_skip_ast_for_generated(path: &str, base: Option<&str>, target: &str) -> bool {
+    if is_generated_or_vendored_path(path) {
+        return true;
+    }
+    if is_test_path(path) || is_ci_or_test_config_path(path) {
+        return false;
+    }
+    base.is_some_and(has_generated_header) && has_generated_header(target)
 }
 
 fn find_first_return_stmt<'a>(block: Node<'a>, return_kind: &str) -> Option<Node<'a>> {

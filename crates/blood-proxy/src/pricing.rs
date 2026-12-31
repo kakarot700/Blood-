@@ -54,26 +54,28 @@ pub fn normalize_model_name(raw: &str) -> String {
 }
 
 fn strip_date_suffix(s: &str) -> String {
-    // Strip `-YYYY-MM-DD` (11 chars)
-    if s.len() > 11 {
-        let tail = &s[s.len() - 11..];
-        let b = tail.as_bytes();
+    let bytes = s.as_bytes();
+    // Strip `-YYYY-MM-DD` (11 ASCII bytes)
+    if bytes.len() > 11 {
+        let split = bytes.len() - 11;
+        let b = &bytes[split..];
         if b[0] == b'-'
             && b[5] == b'-'
             && b[8] == b'-'
             && b[1..5].iter().all(u8::is_ascii_digit)
             && b[6..8].iter().all(u8::is_ascii_digit)
             && b[9..11].iter().all(u8::is_ascii_digit)
+            && s.is_char_boundary(split)
         {
-            return s[..s.len() - 11].to_owned();
+            return s[..split].to_owned();
         }
     }
-    // Strip `-YYYYMMDD` (9 chars)
-    if s.len() > 9 {
-        let tail = &s[s.len() - 9..];
-        let b = tail.as_bytes();
-        if b[0] == b'-' && b[1..9].iter().all(u8::is_ascii_digit) {
-            return s[..s.len() - 9].to_owned();
+    // Strip `-YYYYMMDD` (9 ASCII bytes)
+    if bytes.len() > 9 {
+        let split = bytes.len() - 9;
+        let b = &bytes[split..];
+        if b[0] == b'-' && b[1..9].iter().all(u8::is_ascii_digit) && s.is_char_boundary(split) {
+            return s[..split].to_owned();
         }
     }
     // Strip `-latest`
@@ -429,5 +431,12 @@ mod tests {
             estimate_cost_usd("unknown-local-model", &openai_usage),
             None
         );
+    }
+
+    #[test]
+    fn normalize_model_name_handles_non_ascii_without_panicking() {
+        assert_eq!(normalize_model_name("🔥-model-éééé"), "🔥-model-éééé");
+        assert_eq!(normalize_model_name("モデル-2025-09-29"), "モデル");
+        assert_eq!(normalize_model_name("éééééééééééé"), "éééééééééééé");
     }
 }

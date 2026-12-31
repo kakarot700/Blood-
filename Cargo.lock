@@ -193,28 +193,38 @@ dependencies = [
 
 [[package]]
 name = "blood-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "blood-core",
  "blood-exec",
  "blood-mcp",
  "blood-proxy",
  "blood-store",
  "blood-verify",
+ "bytes",
  "clap",
  "crossterm",
+ "flate2",
+ "http-body-util",
  "hyper",
+ "hyper-util",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
+ "webpki-roots 0.26.11",
+ "zstd",
 ]
 
 [[package]]
 name = "blood-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.2.17",
@@ -225,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "blood-exec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blood-core",
  "blood-proxy",
@@ -244,17 +254,20 @@ dependencies = [
 
 [[package]]
 name = "blood-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "blood-core",
  "blood-proxy",
  "blood-store",
+ "blood-verify",
  "bytes",
  "flate2",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ignore",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -262,12 +275,13 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tokio-rustls",
+ "toml",
  "webpki-roots 0.26.11",
 ]
 
 [[package]]
 name = "blood-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -295,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "blood-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "blood-core",
@@ -312,11 +326,12 @@ dependencies = [
 
 [[package]]
 name = "blood-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "blood-core",
  "blood-store",
+ "ring",
  "serde",
  "serde_json",
  "similar",

@@ -1,142 +1,414 @@
 name: 'Blood Verify'
-description: 'Run blood anti-reward-hacking verification and export a BLAKE3-attested blood.proof.v1 PR Proof Bundle'
+description: 'Zero-init diff-scoped anti-reward-hacking & secret verification, SARIF 2.1.0 upload, and non-spammy sticky PR summary'
 branding:
   icon: 'shield'
   color: 'red'
 
 inputs:
   strict:
-    description: 'Fail verification on Medium findings in addition to High findings'
+    description: 'Fail verification on Medium findings in addition to Critical/High findings'
     required: false
     default: 'true'
-  base:
-    description: 'Optional base step ID (defaults to branch base or first step)'
+  git-diff:
+    description: 'Optional Git commit range for blood verify --git-diff (auto-detected on pull_request if empty)'
     required: false
     default: ''
-  head:
-    description: 'Optional head step ID (defaults to branch HEAD)'
+  upload-sarif:
+    description: 'Upload SARIF 2.1.0 results to GitHub Code Scanning via github/codeql-action/upload-sarif@v3'
     required: false
-    default: ''
+    default: 'true'
+  comment-on-pass:
+    description: 'Post a sticky PR comment even when verification passes with zero previous findings (default false = non-spammy)'
+    required: false
+    default: 'false'
   proof-file:
-    description: 'Optional path to write the canonical blood.proof.v1 JSON bundle'
+    description: 'Optional path to write the canonical blood.proof.v1 JSON bundle when .blood/ is present'
     required: false
     default: 'blood-proof.json'
   export-markdown:
-    description: 'Optional path to also write a Markdown PR Proof Bundle summary'
+    description: 'Optional path to also write a Markdown PR Proof Bundle summary when .blood/ is present'
+    required: false
+    default: ''
+  base:
+    description: 'Optional base step ID (used only when exporting a .blood/ proof bundle)'
+    required: false
+    default: ''
+  head:
+    description: 'Optional head step ID (used only when exporting a .blood/ proof bundle)'
     required: false
     default: ''
   version:
-    description: 'Release tag of blood to install (e.g. v0.1.0, or "source" to build from workspace)'
+    description: 'Release tag of blood to install (e.g. v0.2.0, "latest", or "source" to build from workspace)'
     required: false
     default: 'latest'
+  token:
+    description: 'GitHub token for upserting sticky PR comments'
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   passed:
     description: 'Whether blood verification passed ("true" or "false")'
     value: ${{ steps.verify.outputs.passed }}
+  findings-count:
+    description: 'Number of verification findings detected'
+    value: ${{ steps.verify.outputs.findings-count }}
   attestation-hash:
-    description: '64-character BLAKE3 attestation digest of the exported proof bundle'
+    description: '64-character BLAKE3 attestation digest of the exported blood.proof.v1 bundle (if generated)'
     value: ${{ steps.verify.outputs.attestation-hash }}
   proof-path:
-    description: 'Path to the exported blood.proof.v1 JSON file'
+    description: 'Path to the exported blood.proof.v1 JSON file (if generated)'
     value: ${{ steps.verify.outputs.proof-path }}
+  sarif-path:
+    description: 'Path to the generated SARIF 2.1.0 report'
+    value: ${{ steps.verify.outputs.sarif-path }}
 
 runs:
   using: 'composite'
   steps:
-    - name: Resolve blood binary
+    - name: Resolve and verify blood binary
       id: install
       shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        write_output() {
+          key="$1"
+          val="$(printf '%s' "$2" | tr -d '\r\n')"
+          printf '%s=%s\n' "${key}" "${val}" >> "$GITHUB_OUTPUT"
+        }
+
         if command -v blood >/dev/null 2>&1; then
-          echo "bin=$(command -v blood)" >> "$GITHUB_OUTPUT"
+          write_output "bin" "$(command -v blood)"
           exit 0
         fi
 
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUT_VERSION}"
         if [ "$VERSION" = "source" ]; then
           cargo build --package blood-cli --locked --release
-          echo "bin=$(pwd)/target/release/blood" >> "$GITHUB_OUTPUT"
+          write_output "bin" "$(pwd)/target/release/blood"
           exit 0
+        fi
+
+        if [ "$VERSION" != "latest" ]; then
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+            echo "ERROR: invalid version input '${VERSION}' (expected 'latest', 'source', or semver tag like v0.2.0)" >&2
+            exit 1
+          fi
         fi
 
         OS="$(uname -s)"
         ARCH="$(uname -m)"
+        EXT="tar.gz"
         case "${OS}-${ARCH}" in
-          Linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
-          Darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
-          Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+          Linux-x86_64)              TARGET="x86_64-unknown-linux-gnu" ;;
+          Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+          Darwin-arm64)              TARGET="aarch64-apple-darwin" ;;
+          Darwin-x86_64)             TARGET="x86_64-apple-darwin" ;;
+          MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64)
+            TARGET="x86_64-pc-windows-msvc"
+            EXT="zip"
+            ;;
           *)
-            echo "Unsupported platform ${OS}-${ARCH}; building from source" >&2
-            cargo install --path crates/blood-cli --locked
-            echo "bin=$(command -v blood)" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "ERROR: unsupported platform ${OS}-${ARCH} for prebuilt blood binaries (pass version: 'source' to opt into building from source)" >&2
+            exit 1
             ;;
         esac
 
         if [ "$VERSION" = "latest" ]; then
-          URL="https://github.com/kakarot700/Blood-/releases/latest/download/blood-${TARGET}.tar.gz"
+          BASE_URL="https://github.com/kakarot700/Blood-/releases/latest/download"
         else
-          URL="https://github.com/kakarot700/Blood-/releases/download/${VERSION}/blood-${VERSION}-${TARGET}.tar.gz"
+          BASE_URL="https://github.com/kakarot700/Blood-/releases/download/${VERSION}"
         fi
 
         TMP_DIR="$(mktemp -d)"
-        if curl -fsSL "$URL" -o "${TMP_DIR}/blood.tar.gz"; then
-          tar -xzf "${TMP_DIR}/blood.tar.gz" -C "${TMP_DIR}"
-          BIN_PATH="$(find "${TMP_DIR}" -type f -name blood | head -n 1)"
-          chmod +x "${BIN_PATH}"
-          echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
-        else
-          echo "Prebuilt binary unavailable at ${URL}; falling back to cargo build" >&2
-          cargo build --package blood-cli --locked --release
-          echo "bin=$(pwd)/target/release/blood" >> "$GITHUB_OUTPUT"
+        if ! curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+          echo "ERROR: failed to download SHA256SUMS.txt from ${BASE_URL}" >&2
+          exit 1
         fi
 
-    - name: Run blood verify & export proof bundle
+        ENTRY="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?blood-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?-${TARGET}\.${EXT}$" "${TMP_DIR}/SHA256SUMS.txt" | head -n 1 || true)"
+        if [ -z "$ENTRY" ]; then
+          echo "ERROR: no valid release asset entry found for ${TARGET}.${EXT} in SHA256SUMS.txt" >&2
+          exit 1
+        fi
+
+        EXPECTED_SHA="$(printf '%s\n' "$ENTRY" | awk '{print tolower($1)}')"
+        ASSET_NAME="$(printf '%s\n' "$ENTRY" | awk '{print $2}' | sed 's/^\*//')"
+
+        if ! printf '%s\n' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+          echo "ERROR: malformed SHA256 digest in SHA256SUMS.txt" >&2
+          exit 1
+        fi
+
+        case "${ASSET_NAME}" in
+          */*|*\\*|*..*|*\?*|*\#*|*[[:space:]]*)
+            echo "ERROR: unsafe asset filename '${ASSET_NAME}' in SHA256SUMS.txt" >&2
+            exit 1
+            ;;
+        esac
+
+        if ! curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -fsSL "${BASE_URL}/${ASSET_NAME}" -o "${TMP_DIR}/${ASSET_NAME}"; then
+          echo "ERROR: failed to download release asset ${ASSET_NAME} from ${BASE_URL}" >&2
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET_NAME}" | awk '{print tolower($1)}')"
+        else
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET_NAME}" | awk '{print tolower($1)}')"
+        fi
+        if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "ERROR: SHA256 mismatch for ${ASSET_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" >&2
+          exit 1
+        fi
+
+        if [ "$EXT" = "zip" ]; then
+          unzip -q "${TMP_DIR}/${ASSET_NAME}" -d "${TMP_DIR}"
+          BIN_PATH="$(find "${TMP_DIR}" -type f -name 'blood.exe' | head -n 1)"
+        else
+          tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}"
+          BIN_PATH="$(find "${TMP_DIR}" -type f -name 'blood' | head -n 1)"
+          chmod +x "${BIN_PATH}"
+        fi
+        if [ -z "${BIN_PATH}" ]; then
+          echo "ERROR: blood binary not found inside ${ASSET_NAME}" >&2
+          exit 1
+        fi
+        write_output "bin" "${BIN_PATH}"
+
+    - name: Run blood verify (--git-diff, GitHub annotations, SARIF & step summary)
       id: verify
       shell: bash
+      env:
+        BLOOD_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_PROOF_FILE: ${{ inputs.proof-file }}
+        INPUT_GIT_DIFF: ${{ inputs.git-diff }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_EXPORT_MARKDOWN: ${{ inputs.export-markdown }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         set -euo pipefail
-        BLOOD_BIN="${{ steps.install.outputs.bin }}"
-        PROOF_PATH="${{ inputs.proof-file }}"
+        write_output() {
+          key="$1"
+          val="$(printf '%s' "$2" | tr -d '\r\n')"
+          printf '%s=%s\n' "${key}" "${val}" >> "$GITHUB_OUTPUT"
+        }
 
-        ARGS=(--json export --format json --output "${PROOF_PATH}")
-        if [ "${{ inputs.strict }}" = "true" ]; then
-          ARGS+=(--strict)
-        fi
-        if [ -n "${{ inputs.base }}" ]; then
-          ARGS+=(--base "${{ inputs.base }}")
-        fi
-        if [ -n "${{ inputs.head }}" ]; then
-          ARGS+=(--head "${{ inputs.head }}")
+        SARIF_PATH="${RUNNER_TEMP:-/tmp}/blood.sarif"
+        JSON_PATH="${RUNNER_TEMP:-/tmp}/blood-verify.json"
+        PROOF_PATH="${INPUT_PROOF_FILE}"
+
+        RANGE="${INPUT_GIT_DIFF}"
+        if [ -z "$RANGE" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+          if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${PR_BASE_SHA}...${PR_HEAD_SHA}"
+          else
+            echo "::warning::Shallow git clone detected: base commit ${PR_BASE_SHA} is not present locally. Use actions/checkout with fetch-depth: 0 to verify the full PR diff."
+          fi
         fi
 
+        COMMON_ARGS=(verify)
+        if [ -n "$RANGE" ]; then
+          COMMON_ARGS+=(--git-diff "$RANGE")
+        else
+          COMMON_ARGS+=(--git-diff)
+        fi
+        if [ "${INPUT_STRICT}" = "true" ]; then
+          COMMON_ARGS+=(--strict)
+        fi
+
+        # 1. Emit GitHub Actions annotations + append $GITHUB_STEP_SUMMARY
         set +e
-        SUMMARY="$("${BLOOD_BIN}" "${ARGS[@]}")"
-        STATUS=$?
+        "${BLOOD_BIN}" "${COMMON_ARGS[@]}" --format github
+        VERIFY_STATUS=$?
         set -e
 
-        echo "${SUMMARY}"
+        # 2. Emit structured JSON for outputs & sticky PR comment
+        set +e
+        "${BLOOD_BIN}" "${COMMON_ARGS[@]}" --format json --output "${JSON_PATH}"
+        set -e
 
-        PASSED="$(printf '%s' "${SUMMARY}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("true" if d.get("passed") else "false")')"
-        HASH="$(printf '%s' "${SUMMARY}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("attestation_hash", ""))')"
-
-        echo "passed=${PASSED}" >> "$GITHUB_OUTPUT"
-        echo "attestation-hash=${HASH}" >> "$GITHUB_OUTPUT"
-        echo "proof-path=${PROOF_PATH}" >> "$GITHUB_OUTPUT"
-
-        if [ -n "${{ inputs.export-markdown }}" ]; then
-          MD_ARGS=(export --format markdown --output "${{ inputs.export-markdown }}")
-          if [ -n "${{ inputs.base }}" ]; then
-            MD_ARGS+=(--base "${{ inputs.base }}")
+        # 3. Emit SARIF 2.1.0 when upload-sarif is enabled
+        SARIF_EXISTS="false"
+        if [ "${INPUT_UPLOAD_SARIF}" = "true" ]; then
+          set +e
+          "${BLOOD_BIN}" "${COMMON_ARGS[@]}" --format sarif --output "${SARIF_PATH}"
+          set -e
+          if [ -s "${SARIF_PATH}" ]; then
+            SARIF_EXISTS="true"
           fi
-          if [ -n "${{ inputs.head }}" ]; then
-            MD_ARGS+=(--head "${{ inputs.head }}")
-          fi
-          "${BLOOD_BIN}" "${MD_ARGS[@]}" >/dev/null || true
         fi
 
-        "${BLOOD_BIN}" verify --proof "${PROOF_PATH}"
+        PASSED="$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(d.report && d.report.passed ? "true" : "false");' "${JSON_PATH}")"
+        COUNT="$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String((d.report && d.report.findings) ? d.report.findings.length : 0));' "${JSON_PATH}")"
 
-        exit "${STATUS}"
+        ATTESTATION_HASH=""
+        if [ -f ".blood/blood.db" ]; then
+          EXP_ARGS=(--json export --format json --output "${PROOF_PATH}")
+          if [ "${INPUT_STRICT}" = "true" ]; then
+            EXP_ARGS+=(--strict)
+          fi
+          if [ -n "${INPUT_BASE}" ]; then
+            EXP_ARGS+=(--base "${INPUT_BASE}")
+          fi
+          if [ -n "${INPUT_HEAD}" ]; then
+            EXP_ARGS+=(--head "${INPUT_HEAD}")
+          fi
+          set +e
+          EXP_OUT="$("${BLOOD_BIN}" "${EXP_ARGS[@]}")"
+          set -e
+          ATTESTATION_HASH="$(printf '%s' "${EXP_OUT}" | node -e 'const fs=require("fs"); try { const d=JSON.parse(fs.readFileSync(0,"utf8")); process.stdout.write(typeof d.attestation_hash === "string" ? d.attestation_hash : ""); } catch (_) {}' 2>/dev/null || true)"
+          if [ -n "${INPUT_EXPORT_MARKDOWN}" ]; then
+            "${BLOOD_BIN}" export --format markdown --output "${INPUT_EXPORT_MARKDOWN}" >/dev/null || true
+          fi
+        fi
+
+        write_output "passed" "${PASSED}"
+        write_output "findings-count" "${COUNT}"
+        write_output "attestation-hash" "${ATTESTATION_HASH}"
+        write_output "proof-path" "${PROOF_PATH}"
+        write_output "sarif-path" "${SARIF_PATH}"
+        write_output "sarif-exists" "${SARIF_EXISTS}"
+        write_output "json-path" "${JSON_PATH}"
+        write_output "exit-code" "${VERIFY_STATUS}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && steps.verify.outputs.sarif-exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      continue-on-error: true
+      with:
+        sarif_file: ${{ steps.verify.outputs.sarif-path }}
+
+    - name: Upsert non-spammy sticky PR comment
+      if: github.event_name == 'pull_request' && inputs.token != ''
+      uses: actions/github-script@v7
+      continue-on-error: true
+      env:
+        BLOOD_JSON_PATH: ${{ steps.verify.outputs.json-path }}
+        BLOOD_PASSED: ${{ steps.verify.outputs.passed }}
+        BLOOD_COMMENT_ON_PASS: ${{ inputs.comment-on-pass }}
+        BLOOD_ATTESTATION_HASH: ${{ steps.verify.outputs.attestation-hash }}
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- blood-verify-sticky -->';
+          const MAX_BODY_CHARS = 65000;
+          const passed = process.env.BLOOD_PASSED === 'true';
+          const commentOnPass = process.env.BLOOD_COMMENT_ON_PASS === 'true';
+          const rawHash = (process.env.BLOOD_ATTESTATION_HASH || '').trim();
+          const attestationHash = /^[0-9a-f]{64}$/i.test(rawHash) ? rawHash : '';
+          const payload = JSON.parse(fs.readFileSync(process.env.BLOOD_JSON_PATH, 'utf8'));
+          const findings = (payload.report && payload.report.findings) ? payload.report.findings : [];
+
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+
+          const truncateBody = (text) => {
+            if (text.length <= MAX_BODY_CHARS) return text;
+            const suffix = '\n\n_(Comment truncated to fit GitHub limit.)_';
+            return text.slice(0, MAX_BODY_CHARS - suffix.length) + suffix;
+          };
+
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => c.user && c.user.type === 'Bot' && c.body && c.body.includes(marker)
+            );
+
+            const esc = (s) => String(s || '')
+              .replace(/\\/g, '\\\\')
+              .replace(/\r?\n/g, ' ')
+              .replace(/\|/g, '\\|')
+              .replace(/`/g, "'");
+            const proofDetails = attestationHash
+              ? `\n\n<details>\n<summary><code>blood.proof.v1</code> BLAKE3 attestation</summary>\n\n\`${attestationHash}\`\n</details>`
+              : '';
+
+            if (passed && findings.length === 0) {
+              if (existing) {
+                const resolvedBody = truncateBody(
+                  `${marker}\n✅ Blood Verify passed — all previous findings resolved${proofDetails}`
+                );
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body: resolvedBody,
+                });
+              } else if (commentOnPass) {
+                const passBody = truncateBody(
+                  `${marker}\n✅ Blood Verify passed — 0 findings across ${payload.report.files_analyzed} file(s).${proofDetails}`
+                );
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number,
+                  body: passBody,
+                });
+              }
+              return;
+            }
+
+            const rows = findings.slice(0, 50).map((f) =>
+              `| \`${esc(f.file_path)}\` | ${Math.max(1, f.start_line || 1)} | \`${esc(f.rule_id)}\` | ${esc(f.severity)} | \`${esc(f.snippet)}\` |`
+            );
+            const overflow = findings.length > 50
+              ? `\n\n_Showing first 50 of ${findings.length} findings._`
+              : '';
+
+            const heading = passed
+              ? `### ⚠️ Blood Verify passed with ${findings.length} advisory finding(s)`
+              : `### ❌ Blood Verify found ${findings.length} issue(s)`;
+
+            const body = truncateBody([
+              marker,
+              heading,
+              '',
+              '| File | Line | Rule | Severity | Redacted Snippet |',
+              '| --- | ---: | --- | --- | --- |',
+              ...rows,
+              overflow,
+              proofDetails,
+            ].filter((line) => line !== undefined).join('\n'));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+          } catch (err) {
+            if (err && err.status === 403) {
+              core.warning('Skipping sticky PR comment: GitHub token lacks pull-requests: write permission (HTTP 403).');
+              return;
+            }
+            throw err;
+          }
+
+    - name: Enforce verification exit status
+      shell: bash
+      env:
+        VERIFY_EXIT_CODE: ${{ steps.verify.outputs.exit-code }}
+      run: |
+        exit "${VERIFY_EXIT_CODE}"

@@ -11,7 +11,8 @@ use crate::ca::{EphemeralCa, ensure_ring_provider, normalize_host, ring_crypto_p
 use crate::error::{ProxyError, Result};
 use crate::pricing::estimate_cost_usd;
 use crate::sse::{
-    ResponseEncoding, SseParser, SseSummary, SseTeeBody, decompress_body, parse_json_llm_response,
+    ResponseEncoding, SseParser, SseSummary, SseTeeBody, decompress_body_bounded,
+    parse_json_llm_response,
 };
 use crate::vault::{InjectionReport, PhantomVault, StreamOutputMask};
 use crate::vcr::{VcrCassette, VcrExchange, VcrMode, VcrRequestKey};
@@ -47,6 +48,12 @@ pub const DEFAULT_NO_PROXY: &[&str] = &["localhost", "127.0.0.1", "::1"];
 /// Default maximum buffered incoming request body size (64 MiB).
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default maximum buffered upstream response body size (64 MiB).
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Loop-detection header added to outbound requests forwarded by the proxy.
+const PROXY_LOOP_HEADER: &str = "x-blood-proxy-hop";
+
 /// Default connect / TLS handshake timeout for upstream connections.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -69,8 +76,14 @@ pub struct ProxyConfig {
     pub upstream_tls_roots: Option<Arc<RootCertStore>>,
     /// Maximum incoming request body size buffered before returning `413 Payload Too Large`.
     pub max_request_body_bytes: usize,
+    /// Maximum buffered upstream response body size (and decompressed size) before returning `502`.
+    pub max_response_body_bytes: usize,
     /// Optional callback fired after each completed LLM response (with estimated USD cost).
     pub on_llm_turn: Option<LlmTurnCallback>,
+    /// When `true`, direct origin-form `GET /healthz` requests return `200 OK` JSON with the process PID.
+    pub enable_healthz: bool,
+    /// Optional per-instance nonce echoed in `GET /healthz` JSON so `blood daemon stop` can verify daemon identity.
+    pub healthz_nonce: Option<String>,
 }
 
 impl Default for ProxyConfig {
@@ -82,13 +95,17 @@ impl Default for ProxyConfig {
             mask_responses: true,
             upstream_tls_roots: None,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
             on_llm_turn: None,
+            enable_healthz: false,
+            healthz_nonce: None,
         }
     }
 }
 
 /// Shared state for a running [`MitmProxy`].
 pub struct ProxyState {
+    pub local_addr: SocketAddr,
     pub ca: Arc<EphemeralCa>,
     pub config: ProxyConfig,
     pub upstream_tls_config: Arc<ClientConfig>,
@@ -228,6 +245,7 @@ impl MitmProxy {
         let addr = listener.local_addr()?;
 
         let state = Arc::new(ProxyState {
+            local_addr: addr,
             ca,
             config,
             upstream_tls_config,
@@ -247,8 +265,13 @@ impl MitmProxy {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
+                        let (stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                // Survive transient OS errors (EMFILE, ENFILE, ECONNABORTED).
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
                         };
                         let conn_state = Arc::clone(&loop_state);
                         tokio::spawn(async move {
@@ -469,6 +492,25 @@ async fn handle_proxy_connection(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> std::result::Result<Response<ProxyBody>, hyper::Error> {
+    if state.config.enable_healthz
+        && req.method() == Method::GET
+        && req.uri().scheme().is_none()
+        && req.uri().path() == "/healthz"
+    {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "pid": std::process::id(),
+            "nonce": state.config.healthz_nonce,
+        })
+        .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let body: ProxyBody = Full::new(Bytes::from(payload))
+            .map_err(|never| match never {})
+            .boxed();
+        return Ok(build_response(StatusCode::OK, headers, body));
+    }
+
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state).await);
     }
@@ -487,7 +529,17 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         );
     };
     let host = normalize_host(authority.host());
+    if host.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "CONNECT request has invalid host");
+    }
     let port = authority.port_u16().unwrap_or(443);
+
+    if is_self_proxy_target(&host, port, state.local_addr) {
+        return error_response(
+            StatusCode::LOOP_DETECTED,
+            "refusing to proxy CONNECT request to self",
+        );
+    }
 
     // In ReplayStrict mode, disable NO_PROXY live bypass so replay is strictly hermetic.
     if state.config.vcr_mode != VcrMode::ReplayStrict
@@ -570,6 +622,15 @@ async fn handle_http_request(
     target: UpstreamTarget,
     state: Arc<ProxyState>,
 ) -> Response<ProxyBody> {
+    if is_self_proxy_target(&target.host, target.port, state.local_addr)
+        || req.headers().contains_key(PROXY_LOOP_HEADER)
+    {
+        return error_response(
+            StatusCode::LOOP_DETECTED,
+            "refusing to proxy HTTP request to self",
+        );
+    }
+
     if is_websocket_upgrade(req.headers()) {
         return handle_websocket_upgrade(req, target, state).await;
     }
@@ -635,6 +696,10 @@ async fn handle_http_request(
     if let Ok(hv) = HeaderValue::from_str(&host_header_val) {
         out_headers.insert(HOST, hv);
     }
+    out_headers.insert(
+        HeaderName::from_static(PROXY_LOOP_HEADER),
+        HeaderValue::from_static("1"),
+    );
 
     let req_is_json = out_headers
         .get(CONTENT_TYPE)
@@ -644,10 +709,11 @@ async fn handle_http_request(
             lower.contains("application/json") || lower.contains("+json")
         });
 
-    // Apply host-scoped Phantom Secret injection to URL path_and_query, outbound headers, and body.
+    // Apply host-scoped Phantom Secret injection ONLY over HTTPS (never over plaintext HTTP).
     let mut out_path_and_query = path_and_query;
     let mut out_body = req_bytes.to_vec();
-    if let Ok(vault) = state.vault.lock()
+    if target.is_https
+        && let Ok(vault) = state.vault.lock()
         && !vault.is_empty()
     {
         let mut combined_report =
@@ -804,10 +870,26 @@ async fn handle_http_request(
         return build_response(status, resp_headers, boxed);
     }
 
-    // Non-streaming response path.
-    let raw_bytes = match upstream_resp.into_body().collect().await {
+    // Non-streaming response path (bounded to prevent upstream OOM / decompression bombs).
+    let limited_resp = Limited::new(
+        upstream_resp.into_body(),
+        state.config.max_response_body_bytes,
+    );
+    let raw_bytes = match limited_resp.collect().await {
         Ok(c) => c.to_bytes(),
         Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "upstream response body exceeded limit of {} bytes",
+                        state.config.max_response_body_bytes
+                    ),
+                );
+            }
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("failed to read upstream response: {err}"),
@@ -816,7 +898,18 @@ async fn handle_http_request(
     };
 
     let decompressed = if encoding != ResponseEncoding::Identity && !raw_bytes.is_empty() {
-        decompress_body(encoding, &raw_bytes)
+        let Some(bytes) =
+            decompress_body_bounded(encoding, &raw_bytes, state.config.max_response_body_bytes)
+        else {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "decompressed upstream response exceeded limit of {} bytes",
+                    state.config.max_response_body_bytes
+                ),
+            );
+        };
+        bytes
     } else {
         raw_bytes.to_vec()
     };
@@ -1156,7 +1249,8 @@ async fn handle_websocket_upgrade(
         out_headers.insert(HOST, hv);
     }
 
-    if !is_bypass
+    if target.is_https
+        && !is_bypass
         && let Ok(vault) = state.vault.lock()
         && !vault.is_empty()
     {
@@ -1289,23 +1383,46 @@ fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
         .map_err(|e| ProxyError::Tls(format!("invalid TLS server name '{host}': {e}")))
 }
 
+fn is_self_proxy_target(host: &str, port: u16, local_addr: SocketAddr) -> bool {
+    if port != local_addr.port() {
+        return false;
+    }
+    let normalized = normalize_host(host);
+    if normalized == "localhost" {
+        return local_addr.ip().is_loopback() || local_addr.ip().is_unspecified();
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return ip == local_addr.ip()
+            || (ip.is_loopback()
+                && (local_addr.ip().is_loopback() || local_addr.ip().is_unspecified()));
+    }
+    false
+}
+
 fn extract_http_target(req: &Request<Incoming>) -> Result<UpstreamTarget> {
     if let Some(auth) = req.uri().authority() {
         let is_https = req.uri().scheme_str() == Some("https");
         let default_port = if is_https { 443 } else { 80 };
+        let host = normalize_host(auth.host());
+        if host.is_empty() {
+            return Err(ProxyError::Http(
+                "HTTP proxy request has invalid authority host".to_owned(),
+            ));
+        }
         return Ok(UpstreamTarget {
             is_https,
-            host: normalize_host(auth.host()),
+            host,
             port: auth.port_u16().unwrap_or(default_port),
         });
     }
 
     if let Some(host_val) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) {
         let (host, port) = split_host_port(host_val, 80);
-        if !host.is_empty() {
+        let normalized = normalize_host(&host);
+        if !normalized.is_empty() {
             return Ok(UpstreamTarget {
                 is_https: false,
-                host,
+                host: normalized,
                 port,
             });
         }
@@ -1529,6 +1646,129 @@ mod tests {
         let empty_env = build_child_proxy_env(addr, &ca_path, &[], None);
         assert_eq!(empty_env.get("NO_PROXY").map(String::as_str), Some(""));
         assert_eq!(empty_env.get("no_proxy").map(String::as_str), Some(""));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn self_proxy_request_returns_loop_detected_instead_of_recursing() -> Result<()> {
+        let ca = Arc::new(EphemeralCa::generate()?);
+        let cfg = ProxyConfig {
+            no_proxy: Vec::new(),
+            ..ProxyConfig::default()
+        };
+        let handle = MitmProxy::start(
+            cfg,
+            ca,
+            Arc::new(Mutex::new(PhantomVault::new())),
+            Arc::new(Mutex::new(VcrCassette::new())),
+            None,
+        )
+        .await?;
+
+        let proxy_addr = handle.addr();
+        let tcp = TcpStream::connect(proxy_addr).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| ProxyError::Http(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{proxy_addr}/"))
+            .header(HOST, proxy_addr.to_string())
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| ProxyError::Http(e.to_string()))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| ProxyError::Http(e.to_string()))?;
+        assert_eq!(resp.status(), StatusCode::LOOP_DETECTED);
+
+        handle.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plaintext_http_never_injects_phantom_secrets() -> Result<()> {
+        // Local plain HTTP echo server returning the received Authorization header.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let echo_addr = echo_listener.local_addr()?;
+        let echo_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = echo_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let body: ProxyBody = Full::new(Bytes::from(auth))
+                        .map_err(|never| match never {})
+                        .boxed();
+                    Ok::<_, hyper::Error>(Response::new(body))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+
+        let mut vault = PhantomVault::new();
+        let real_secret = "sk-super-secret-do-not-send-over-http";
+        let phantom = vault.register("TEST_KEY", real_secret, vec!["127.0.0.1".to_owned()])?;
+
+        let ca = Arc::new(EphemeralCa::generate()?);
+        let cfg = ProxyConfig {
+            no_proxy: Vec::new(),
+            ..ProxyConfig::default()
+        };
+        let handle = MitmProxy::start(
+            cfg,
+            ca,
+            Arc::new(Mutex::new(vault)),
+            Arc::new(Mutex::new(VcrCassette::new())),
+            None,
+        )
+        .await?;
+
+        let tcp = TcpStream::connect(handle.addr()).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| ProxyError::Http(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{echo_addr}/test"))
+            .header(HOST, echo_addr.to_string())
+            .header("authorization", format!("Bearer {phantom}"))
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| ProxyError::Http(e.to_string()))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| ProxyError::Http(e.to_string()))?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| ProxyError::Http(e.to_string()))?
+            .to_bytes();
+        let echoed = String::from_utf8_lossy(&body);
+        assert!(
+            !echoed.contains(real_secret),
+            "plaintext HTTP leaked real secret: {echoed}"
+        );
+        assert!(echoed.contains(&phantom));
+
+        handle.shutdown().await;
+        let _ = echo_task.await;
         Ok(())
     }
 }

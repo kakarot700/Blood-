@@ -83,6 +83,7 @@ pub struct CasStore {
     compression_level: i32,
     compression_threshold_bytes: usize,
     max_blob_bytes: u64,
+    fsync_objects: bool,
 }
 
 impl CasStore {
@@ -94,7 +95,17 @@ impl CasStore {
             compression_level,
             compression_threshold_bytes,
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+            fsync_objects: false,
         }
+    }
+
+    /// Configures whether each CAS object temp file calls `sync_all()` before atomic rename.
+    /// Defaults to `false` so bulk `blood init` / `checkpoint` operations avoid per-file fsync
+    /// overhead while SQLite WAL commits provide transactional durability.
+    #[must_use]
+    pub const fn with_fsync_objects(mut self, sync: bool) -> Self {
+        self.fsync_objects = sync;
+        self
     }
 
     /// Configures the maximum decompressed blob size in bytes.
@@ -194,7 +205,9 @@ impl CasStore {
         let write_result = (|| -> Result<()> {
             file.write_all(&[frame as u8])?;
             file.write_all(payload)?;
-            file.sync_all()?;
+            if self.fsync_objects {
+                file.sync_all()?;
+            }
             Ok(())
         })();
 

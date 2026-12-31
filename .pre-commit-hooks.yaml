@@ -1,0 +1,6 @@
+- id: blood-verify-staged
+  name: Blood Verify (Staged)
+  description: Run Blood diff-scoped anti-reward-hacking and secret verification on staged Git changes
+  entry: blood verify --staged
+  language: system
+  pass_filenames: false

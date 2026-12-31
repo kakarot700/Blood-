@@ -13,20 +13,23 @@ use crate::protocol::{
 };
 use blood_core::PolicyRule;
 use blood_proxy::{
-    PhantomVault, ResponseEncoding, SseTeeBody, VcrMode, decompress_body, ensure_ring_provider,
-    ring_crypto_provider,
+    PhantomVault, ResponseEncoding, SseTeeBody, VcrMode, decompress_body_bounded,
+    ensure_ring_provider, normalize_host, ring_crypto_provider,
 };
 use blood_store::BloodStore;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
-    HeaderMap, HeaderName, HeaderValue,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN, WWW_AUTHENTICATE,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+#[allow(deprecated)]
+use ring::constant_time::verify_slices_are_equal;
+use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use std::net::{IpAddr, SocketAddr};
@@ -40,6 +43,9 @@ type HttpBody = BoxBody<Bytes, BoxError>;
 
 /// Standard MCP Streamable-HTTP session header name.
 pub const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Maximum accepted HTTP request/response body size (16 MiB) to prevent OOM DoS.
+pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for [`HttpMcpProxy`].
 #[derive(Clone)]
@@ -55,6 +61,9 @@ pub struct HttpMcpProxyConfig {
     pub vault: Option<Arc<Mutex<PhantomVault>>>,
     /// Optional custom TLS root store for verifying HTTPS upstreams (defaults to WebPKI roots).
     pub upstream_tls_roots: Option<Arc<RootCertStore>>,
+    /// Optional explicit bearer token required via `Authorization: Bearer <token>`.
+    /// When `None`, a 32-byte CSPRNG hex token is auto-generated on startup.
+    pub auth_token: Option<String>,
 }
 
 impl Default for HttpMcpProxyConfig {
@@ -68,6 +77,7 @@ impl Default for HttpMcpProxyConfig {
             store: None,
             vault: None,
             upstream_tls_roots: None,
+            auth_token: None,
         }
     }
 }
@@ -75,6 +85,7 @@ impl Default for HttpMcpProxyConfig {
 /// Running handle for an [`HttpMcpProxy`].
 pub struct HttpMcpProxyHandle {
     addr: SocketAddr,
+    auth_token: String,
     cassette: Arc<Mutex<McpCassette>>,
     bg_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -86,6 +97,12 @@ impl HttpMcpProxyHandle {
     #[must_use]
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns the active bearer authentication token required in `Authorization: Bearer <token>`.
+    #[must_use]
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
     /// Returns the local proxy endpoint URL (`http://127.0.0.1:<port>/mcp`).
@@ -119,8 +136,23 @@ impl HttpMcpProxyHandle {
 
 struct SharedHttpState {
     config: HttpMcpProxyConfig,
+    auth_token: String,
     tls_config: Arc<ClientConfig>,
     bg_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+/// Generates a 32-byte CSPRNG hex-encoded bearer token using `ring::rand::SystemRandom`.
+pub fn generate_bearer_token() -> Result<String> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes).map_err(|_| {
+        McpError::Http("CSPRNG failed to generate MCP HTTP bearer token".to_owned())
+    })?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
 }
 
 /// Local `hyper` Streamable-HTTP MCP proxy server.
@@ -130,6 +162,17 @@ impl HttpMcpProxy {
     /// Starts the local Streamable-HTTP MCP proxy and returns a handle.
     pub async fn start(config: HttpMcpProxyConfig) -> Result<HttpMcpProxyHandle> {
         ensure_ring_provider();
+        let auth_token = match &config.auth_token {
+            Some(tok) => {
+                if tok.trim().is_empty() {
+                    return Err(McpError::Http(
+                        "MCP HTTP auth_token must not be empty".to_owned(),
+                    ));
+                }
+                tok.clone()
+            }
+            None => generate_bearer_token()?,
+        };
         let tls_config = Arc::new(build_upstream_tls_config(
             config.upstream_tls_roots.as_ref(),
         )?);
@@ -139,6 +182,7 @@ impl HttpMcpProxy {
         let bg_tasks = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(SharedHttpState {
             config,
+            auth_token: auth_token.clone(),
             tls_config,
             bg_tasks: Arc::clone(&bg_tasks),
         });
@@ -149,8 +193,12 @@ impl HttpMcpProxy {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
+                        let (stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                continue;
+                            }
                         };
                         let st = Arc::clone(&shared);
                         tokio::spawn(async move {
@@ -169,6 +217,7 @@ impl HttpMcpProxy {
 
         Ok(HttpMcpProxyHandle {
             addr,
+            auth_token,
             cassette,
             bg_tasks,
             shutdown_tx: Some(shutdown_tx),
@@ -181,15 +230,94 @@ async fn handle_mcp_http(
     req: Request<Incoming>,
     state: Arc<SharedHttpState>,
 ) -> std::result::Result<Response<HttpBody>, hyper::Error> {
+    if let Err(msg) = validate_local_request_security(req.headers(), state.config.listen_addr) {
+        return Ok(json_error_response(StatusCode::FORBIDDEN, &msg));
+    }
+
+    if !verify_bearer_token(req.headers(), &state.auth_token) {
+        return Ok(unauthorized_bearer_response(
+            "missing or invalid Authorization: Bearer token",
+        ));
+    }
+
     let method = req.method().clone();
     match method {
-        Method::POST => handle_mcp_post(req, state).await,
+        Method::POST => {
+            if !has_json_content_type(req.headers()) {
+                return Ok(json_error_response(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "MCP Streamable-HTTP POST requires Content-Type: application/json",
+                ));
+            }
+            handle_mcp_post(req, state).await
+        }
         Method::GET | Method::DELETE => handle_mcp_passthrough(req, method, state).await,
         _ => Ok(json_error_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "MCP Streamable-HTTP proxy expects POST, GET, or DELETE",
         )),
     }
+}
+
+fn is_loopback_hostname(host: &str, listen_addr: SocketAddr) -> bool {
+    let norm = normalize_host(host);
+    if norm.is_empty() {
+        return false;
+    }
+    if norm == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = norm.parse::<IpAddr>() {
+        return ip.is_loopback() || ip == listen_addr.ip();
+    }
+    false
+}
+
+fn validate_local_request_security(
+    headers: &HeaderMap,
+    listen_addr: SocketAddr,
+) -> std::result::Result<(), String> {
+    // DNS rebinding protection: if Host is present, require a loopback host.
+    if let Some(host_val) = headers.get(HOST) {
+        let host_str = host_val
+            .to_str()
+            .map_err(|_| "invalid Host header".to_owned())?;
+        if !is_loopback_hostname(host_str, listen_addr) {
+            return Err(format!(
+                "rejected non-loopback Host header '{host_str}' (DNS rebinding protection)"
+            ));
+        }
+    }
+
+    // CSRF protection: if Origin is present, require a loopback origin.
+    if let Some(origin_val) = headers.get(ORIGIN) {
+        let origin_str = origin_val
+            .to_str()
+            .map_err(|_| "invalid Origin header".to_owned())?;
+        let uri: Uri = origin_str
+            .parse()
+            .map_err(|_| format!("rejected malformed Origin header '{origin_str}'"))?;
+        let Some(auth) = uri.authority() else {
+            return Err(format!(
+                "rejected Origin header without host '{origin_str}'"
+            ));
+        };
+        if !is_loopback_hostname(auth.host(), listen_addr) {
+            return Err(format!("rejected cross-origin request from '{origin_str}'"));
+        }
+    }
+
+    Ok(())
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") || lower.contains("+json")
+        })
 }
 
 async fn handle_mcp_passthrough(
@@ -275,7 +403,10 @@ async fn handle_mcp_passthrough(
         return Ok(resp);
     }
 
-    let raw_body = match upstream_resp.into_body().collect().await {
+    let raw_body = match Limited::new(upstream_resp.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return Ok(json_error_response(
@@ -285,7 +416,13 @@ async fn handle_mcp_passthrough(
         }
     };
     let decoded = if encoding != ResponseEncoding::Identity {
-        Bytes::from(decompress_body(encoding, &raw_body))
+        let Some(bytes) = decompress_body_bounded(encoding, &raw_body, MAX_HTTP_BODY_BYTES) else {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decompressed upstream response exceeded maximum allowed size",
+            ));
+        };
+        Bytes::from(bytes)
     } else {
         raw_body
     };
@@ -315,9 +452,21 @@ async fn handle_mcp_post(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let body_bytes = match req.into_body().collect().await {
+    let body_bytes = match Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return Ok(json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("request body exceeded limit of {MAX_HTTP_BODY_BYTES} bytes"),
+                ));
+            }
             return Ok(json_error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("failed to read body: {err}"),
@@ -523,7 +672,10 @@ async fn handle_mcp_post(
         return Ok(resp);
     }
 
-    let raw_body = match upstream_resp.into_body().collect().await {
+    let raw_body = match Limited::new(upstream_resp.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return Ok(json_error_response(
@@ -533,7 +685,13 @@ async fn handle_mcp_post(
         }
     };
     let decoded_body = if encoding != ResponseEncoding::Identity {
-        Bytes::from(decompress_body(encoding, &raw_body))
+        let Some(bytes) = decompress_body_bounded(encoding, &raw_body, MAX_HTTP_BODY_BYTES) else {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decompressed upstream response exceeded maximum allowed size",
+            ));
+        };
+        Bytes::from(bytes)
     } else {
         raw_body
     };
@@ -673,7 +831,10 @@ async fn handle_mcp_post_batch(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| session_id.map(str::to_owned));
-    let raw_upstream_bytes = match upstream_resp.into_body().collect().await {
+    let raw_upstream_bytes = match Limited::new(upstream_resp.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return json_error_response(
@@ -683,7 +844,15 @@ async fn handle_mcp_post_batch(
         }
     };
     let upstream_bytes = if encoding != ResponseEncoding::Identity {
-        Bytes::from(decompress_body(encoding, &raw_upstream_bytes))
+        let Some(bytes) =
+            decompress_body_bounded(encoding, &raw_upstream_bytes, MAX_HTTP_BODY_BYTES)
+        else {
+            return json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decompressed upstream batch response exceeded maximum allowed size",
+            );
+        };
+        Bytes::from(bytes)
     } else {
         raw_upstream_bytes
     };
@@ -1039,6 +1208,32 @@ fn sse_rpc_http_response(rpc: &JsonRpcResponse, session_id: Option<&str>) -> Res
     resp
 }
 
+/// Verifies `Authorization: Bearer <token>` in constant time using `ring::constant_time`.
+#[must_use]
+pub fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
+    let Some(auth_val) = headers.get(AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(auth_str) = auth_val.to_str() else {
+        return false;
+    };
+    let Some((scheme, provided)) = auth_str.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || provided.is_empty() {
+        return false;
+    }
+    #[allow(deprecated)]
+    verify_slices_are_equal(provided.as_bytes(), expected_token.as_bytes()).is_ok()
+}
+
+fn unauthorized_bearer_response(message: &str) -> Response<HttpBody> {
+    let mut resp = json_error_response(StatusCode::UNAUTHORIZED, message);
+    resp.headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp
+}
+
 fn json_error_response(status: StatusCode, message: &str) -> Response<HttpBody> {
     let payload = serde_json::json!({
         "error": message,
@@ -1054,4 +1249,152 @@ fn json_error_response(status: StatusCode, message: &str) -> Response<HttpBody> 
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_loopback_host_origin_and_json_content_type() {
+        let listen = SocketAddr::from(([127, 0, 0, 1], 8080));
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        ok_headers.insert(ORIGIN, HeaderValue::from_static("http://localhost:3000"));
+        ok_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(validate_local_request_security(&ok_headers, listen).is_ok());
+        assert!(has_json_content_type(&ok_headers));
+
+        let mut rebind_headers = HeaderMap::new();
+        rebind_headers.insert(HOST, HeaderValue::from_static("evil.attacker.com"));
+        assert!(validate_local_request_security(&rebind_headers, listen).is_err());
+
+        let mut csrf_headers = HeaderMap::new();
+        csrf_headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        csrf_headers.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(validate_local_request_security(&csrf_headers, listen).is_err());
+
+        let mut text_headers = HeaderMap::new();
+        text_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!has_json_content_type(&text_headers));
+    }
+
+    #[test]
+    fn bearer_token_generation_and_constant_time_verification() -> Result<()> {
+        let token = generate_bearer_token()?;
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Missing header -> rejected
+        let empty = HeaderMap::new();
+        assert!(!verify_bearer_token(&empty, &token));
+
+        // Invalid token -> rejected
+        let mut wrong = HeaderMap::new();
+        wrong.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer 0000000000000000"),
+        );
+        assert!(!verify_bearer_token(&wrong, &token));
+
+        // Non-Bearer scheme -> rejected
+        let mut basic = HeaderMap::new();
+        basic.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {token}"))
+                .map_err(|e| McpError::Http(e.to_string()))?,
+        );
+        assert!(!verify_bearer_token(&basic, &token));
+
+        // Valid token -> accepted
+        let mut valid = HeaderMap::new();
+        valid.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|e| McpError::Http(e.to_string()))?,
+        );
+        assert!(verify_bearer_token(&valid, &token));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_proxy_enforces_bearer_auth_401_and_200() -> Result<()> {
+        let cassette = Arc::new(Mutex::new(McpCassette::new()));
+        {
+            let req = JsonRpcRequest::new(JsonRpcId::Number(1), "ping", None);
+            let resp = JsonRpcResponse::ok(JsonRpcId::Number(1), serde_json::json!({}));
+            if let Ok(mut guard) = cassette.lock() {
+                guard.record(req, resp);
+            }
+        }
+        let proxy = HttpMcpProxy::start(HttpMcpProxyConfig {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            vcr_mode: VcrMode::ReplayStrict,
+            cassette,
+            ..HttpMcpProxyConfig::default()
+        })
+        .await?;
+        let token = proxy.auth_token().to_owned();
+        assert_eq!(token.len(), 64);
+
+        let send_ping = |auth_header: Option<String>| {
+            let addr = proxy.addr();
+            async move {
+                let stream = TcpStream::connect(addr).await?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| McpError::Http(e.to_string()))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let rpc = JsonRpcRequest::new(JsonRpcId::Number(1), "ping", None);
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", addr.to_string())
+                    .header("content-type", "application/json");
+                if let Some(auth) = auth_header {
+                    builder = builder.header("authorization", auth);
+                }
+                let req = builder
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&rpc)?)))
+                    .map_err(|e| McpError::Http(e.to_string()))?;
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| McpError::Http(e.to_string()))
+            }
+        };
+
+        // 1. Missing token -> 401 Unauthorized + WWW-Authenticate: Bearer
+        let resp_missing = send_ping(None).await?;
+        assert_eq!(resp_missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp_missing
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        // 2. Invalid token -> 401 Unauthorized + WWW-Authenticate: Bearer
+        let resp_invalid = send_ping(Some("Bearer wrong-token".to_owned())).await?;
+        assert_eq!(resp_invalid.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp_invalid
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        // 3. Valid token -> 200 OK
+        let resp_valid = send_ping(Some(format!("Bearer {token}"))).await?;
+        assert_eq!(resp_valid.status(), StatusCode::OK);
+
+        proxy.shutdown().await;
+        Ok(())
+    }
 }

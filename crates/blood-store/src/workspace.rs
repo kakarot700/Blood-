@@ -111,6 +111,14 @@ pub struct ArtifactRecord {
     pub metadata_json: Option<String>,
 }
 
+/// Result of running `PRAGMA wal_checkpoint(TRUNCATE)` on SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalCheckpointReport {
+    pub busy: i64,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
 /// Primary storage handle for a `blood`-tracked workspace.
 pub struct BloodStore {
     root: PathBuf,
@@ -750,8 +758,12 @@ impl BloodStore {
         // Compute working manifest and conflicts FIRST so we never decompress unchanged blobs
         // into RAM on large monorepos.
         let working_manifest = self.scan_working_manifest_readonly()?;
-        let conflicting_paths =
-            compute_rewind_conflicts(head_manifest.as_ref(), &working_manifest, &target_manifest);
+        let conflicting_paths = compute_rewind_conflicts(
+            &self.root,
+            head_manifest.as_ref(),
+            &working_manifest,
+            &target_manifest,
+        );
 
         let mut stashed_step_id = None;
         if !conflicting_paths.is_empty() {
@@ -875,6 +887,7 @@ impl BloodStore {
                 }
                 let working_manifest = self.scan_working_manifest_readonly()?;
                 let conflicts = compute_rewind_conflicts(
+                    &self.root,
                     head_manifest.as_ref(),
                     &working_manifest,
                     &target_manifest,
@@ -1217,6 +1230,21 @@ impl BloodStore {
 
         let healthy = checks.iter().all(|c| c.passed);
         Ok(DoctorReport { healthy, checks })
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` to flush and truncate the SQLite WAL file.
+    pub fn wal_checkpoint(&self) -> Result<WalCheckpointReport> {
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+        Ok(WalCheckpointReport {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
     }
 
     /// Stores a binary artifact in CAS and records it in the `artifacts` table.
@@ -1652,6 +1680,11 @@ fn validate_manifest_paths(manifest: &TreeManifest, label: &str) -> Result<()> {
                 "non-canonical path in {label}: '{rel_path}'"
             )));
         }
+        if crate::snapshot::is_internal_excluded(Path::new(rel_path)) {
+            return Err(BloodError::InvalidPath(format!(
+                "forbidden internal path in {label}: '{rel_path}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -1719,12 +1752,13 @@ fn is_ancestor_dir_in_manifest(path: &str, manifest: &TreeManifest) -> bool {
 }
 
 fn compute_rewind_conflicts(
+    root: &Path,
     head_manifest: Option<&TreeManifest>,
     working_manifest: &TreeManifest,
     target_manifest: &TreeManifest,
 ) -> Vec<String> {
     let dirty_changes = compute_tree_changes(head_manifest, working_manifest);
-    let mut conflicting_paths = Vec::new();
+    let mut conflicting_set: HashSet<String> = HashSet::new();
     for change in &dirty_changes {
         let work_state = working_manifest
             .entries
@@ -1744,11 +1778,104 @@ fn compute_rewind_conflicts(
             }
         };
         if conflicts {
-            conflicting_paths.push(change.path.clone());
+            conflicting_set.insert(change.path.clone());
         }
     }
+
+    // Also protect untracked / .gitignore'd files and directories on disk that are not in
+    // `working_manifest` (because they are ignored or empty directories) from being silently
+    // overwritten or deleted by `RewindMode::Safe`.
+    for (rel_path, target_entry) in &target_manifest.entries {
+        let in_head = head_manifest.is_some_and(|h| h.entries.contains_key(rel_path));
+        if !in_head {
+            let dest = root.join(rel_path);
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                let ft = meta.file_type();
+                if ft.is_dir() {
+                    // Only conflict if the directory is untracked or contains untracked/ignored
+                    // files not accounted for by `head_manifest` (allowing clean tracked dir->file swaps).
+                    if dir_has_untracked_contents(root, rel_path, head_manifest) {
+                        conflicting_set.insert(rel_path.clone());
+                    }
+                } else if ft.is_file() || ft.is_symlink() {
+                    let matches_target = working_manifest
+                        .entries
+                        .get(rel_path)
+                        .is_some_and(|w| w.blob_hash == target_entry.blob_hash);
+                    if !matches_target {
+                        conflicting_set.insert(rel_path.clone());
+                    }
+                }
+            }
+        }
+
+        // Check if any ancestor path of `rel_path` is an untracked/ignored file on disk.
+        let mut cur = root.to_path_buf();
+        let mut anc_rel = String::new();
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            cur.push(part);
+            if !anc_rel.is_empty() {
+                anc_rel.push('/');
+            }
+            anc_rel.push_str(part);
+            if !head_manifest.is_some_and(|h| h.entries.contains_key(&anc_rel))
+                && let Ok(meta) = fs::symlink_metadata(&cur)
+                && !meta.file_type().is_dir()
+            {
+                conflicting_set.insert(anc_rel.clone());
+            }
+        }
+    }
+
+    let mut conflicting_paths: Vec<String> = conflicting_set.into_iter().collect();
     conflicting_paths.sort();
     conflicting_paths
+}
+
+/// Returns `true` if `root.join(rel_dir)` is not backed by any tracked entry in `head_manifest`
+/// or contains any file/symlink on disk that is not present in `head_manifest` (e.g. ignored or
+/// untracked files).
+fn dir_has_untracked_contents(
+    root: &Path,
+    rel_dir: &str,
+    head_manifest: Option<&TreeManifest>,
+) -> bool {
+    let Some(head) = head_manifest else {
+        return true;
+    };
+    if !is_ancestor_dir_in_manifest(rel_dir, head) {
+        return true;
+    }
+    let mut stack = vec![(root.join(rel_dir), rel_dir.to_owned())];
+    while let Some((abs, rel)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&abs) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return true;
+            };
+            let child_rel = format!("{rel}/{name_str}");
+            let child_abs = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&child_abs) else {
+                return true;
+            };
+            if meta.file_type().is_dir() {
+                if !is_ancestor_dir_in_manifest(&child_rel, head) {
+                    return true;
+                }
+                stack.push((child_abs, child_rel));
+            } else if !head.entries.contains_key(&child_rel) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Walks every ancestor component of `rel_path` inside `root` using `symlink_metadata`,
@@ -2312,6 +2439,65 @@ mod tests {
         let gc = store.gc(false)?;
         assert_eq!(gc.deleted_blobs, 0);
         assert!(store.doctor()?.healthy);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_manifest_paths_rejects_git_and_blood_paths() {
+        for forbidden in [".git", ".git/config", ".blood", ".blood/blood.db"] {
+            let mut manifest = TreeManifest {
+                version: 1,
+                entries: BTreeMap::new(),
+            };
+            manifest.entries.insert(
+                forbidden.to_owned(),
+                FileEntry {
+                    path: forbidden.to_owned(),
+                    blob_hash: BlobHash::hash_bytes(b"x"),
+                    size: 1,
+                    mode: 0o644,
+                    executable: false,
+                },
+            );
+            let res = validate_manifest_paths(&manifest, "test");
+            assert!(
+                res.is_err(),
+                "expected validate_manifest_paths to reject {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_rewind_preserves_ignored_file_colliding_with_target() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("keep.txt"), "v1")?;
+        fs::write(root.join("target.local"), "tracked-at-step1")?;
+
+        let mut store = BloodStore::init(root, None)?;
+        let step1 = store
+            .active_branch()?
+            .head_step_id
+            .ok_or_else(|| BloodError::Storage("missing step1".to_owned()))?;
+
+        // Ignore *.local and remove target.local from tracked manifest at step2.
+        fs::write(root.join(".gitignore"), "*.local\n")?;
+        fs::remove_file(root.join("target.local"))?;
+        let _ = store.snapshot_working_tree("ignore local files", StepKind::FsSnapshot, None)?;
+
+        // User creates an ignored local file at the same path.
+        fs::write(root.join("target.local"), "user-ignored-data")?;
+
+        let err = store.rewind(&step1, RewindMode::Safe);
+        assert!(
+            matches!(err, Err(BloodError::RewindConflict { .. })),
+            "expected RewindConflict for colliding ignored file, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("target.local"))?,
+            "user-ignored-data",
+            "safe rewind must not overwrite ignored file on disk"
+        );
         Ok(())
     }
 }

@@ -1,0 +1,48 @@
+name: Verifier False Positive
+description: Report a false positive from blood verify (anti-reward-hacking or secret scanner)
+title: "[False Positive]: "
+labels: ["false-positive", "blood-verify"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        High precision is a core invariant of `blood verify`. Please share the rule ID and a minimal **sanitized** snippet (never paste real credentials!).
+  - type: input
+    id: rule_id
+    attributes:
+      label: Rule ID
+      description: Exact rule ID reported by `blood verify`
+      placeholder: "e.g. rust.test_skip, ts.tautological_assert, secret.openai_key"
+    validations:
+      required: true
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language / File Type
+      options:
+        - Rust
+        - TypeScript / TSX / JavaScript
+        - Python
+        - Go
+        - CI YAML (.github/workflows)
+        - Secret Scanner (any file)
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal Sanitized Diff or Code Snippet
+      description: Replace any real secrets or proprietary identifiers with synthetic placeholders
+      placeholder: |
+        ```rust
+        // minimal diff hunk that triggered the false positive
+        ```
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why This Should Not Be Flagged
+      placeholder: Explain why this pattern is legitimate and should be allowed.
+    validations:
+      required: true

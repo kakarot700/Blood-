@@ -290,6 +290,7 @@ async fn http_mcp_supports_https_upstream_headers_get_delete_and_replay_202() ->
         store: None,
         vault: Some(Arc::new(Mutex::new(vault))),
         upstream_tls_roots: Some(Arc::new(roots)),
+        auth_token: Some("client-token".to_owned()),
     })
     .await?;
 
@@ -341,6 +342,7 @@ async fn http_mcp_supports_https_upstream_headers_get_delete_and_replay_202() ->
         .method("GET")
         .uri("/mcp")
         .header("host", proxy.addr().to_string())
+        .header("authorization", format!("Bearer {}", proxy.auth_token()))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let get_resp = sender_get
@@ -371,6 +373,7 @@ async fn http_mcp_supports_https_upstream_headers_get_delete_and_replay_202() ->
         .method("DELETE")
         .uri("/mcp")
         .header("host", proxy.addr().to_string())
+        .header("authorization", format!("Bearer {}", proxy.auth_token()))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let del_resp = sender_del
@@ -393,6 +396,7 @@ async fn http_mcp_supports_https_upstream_headers_get_delete_and_replay_202() ->
         store: None,
         vault: None,
         upstream_tls_roots: None,
+        auth_token: None,
     })
     .await?;
     let stream_n = TcpStream::connect(replay_proxy.addr()).await?;
@@ -408,6 +412,10 @@ async fn http_mcp_supports_https_upstream_headers_get_delete_and_replay_202() ->
         .uri("/mcp")
         .header("host", replay_proxy.addr().to_string())
         .header("content-type", "application/json")
+        .header(
+            "authorization",
+            format!("Bearer {}", replay_proxy.auth_token()),
+        )
         .body(Full::new(Bytes::from(serde_json::to_vec(&notif)?)))
         .unwrap();
     let notif_resp = sender_n
