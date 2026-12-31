@@ -71,6 +71,8 @@ pub struct ProxyConfig {
     pub max_request_body_bytes: usize,
     /// Optional callback fired after each completed LLM response (with estimated USD cost).
     pub on_llm_turn: Option<LlmTurnCallback>,
+    /// When `true`, direct origin-form `GET /healthz` requests return `200 OK` JSON with the process PID.
+    pub enable_healthz: bool,
 }
 
 impl Default for ProxyConfig {
@@ -83,6 +85,7 @@ impl Default for ProxyConfig {
             upstream_tls_roots: None,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             on_llm_turn: None,
+            enable_healthz: false,
         }
     }
 }
@@ -469,6 +472,20 @@ async fn handle_proxy_connection(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> std::result::Result<Response<ProxyBody>, hyper::Error> {
+    if state.config.enable_healthz
+        && req.method() == Method::GET
+        && req.uri().scheme().is_none()
+        && req.uri().path() == "/healthz"
+    {
+        let payload = format!(r#"{{"status":"ok","pid":{}}}"#, std::process::id());
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let body: ProxyBody = Full::new(Bytes::from(payload))
+            .map_err(|never| match never {})
+            .boxed();
+        return Ok(build_response(StatusCode::OK, headers, body));
+    }
+
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state).await);
     }

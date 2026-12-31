@@ -1,6 +1,8 @@
 //! `clap` derive CLI specification for the `blood` binary.
 
-use clap::{Parser, Subcommand, ValueEnum};
+use crate::activate_cmd::ActivateShell;
+use crate::env_detect::ColorChoice;
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 /// Output format for `blood export`.
@@ -55,8 +57,108 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub dir: Option<PathBuf>,
 
+    /// Reduce output verbosity (repeatable: `-q`, `-qq`).
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    pub quiet: u8,
+
+    /// Color output mode (`auto`, `always`, `never`).
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    pub color: ColorChoice,
+
+    /// Disable ANSI colors (hidden alias for `--color never`).
+    #[arg(long = "no-color", global = true, hide = true)]
+    pub no_color: bool,
+
+    /// Disable interactive confirmation prompts.
+    #[arg(long, global = true)]
+    pub no_prompt: bool,
+
+    /// Automatically answer yes to confirmation prompts.
+    #[arg(short = 'y', long, global = true)]
+    pub yes: bool,
+
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Subcommands under `blood skill`.
+#[derive(Debug, Subcommand)]
+pub enum SkillCommand {
+    /// Install (or uninstall) the embedded `SKILL.md` for AI coding agents.
+    Install {
+        /// Preview planned changes without writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Remove installed Blood `SKILL.md` files.
+        #[arg(long)]
+        uninstall: bool,
+    },
+}
+
+/// Subcommands under `blood daemon`.
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the local background MITM proxy & Phantom Secret Vault daemon.
+    Start {
+        /// Local bind address (`HOST:PORT`, defaults to `127.0.0.1:0` for ephemeral port).
+        #[arg(long, default_value = "127.0.0.1:0", value_name = "ADDR")]
+        listen: String,
+
+        /// Phantom Secret Vault binding in `NAME=VALUE@HOST[,HOST2...]` format.
+        #[arg(long = "secret", value_name = "NAME=VALUE@HOST")]
+        secrets: Vec<String>,
+
+        /// Phantom Secret Vault binding reading `NAME` from parent env (`NAME@HOST[,HOST2...]`).
+        #[arg(long = "secret-env", value_name = "NAME@HOST")]
+        secret_envs: Vec<String>,
+
+        /// Run the daemon in the foreground instead of detaching.
+        #[arg(long)]
+        foreground: bool,
+    },
+
+    /// Stop the running background daemon and clean up state & temporary CA files.
+    Stop,
+
+    /// Show daemon running status, proxy address, and copy-paste environment snippet.
+    Status,
+
+    /// Internal foreground daemon worker spawned by `blood daemon start`.
+    #[command(name = "__serve", hide = true)]
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        #[arg(long = "secret-env")]
+        secret_envs: Vec<String>,
+    },
+}
+
+/// Subcommands under `blood bundle`.
+#[derive(Debug, Subcommand)]
+pub enum BundleCommand {
+    /// Export a session's steps and VCR exchanges into a BLAKE3-framed `.blood.zst` bundle.
+    Export {
+        /// Optional session ID to export (defaults to active session).
+        #[arg(long)]
+        session: Option<String>,
+
+        /// Output path for the `.blood.zst` archive.
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+
+        /// Allow exporting even if the secret scanner detects potential secrets.
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+
+    /// Verify BLAKE3 integrity and replay/inspect a `.blood.zst` bundle offline ($0 API cost).
+    Replay {
+        /// Path to the `.blood.zst` archive.
+        path: PathBuf,
+    },
 }
 
 /// Subcommands under `blood mcp`.
@@ -330,6 +432,89 @@ pub enum Command {
     Hook {
         #[command(subcommand)]
         action: HookCommand,
+    },
+
+    /// Install or uninstall Blood hooks across all 7 supported AI coding agents (and optional MCP clients).
+    #[command(name = "install-hooks")]
+    InstallHooks {
+        /// Print a unified preview of planned config edits with zero disk writes.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Remove Blood hook entries (and MCP entries if `--mcp`) while preserving existing user config.
+        #[arg(long)]
+        uninstall: bool,
+
+        /// Also register `blood mcp-server` in MCP client configs (`~/.claude.json`, `~/.cursor/mcp.json`).
+        #[arg(long)]
+        mcp: bool,
+
+        /// Comma-separated list of agents to configure (`claude,cursor,codex,opencode,windsurf,gemini,copilot`).
+        #[arg(long, value_name = "LIST")]
+        agents: Option<String>,
+    },
+
+    /// Fast, fail-open AI agent hook event processor (reads JSON event payload from stdin).
+    #[command(name = "hook-event")]
+    HookEvent {
+        /// Agent slug (`claude`, `cursor`, `codex`, `opencode`, `windsurf`, `gemini`, `copilot`).
+        agent: String,
+    },
+
+    /// 1-Command setup wiring shell activation, detected AI agent hooks, MCP clients, skill, and git pre-commit hook.
+    Setup {
+        /// Preview planned setup changes with zero disk writes.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Cleanly revert Blood entries from shell rc files, agent configs, MCP configs, skills, and git hooks.
+        #[arg(long)]
+        uninstall: bool,
+
+        /// Skip shell activation rc updates.
+        #[arg(long)]
+        no_shell: bool,
+
+        /// Skip MCP client registration.
+        #[arg(long)]
+        no_mcp: bool,
+
+        /// Skip Git pre-commit hook and `.gitignore` setup.
+        #[arg(long)]
+        no_git_hook: bool,
+
+        /// Skip embedded agent `SKILL.md` installation.
+        #[arg(long)]
+        no_skill: bool,
+    },
+
+    /// Print zero-latency shell wrapper functions (`claude`, `codex`, `opencode`, `aider`) for `zsh`, `bash`, or `fish`.
+    Activate {
+        /// Target shell (`zsh`, `bash`, or `fish`).
+        #[arg(value_enum)]
+        shell: ActivateShell,
+    },
+
+    /// Manage embedded AI agent skill (`SKILL.md`).
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
+    },
+
+    /// Run the native stdio JSON-RPC 2.0 MCP server exposing Blood tools (`blood_verify`, `blood_status`, `blood_checkpoint`, `blood_rewind`, `blood_blame`).
+    #[command(name = "mcp-server")]
+    McpServer,
+
+    /// Manage the local background MITM proxy & Phantom Secret Vault daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+
+    /// Export and offline-replay `$0` BLAKE3-verified zstd VCR bundles (`.blood.zst`).
+    Bundle {
+        #[command(subcommand)]
+        action: BundleCommand,
     },
 
     /// Export a `blood.proof.v1` PR Proof Bundle (canonical JSON or Markdown) with BLAKE3 attestation.

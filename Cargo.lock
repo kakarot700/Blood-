@@ -196,6 +196,7 @@ name = "blood-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "blood-core",
  "blood-exec",
  "blood-mcp",
@@ -210,6 +211,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "zstd",
 ]
 
 [[package]]
@@ -250,6 +252,7 @@ dependencies = [
  "blood-core",
  "blood-proxy",
  "blood-store",
+ "blood-verify",
  "bytes",
  "flate2",
  "http-body-util",

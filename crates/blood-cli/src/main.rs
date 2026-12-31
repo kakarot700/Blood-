@@ -1,25 +1,45 @@
 //! Entrypoint for the `blood` CLI binary.
 
+mod activate_cmd;
+mod agent_hooks;
+mod bundle_cmd;
 mod cli;
 mod config;
+mod daemon_cmd;
+mod env_detect;
 mod exec_cmd;
 mod hook_cmd;
 mod mcp_cmd;
 mod output;
+mod setup_cmd;
+mod skill_cmd;
 mod verify_cmd;
 
+use agent_hooks::{
+    InstallHooksOptions, execute_hook_event, execute_install_hooks, parse_agent_list,
+};
 use anyhow::Result;
 use blood_core::{BloodError, ExitCode, FileChange, Step, StepId, StepKind};
 use blood_exec::{ExecError, IsolationTier, probe_capabilities};
+use blood_mcp::run_native_mcp_server;
 use blood_store::{BloodStore, DoctorCheck, DoctorReport, RewindMode};
-use blood_verify::render_sarif;
+use blood_verify::{render_sarif, resolve_git_root};
 use clap::{Parser, error::ErrorKind};
-use cli::{Cli, Command, HookCommand, McpCommand, VerifyFormat};
-use config::{ensure_gitignore_has_blood, write_default_blood_toml_if_missing};
+use cli::{
+    BundleCommand, Cli, Command, DaemonCommand, HookCommand, McpCommand, SkillCommand, VerifyFormat,
+};
+use config::{ensure_gitignore_has_blood, load_blood_toml, write_default_blood_toml_if_missing};
+use daemon_cmd::{
+    DaemonStartOptions, execute_daemon_serve, execute_daemon_start, execute_daemon_status,
+    execute_daemon_stop,
+};
+use env_detect::{ColorChoice, EnvContext};
 use exec_cmd::{ReplayOptions, RunOptions};
 use mcp_cmd::{McpHttpOptions, McpStdioOptions};
-use output::{DoctorFix, DoctorOutput};
+use output::{DoctorFix, DoctorOutput, RenderContext, UninitializedStatusOutput};
 use serde::Serialize;
+use setup_cmd::{SetupOptions, execute_setup};
+use skill_cmd::{execute_skill_install, resolve_home_dir};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -172,23 +192,76 @@ fn resolve_dir(dir: Option<PathBuf>, walk_up_for_blood: bool) -> Result<PathBuf>
     Ok(cwd)
 }
 
+fn parse_cfg_color(raw: Option<&str>) -> Option<ColorChoice> {
+    let val = raw?.trim().to_ascii_lowercase();
+    match val.as_str() {
+        "auto" => Some(ColorChoice::Auto),
+        "always" | "1" | "true" => Some(ColorChoice::Always),
+        "never" | "0" | "false" => Some(ColorChoice::Never),
+        _ => None,
+    }
+}
+
+fn build_render_context(root: &Path, cli: &Cli) -> RenderContext {
+    let detected = EnvContext::detect();
+    let ui_cfg = load_blood_toml(root).ok().flatten().map(|t| t.ui);
+    let cfg_color = ui_cfg
+        .as_ref()
+        .and_then(|u| parse_cfg_color(u.color.as_deref()));
+    let cfg_ascii = ui_cfg.as_ref().and_then(|u| u.ascii);
+    let cfg_hyperlinks = ui_cfg.as_ref().and_then(|u| u.hyperlinks);
+    let cfg_quiet = ui_cfg.as_ref().and_then(|u| u.quiet).unwrap_or(false);
+
+    let env = detected.with_overrides(
+        cli.color,
+        cli.no_color,
+        cfg_color,
+        cfg_ascii,
+        cfg_hyperlinks,
+    );
+    let quiet = if cli.quiet > 0 {
+        cli.quiet
+    } else if env.quiet_env || cfg_quiet {
+        1
+    } else {
+        0
+    };
+    RenderContext::new(env, quiet, cli.json)
+}
+
 fn run(cli: Cli) -> Result<i32> {
+    // Fast-path hook-event before any extra filesystem/config work (<10ms, fail-open).
+    if let Command::HookEvent { ref agent } = cli.command {
+        let cwd = cli
+            .dir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        return Ok(execute_hook_event(agent, &cwd));
+    }
+
     let walk_up_for_blood = !matches!(
         cli.command,
         Command::Init { .. }
             | Command::Hook { .. }
+            | Command::InstallHooks { .. }
+            | Command::Setup { .. }
+            | Command::Activate { .. }
+            | Command::Skill { .. }
+            | Command::Daemon { .. }
             | Command::Verify {
                 git_diff: Some(_),
                 ..
             }
             | Command::Verify { staged: true, .. }
     );
-    let root = resolve_dir(cli.dir, walk_up_for_blood)?;
+    let explicit_dir = cli.dir.clone();
+    let root = resolve_dir(cli.dir.clone(), walk_up_for_blood)?;
+    let rctx = build_render_context(&root, &cli);
     let json = cli.json;
 
     match cli.command {
+        Command::HookEvent { .. } => Ok(ExitCode::OK),
         Command::Init { name } => {
-            // Prepare `.blood.toml` and `.gitignore` before initial snapshot so working tree starts clean.
             if !root.join(".blood").join("blood.db").exists() {
                 let _ = write_default_blood_toml_if_missing(&root)?;
                 let _ = ensure_gitignore_has_blood(&root)?;
@@ -196,7 +269,7 @@ fn run(cli: Cli) -> Result<i32> {
             let init_cfg = config::load_initial_blood_config(&root)?;
             let store = BloodStore::init_with_config(&root, name.as_deref(), init_cfg)?;
             let status = store.status()?;
-            output::emit(json, &status, output::format_init)?;
+            output::emit(&rctx, &status, output::format_init)?;
             Ok(ExitCode::OK)
         }
         Command::Run {
@@ -230,7 +303,7 @@ fn run(cli: Cli) -> Result<i32> {
                 },
             )?;
             let code = res.exit_code;
-            output::emit(json, &res, output::format_run)?;
+            output::emit(&rctx, &res, output::format_run)?;
             Ok(code)
         }
         Command::InternalShim { program, args } => {
@@ -252,7 +325,7 @@ fn run(cli: Cli) -> Result<i32> {
                 },
             )?;
             let code = res.exit_code;
-            output::emit(json, &res, output::format_replay)?;
+            output::emit(&rctx, &res, output::format_replay)?;
             Ok(code)
         }
         Command::Mcp { action } => match action {
@@ -292,41 +365,63 @@ fn run(cli: Cli) -> Result<i32> {
                     },
                     json,
                 )?;
-                output::emit(json, &summary, output::format_mcp_http)?;
+                output::emit(&rctx, &summary, output::format_mcp_http)?;
                 Ok(ExitCode::OK)
             }
         },
+        Command::McpServer => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let reader = tokio::io::BufReader::new(tokio::io::stdin());
+                let writer = tokio::io::stdout();
+                run_native_mcp_server(&root, reader, writer).await
+            })?;
+            Ok(ExitCode::OK)
+        }
         Command::Checkpoint { message } => {
             let mut store = BloodStore::open(&root)?;
             let _ = config::load_and_apply_config(&root, &mut store)?;
             let (step, changes) =
                 store.snapshot_working_tree(&message, StepKind::Checkpoint, None)?;
             let payload = CheckpointOutput { step, changes };
-            output::emit(json, &payload, |p| {
-                output::format_checkpoint(&p.step, &p.changes)
+            output::emit(&rctx, &payload, |p, ctx| {
+                output::format_checkpoint(&p.step, &p.changes, ctx)
             })?;
             Ok(ExitCode::OK)
         }
         Command::Log { branch, limit } => {
             let store = BloodStore::open(&root)?;
             let steps = store.log(branch.as_deref(), limit)?;
-            output::emit(json, &steps, |s| output::format_log(s))?;
+            output::emit(&rctx, &steps, |s, ctx| output::format_log(s, ctx))?;
             Ok(ExitCode::OK)
         }
         Command::Show { step_id } => {
             let store = BloodStore::open(&root)?;
             let id = StepId::new(step_id)?;
             let details = store.show(&id)?;
-            output::emit(json, &details, output::format_show)?;
+            output::emit(&rctx, &details, output::format_show)?;
             Ok(ExitCode::OK)
         }
-        Command::Status => {
-            let mut store = BloodStore::open(&root)?;
-            let _ = config::load_and_apply_config(&root, &mut store)?;
-            let status = store.status()?;
-            output::emit(json, &status, output::format_status)?;
-            Ok(ExitCode::OK)
-        }
+        Command::Status => match BloodStore::open(&root) {
+            Ok(mut store) => {
+                let _ = config::load_and_apply_config(&root, &mut store)?;
+                let status = store.status()?;
+                output::emit(&rctx, &status, output::format_status)?;
+                Ok(ExitCode::OK)
+            }
+            Err(BloodError::NotInitialized(_)) => {
+                let hint = UninitializedStatusOutput {
+                    initialized: false,
+                    workspace_root: root.display().to_string(),
+                    hint: "Run 'blood setup' or 'blood init' to start recording",
+                };
+                output::emit(&rctx, &hint, output::format_status_uninitialized)?;
+                Ok(ExitCode::OK)
+            }
+            Err(err) => Err(err.into()),
+        },
         Command::Rewind {
             step_id,
             stash,
@@ -343,7 +438,7 @@ fn run(cli: Cli) -> Result<i32> {
                 RewindMode::Safe
             };
             let res = store.rewind(&id, mode)?;
-            output::emit(json, &res, output::format_rewind)?;
+            output::emit(&rctx, &res, output::format_rewind)?;
             Ok(ExitCode::OK)
         }
         Command::Fork {
@@ -357,8 +452,8 @@ fn run(cli: Cli) -> Result<i32> {
             let switched = !no_switch;
             let branch = store.fork(&branch_name, from_id.as_ref(), switched)?;
             let payload = ForkOutput { branch, switched };
-            output::emit(json, &payload, |p| {
-                output::format_fork(&p.branch, p.switched)
+            output::emit(&rctx, &payload, |p, ctx| {
+                output::format_fork(&p.branch, p.switched, ctx)
             })?;
             Ok(ExitCode::OK)
         }
@@ -366,7 +461,7 @@ fn run(cli: Cli) -> Result<i32> {
             let store = BloodStore::open(&root)?;
             let step_id = step.map(StepId::new).transpose()?;
             let lines = store.blame(&path, step_id.as_ref())?;
-            output::emit(json, &lines, |l| output::format_blame(l))?;
+            output::emit(&rctx, &lines, |l, ctx| output::format_blame(l, ctx))?;
             Ok(ExitCode::OK)
         }
         Command::Verify {
@@ -389,7 +484,9 @@ fn run(cli: Cli) -> Result<i32> {
                 let effective = verify_cmd::effective_verify_format(format, json);
                 let rendered = match effective {
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
-                    VerifyFormat::Text | VerifyFormat::Sarif => output::format_verify_proof(&res),
+                    VerifyFormat::Text | VerifyFormat::Sarif => {
+                        output::format_verify_proof(&res, &rctx)
+                    }
                 };
                 verify_cmd::emit_verify_output(&rendered, output_path.as_deref())?;
                 return Ok(code);
@@ -398,7 +495,16 @@ fn run(cli: Cli) -> Result<i32> {
             let effective = verify_cmd::effective_verify_format(format, json);
             let tool_version = env!("CARGO_PKG_VERSION");
 
-            if staged || git_diff.is_some() {
+            // Zero-init ergonomic fallback: `blood verify` outside `.blood/` auto-falls back
+            // to `--git-diff` if inside a git repository.
+            let auto_git_fallback = !staged
+                && git_diff.is_none()
+                && base.is_none()
+                && head.is_none()
+                && !root.join(".blood").join("blood.db").is_file()
+                && resolve_git_root(&root).is_ok();
+
+            if staged || git_diff.is_some() || auto_git_fallback {
                 let range_opt = git_diff.as_deref().filter(|s| !s.is_empty());
                 let res = verify_cmd::execute_verify_git(&root, range_opt, staged, strict)?;
                 let code = if res.report.passed {
@@ -407,7 +513,7 @@ fn run(cli: Cli) -> Result<i32> {
                     ExitCode::VERIFY_FAILED
                 };
                 let rendered = match effective {
-                    VerifyFormat::Text => output::format_verify_git(&res),
+                    VerifyFormat::Text => output::format_verify_git(&res, &rctx),
                     VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                     VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
                 };
@@ -422,7 +528,7 @@ fn run(cli: Cli) -> Result<i32> {
                 ExitCode::VERIFY_FAILED
             };
             let rendered = match effective {
-                VerifyFormat::Text => output::format_verify(&res),
+                VerifyFormat::Text => output::format_verify(&res, &rctx),
                 VerifyFormat::Json => serde_json::to_string_pretty(&res)?,
                 VerifyFormat::Sarif => render_sarif(&res.report.findings, tool_version)?,
             };
@@ -434,9 +540,152 @@ fn run(cli: Cli) -> Result<i32> {
                 HookCommand::Install { force } => hook_cmd::execute_hook_install(&root, force)?,
                 HookCommand::Uninstall => hook_cmd::execute_hook_uninstall(&root)?,
             };
-            output::emit(json, &res, output::format_hook)?;
+            output::emit(&rctx, &res, output::format_hook)?;
             Ok(ExitCode::OK)
         }
+        Command::InstallHooks {
+            dry_run,
+            uninstall,
+            mcp,
+            agents,
+        } => {
+            let home = resolve_home_dir();
+            let parsed_agents = agents.as_deref().map(parse_agent_list).transpose()?;
+            let res = execute_install_hooks(
+                &home,
+                &InstallHooksOptions {
+                    dry_run,
+                    uninstall,
+                    mcp,
+                    agents: parsed_agents,
+                    only_detected: false,
+                },
+            )?;
+            output::emit(&rctx, &res, output::format_install_hooks)?;
+            Ok(ExitCode::OK)
+        }
+        Command::Setup {
+            dry_run,
+            uninstall,
+            no_shell,
+            no_mcp,
+            no_git_hook,
+            no_skill,
+        } => {
+            if !dry_run && !cli.yes && !cli.no_prompt && rctx.env.is_interactive() {
+                let mut stdin_lock = std::io::stdin().lock();
+                let mut stderr_lock = std::io::stderr().lock();
+                let prompt = if uninstall {
+                    "Revert Blood setup from shell, agent hooks, MCP, skill, and git hooks?"
+                } else {
+                    "Configure shell activation, AI agent hooks, MCP, skill, and git pre-commit hook?"
+                };
+                match env_detect::prompt_confirm(
+                    prompt,
+                    &rctx.env,
+                    cli.yes,
+                    cli.no_prompt,
+                    &mut stdin_lock,
+                    &mut stderr_lock,
+                ) {
+                    env_detect::Confirmation::Yes | env_detect::Confirmation::Unavailable => {}
+                    env_detect::Confirmation::No | env_detect::Confirmation::Unanswered => {
+                        return Ok(ExitCode::OK);
+                    }
+                }
+            }
+            let home = resolve_home_dir();
+            let res = execute_setup(
+                &root,
+                &home,
+                &rctx.env,
+                &SetupOptions {
+                    dry_run,
+                    uninstall,
+                    no_shell,
+                    no_mcp,
+                    no_git_hook,
+                    no_skill,
+                },
+            )?;
+            output::emit(&rctx, &res, output::format_setup)?;
+            Ok(ExitCode::OK)
+        }
+        Command::Activate { shell } => {
+            let script = activate_cmd::render_activate_script(shell);
+            output::write_stdout_checked(&script)?;
+            Ok(ExitCode::OK)
+        }
+        Command::Skill { action } => match action {
+            SkillCommand::Install { dry_run, uninstall } => {
+                let home = resolve_home_dir();
+                let res =
+                    execute_skill_install(&home, explicit_dir.as_deref(), dry_run, uninstall)?;
+                output::emit(&rctx, &res, output::format_skill_install)?;
+                Ok(ExitCode::OK)
+            }
+        },
+        Command::Daemon { action } => match action {
+            DaemonCommand::Start {
+                listen,
+                secrets,
+                secret_envs,
+                foreground,
+            } => {
+                let res = execute_daemon_start(DaemonStartOptions {
+                    listen,
+                    secrets,
+                    secret_envs,
+                    foreground,
+                })?;
+                output::emit(&rctx, &res, output::format_daemon)?;
+                Ok(ExitCode::OK)
+            }
+            DaemonCommand::Stop => {
+                let res = execute_daemon_stop()?;
+                output::emit(&rctx, &res, output::format_daemon)?;
+                Ok(ExitCode::OK)
+            }
+            DaemonCommand::Status => {
+                let res = execute_daemon_status()?;
+                output::emit(&rctx, &res, output::format_daemon)?;
+                Ok(ExitCode::OK)
+            }
+            DaemonCommand::Serve {
+                listen,
+                secrets,
+                secret_envs,
+            } => {
+                execute_daemon_serve(&listen, &secrets, &secret_envs)?;
+                Ok(ExitCode::OK)
+            }
+        },
+        Command::Bundle { action } => match action {
+            BundleCommand::Export {
+                session,
+                output: output_path,
+                allow_secrets,
+            } => {
+                let res = bundle_cmd::execute_bundle_export(
+                    &root,
+                    session.as_deref(),
+                    &output_path,
+                    allow_secrets,
+                )?;
+                let code = if res.exported {
+                    ExitCode::OK
+                } else {
+                    ExitCode::VERIFY_FAILED
+                };
+                output::emit(&rctx, &res, output::format_bundle_export)?;
+                Ok(code)
+            }
+            BundleCommand::Replay { path } => {
+                let res = bundle_cmd::execute_bundle_replay(&path)?;
+                output::emit(&rctx, &res, output::format_bundle_replay)?;
+                Ok(ExitCode::OK)
+            }
+        },
         Command::Export {
             base,
             head,
@@ -465,12 +714,15 @@ fn run(cli: Cli) -> Result<i32> {
                     attestation_hash: outcome.attestation_hash,
                     passed: outcome.passed,
                 };
-                println!("{}", serde_json::to_string_pretty(&summary)?);
+                let mut s = serde_json::to_string_pretty(&summary)?;
+                s.push('\n');
+                output::write_stdout_checked(&s)?;
             } else {
-                print!("{}", outcome.rendered);
-                if !outcome.rendered.ends_with('\n') {
-                    println!();
+                let mut text = outcome.rendered;
+                if !text.ends_with('\n') {
+                    text.push('\n');
                 }
+                output::write_stdout_checked(&text)?;
             }
             if strict && !outcome.passed {
                 Ok(ExitCode::ERROR)
@@ -482,7 +734,7 @@ fn run(cli: Cli) -> Result<i32> {
             let mut store = BloodStore::open(&root)?;
             let _ = config::load_and_apply_config(&root, &mut store)?;
             let report = store.gc(dry_run)?;
-            output::emit(json, &report, output::format_gc)?;
+            output::emit(&rctx, &report, output::format_gc)?;
             Ok(ExitCode::OK)
         }
         Command::Doctor { fix } => {
@@ -563,7 +815,7 @@ fn run(cli: Cli) -> Result<i32> {
                 name: "mcp_cli".to_owned(),
                 passed: true,
                 details: format!(
-                    "blood mcp stdio|http available (jsonrpc={})",
+                    "blood mcp stdio|http & mcp-server available (jsonrpc={})",
                     blood_mcp::JSONRPC_VERSION
                 ),
             });
@@ -583,7 +835,7 @@ fn run(cli: Cli) -> Result<i32> {
                 mcp_jsonrpc_version: blood_mcp::JSONRPC_VERSION,
                 fixes_applied,
             };
-            output::emit(json, &payload, output::format_doctor)?;
+            output::emit(&rctx, &payload, output::format_doctor)?;
             Ok(code)
         }
     }

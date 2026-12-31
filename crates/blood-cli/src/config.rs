@@ -57,6 +57,18 @@ shim_child_commands = true
 # effect = "deny"
 # enabled = true
 rules = []
+
+[ui]
+# Color mode: "auto", "always", or "never".
+color = "auto"
+# Suppress non-essential output.
+quiet = false
+# Force ASCII symbols instead of Unicode.
+ascii = false
+# Enable OSC-8 terminal hyperlinks when supported.
+hyperlinks = true
+# Fail-open on internal errors inside `blood hook-event`.
+fail_open_hooks = true
 "#;
 
 /// Raw `.blood.toml` schema.
@@ -73,6 +85,8 @@ pub struct BloodTomlFile {
     pub proxy: ProxySection,
     #[serde(default)]
     pub isolation: IsolationSection,
+    #[serde(default)]
+    pub ui: UiSection,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -144,6 +158,17 @@ pub struct ProxySection {
 pub struct IsolationSection {
     pub apply_seccomp: Option<bool>,
     pub seccomp_profile: Option<SeccompProfile>,
+}
+
+/// `[ui]` section in `.blood.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiSection {
+    pub color: Option<String>,
+    pub quiet: Option<bool>,
+    pub ascii: Option<bool>,
+    pub hyperlinks: Option<bool>,
+    pub fail_open_hooks: Option<bool>,
 }
 
 /// Merged runtime configuration with precedence: `.blood.toml` > `.blood/config.json` > defaults.

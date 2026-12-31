@@ -1,0 +1,397 @@
+//! Local background daemon (`blood daemon start|stop|status`) managing the MITM proxy
+//! and Phantom Secret Vault with `BLOOD_HOME` support, `/healthz`, stale-PID cleanup,
+//! and clean `SIGINT`/`SIGTERM` shutdown.
+
+use crate::agent_hooks::resolve_blood_home;
+use crate::exec_cmd::{parse_secret_env_spec, parse_secret_spec};
+use anyhow::{Context, Result, bail};
+use blood_core::now_ms;
+use blood_exec::process_alive;
+use blood_proxy::{EphemeralCa, MitmProxy, PhantomVault, ProxyConfig, VcrCassette, VcrMode};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DAEMON_STATE_FILE: &str = "daemon.json";
+
+/// Persisted daemon metadata written to `<blood_home>/daemon.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonState {
+    pub pid: u32,
+    pub proxy_addr: String,
+    pub ca_cert_path: String,
+    pub started_at: i64,
+}
+
+/// Structured output emitted by `blood daemon start|status|stop`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonOutput {
+    pub action: &'static str,
+    pub running: bool,
+    pub stale_cleaned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<DaemonState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_snippet: Option<String>,
+    pub details: String,
+}
+
+/// Options for `blood daemon start`.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonStartOptions {
+    pub listen: String,
+    pub secrets: Vec<String>,
+    pub secret_envs: Vec<String>,
+    pub foreground: bool,
+}
+
+/// Returns the `<blood_home>/daemon.json` path.
+#[must_use]
+pub fn daemon_state_path(blood_home: &Path) -> PathBuf {
+    blood_home.join(DAEMON_STATE_FILE)
+}
+
+/// Formats a copy-paste shell export snippet for the running daemon.
+#[must_use]
+pub fn build_env_snippet(state: &DaemonState) -> String {
+    format!(
+        "export HTTPS_PROXY=\"http://{addr}\" HTTP_PROXY=\"http://{addr}\" SSL_CERT_FILE=\"{ca}\" NODE_EXTRA_CA_CERTS=\"{ca}\"",
+        addr = state.proxy_addr,
+        ca = state.ca_cert_path
+    )
+}
+
+/// Reads `daemon.json`, automatically cleaning up stale state if the recorded PID is dead.
+///
+/// Returns `(Option<live_state>, stale_cleaned)`.
+pub fn inspect_daemon_state(blood_home: &Path) -> Result<(Option<DaemonState>, bool)> {
+    let state_path = daemon_state_path(blood_home);
+    if !state_path.exists() {
+        return Ok((None, false));
+    }
+
+    let raw = match fs::read_to_string(&state_path) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = fs::remove_file(&state_path);
+            return Ok((None, true));
+        }
+    };
+
+    let state: DaemonState = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = fs::remove_file(&state_path);
+            return Ok((None, true));
+        }
+    };
+
+    if process_alive(state.pid) {
+        Ok((Some(state), false))
+    } else {
+        cleanup_daemon_files(blood_home, Some(&state));
+        Ok((None, true))
+    }
+}
+
+/// Starts the background daemon (or runs in foreground when `opts.foreground` is true).
+pub fn execute_daemon_start(opts: DaemonStartOptions) -> Result<DaemonOutput> {
+    let blood_home = resolve_blood_home();
+    fs::create_dir_all(&blood_home)
+        .with_context(|| format!("failed to create BLOOD_HOME {}", blood_home.display()))?;
+
+    let (existing, stale_cleaned) = inspect_daemon_state(&blood_home)?;
+    if let Some(state) = existing {
+        let snippet = build_env_snippet(&state);
+        return Ok(DaemonOutput {
+            action: "start",
+            running: true,
+            stale_cleaned,
+            env_snippet: Some(snippet),
+            details: format!(
+                "daemon already running (pid={}, proxy={})",
+                state.pid, state.proxy_addr
+            ),
+            state: Some(state),
+        });
+    }
+
+    if opts.foreground {
+        execute_daemon_serve(&opts.listen, &opts.secrets, &opts.secret_envs)?;
+        return Ok(DaemonOutput {
+            action: "start",
+            running: false,
+            stale_cleaned,
+            state: None,
+            env_snippet: None,
+            details: "foreground daemon stopped".to_owned(),
+        });
+    }
+
+    let exe = std::env::current_exe().context("failed to locate current `blood` executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["daemon", "__serve", "--listen", &opts.listen]);
+    for s in &opts.secrets {
+        cmd.args(["--secret", s]);
+    }
+    for s in &opts.secret_envs {
+        cmd.args(["--secret-env", s]);
+    }
+    cmd.env("BLOOD_HOME", &blood_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().context("failed to spawn background daemon")?;
+    let child_pid = child.id();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!("background daemon exited prematurely with status {status}");
+        }
+        if let Ok((Some(state), _)) = inspect_daemon_state(&blood_home) {
+            if state.pid == child_pid && TcpStream::connect(&state.proxy_addr).is_ok() {
+                let snippet = build_env_snippet(&state);
+                return Ok(DaemonOutput {
+                    action: "start",
+                    running: true,
+                    stale_cleaned,
+                    env_snippet: Some(snippet),
+                    details: format!(
+                        "started background daemon (pid={}, proxy={})",
+                        state.pid, state.proxy_addr
+                    ),
+                    state: Some(state),
+                });
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = terminate_pid(child_pid);
+    bail!("timed out waiting for background daemon to become ready");
+}
+
+/// Checks current daemon status, cleaning up any stale `daemon.json`.
+pub fn execute_daemon_status() -> Result<DaemonOutput> {
+    let blood_home = resolve_blood_home();
+    let (state_opt, stale_cleaned) = inspect_daemon_state(&blood_home)?;
+    match state_opt {
+        Some(state) => {
+            let snippet = build_env_snippet(&state);
+            Ok(DaemonOutput {
+                action: "status",
+                running: true,
+                stale_cleaned,
+                env_snippet: Some(snippet),
+                details: format!(
+                    "daemon running (pid={}, proxy={})",
+                    state.pid, state.proxy_addr
+                ),
+                state: Some(state),
+            })
+        }
+        None => Ok(DaemonOutput {
+            action: "status",
+            running: false,
+            stale_cleaned,
+            state: None,
+            env_snippet: None,
+            details: if stale_cleaned {
+                "daemon not running (cleaned up stale daemon.json)".to_owned()
+            } else {
+                "daemon not running".to_owned()
+            },
+        }),
+    }
+}
+
+/// Stops the running background daemon and cleans up `daemon.json` and temp CA files.
+pub fn execute_daemon_stop() -> Result<DaemonOutput> {
+    let blood_home = resolve_blood_home();
+    let (state_opt, stale_cleaned) = inspect_daemon_state(&blood_home)?;
+    let Some(state) = state_opt else {
+        return Ok(DaemonOutput {
+            action: "stop",
+            running: false,
+            stale_cleaned,
+            state: None,
+            env_snippet: None,
+            details: if stale_cleaned {
+                "daemon was not running (cleaned up stale daemon.json)".to_owned()
+            } else {
+                "daemon is not running".to_owned()
+            },
+        });
+    };
+
+    terminate_pid(state.pid)?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && process_alive(state.pid) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if process_alive(state.pid) {
+        force_kill_pid(state.pid);
+    }
+
+    cleanup_daemon_files(&blood_home, Some(&state));
+
+    Ok(DaemonOutput {
+        action: "stop",
+        running: false,
+        stale_cleaned,
+        state: Some(state.clone()),
+        env_snippet: None,
+        details: format!("stopped daemon (pid={})", state.pid),
+    })
+}
+
+/// Internal foreground worker spawned by `blood daemon start`.
+pub fn execute_daemon_serve(
+    listen: &str,
+    secrets: &[String],
+    secret_envs: &[String],
+) -> Result<()> {
+    let blood_home = resolve_blood_home();
+    fs::create_dir_all(&blood_home)
+        .with_context(|| format!("failed to create BLOOD_HOME {}", blood_home.display()))?;
+
+    let listen_addr: SocketAddr = listen
+        .parse()
+        .with_context(|| format!("invalid listen address '{listen}'"))?;
+
+    let mut vault = PhantomVault::new();
+    for spec in secrets {
+        let (name, value, hosts) = parse_secret_spec(spec)?;
+        vault.register(&name, &value, hosts)?;
+    }
+    for spec in secret_envs {
+        let (name, value, hosts) = parse_secret_env_spec(spec)?;
+        vault.register(&name, &value, hosts)?;
+    }
+
+    let cfg = ProxyConfig {
+        listen_addr,
+        vcr_mode: VcrMode::Passthrough,
+        enable_healthz: true,
+        ..ProxyConfig::default()
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let pid = std::process::id();
+    let ca_cert_path = blood_home.join(format!("daemon-ca-{pid}.pem"));
+
+    rt.block_on(async move {
+        let ca = Arc::new(EphemeralCa::generate()?);
+        let handle = MitmProxy::start(
+            cfg,
+            ca,
+            Arc::new(Mutex::new(vault)),
+            Arc::new(Mutex::new(VcrCassette::new())),
+            None,
+        )
+        .await?;
+        let ca_pem = handle.ca().ca_cert_pem();
+        fs::write(&ca_cert_path, ca_pem).with_context(|| {
+            format!("failed to write daemon CA cert {}", ca_cert_path.display())
+        })?;
+
+        let state = DaemonState {
+            pid,
+            proxy_addr: handle.addr().to_string(),
+            ca_cert_path: ca_cert_path.display().to_string(),
+            started_at: now_ms(),
+        };
+        write_daemon_state_atomic(&blood_home, &state)?;
+
+        wait_for_shutdown_signal().await;
+
+        handle.shutdown().await;
+        cleanup_daemon_files(&blood_home, Some(&state));
+        Ok::<(), anyhow::Error>(())
+    })
+}
+
+fn write_daemon_state_atomic(blood_home: &Path, state: &DaemonState) -> Result<()> {
+    let target = daemon_state_path(blood_home);
+    let tmp = blood_home.join(format!(".daemon.json.tmp-{}", state.pid));
+    let rendered = serde_json::to_string_pretty(state)?;
+    fs::write(&tmp, rendered)?;
+    fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+fn cleanup_daemon_files(blood_home: &Path, state: Option<&DaemonState>) {
+    let state_path = daemon_state_path(blood_home);
+    let _ = fs::remove_file(state_path);
+    if let Some(st) = state {
+        let ca = PathBuf::from(&st.ca_cert_path);
+        if ca.starts_with(blood_home) {
+            let _ = fs::remove_file(ca);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) -> Result<()> {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .context("failed to send SIGTERM to daemon")?;
+    if !status.success() && process_alive(pid) {
+        bail!("failed to terminate daemon pid {pid}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn force_kill_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(pid: u32) -> Result<()> {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status();
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn force_kill_pid(pid: u32) {
+    let _ = terminate_pid(pid);
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

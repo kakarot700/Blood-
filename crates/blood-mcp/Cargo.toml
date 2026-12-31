@@ -18,6 +18,7 @@ workspace = true
 blood-core.workspace = true
 blood-store.workspace = true
 blood-proxy.workspace = true
+blood-verify.workspace = true
 tokio.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

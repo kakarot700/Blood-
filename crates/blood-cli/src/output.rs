@@ -1,14 +1,147 @@
 //! Human-readable and structured `--json` output renderers for `blood`.
+//!
+//! Uses [`RenderContext`] wrapping [`EnvContext`] for base16 ANSI styling (TTY only),
+//! control-character sanitization (`escape_controls`), and `BrokenPipe`-safe stdout writes.
 
+use crate::agent_hooks::InstallHooksOutput;
+use crate::bundle_cmd::{BundleExportOutput, BundleReplayOutput};
+use crate::daemon_cmd::DaemonOutput;
+use crate::env_detect::{ColorMode, EnvContext};
 use crate::exec_cmd::{ReplayOutput, RunOutput};
 use crate::hook_cmd::HookOutput;
 use crate::mcp_cmd::McpHttpSummary;
+use crate::setup_cmd::SetupOutput;
+use crate::skill_cmd::SkillInstallOutput;
 use crate::verify_cmd::{GitVerifyOutput, ProofVerifyOutput, VerifyOutput};
 use anyhow::Result;
 use blood_core::{Branch, FileChange, LineProvenance, Step};
 use blood_exec::{IsolationCapabilities, IsolationTier};
 use blood_store::{DoctorReport, GcReport, RewindResult, StepDetails, WorkspaceStatus};
 use serde::Serialize;
+use std::io::{self, Write};
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_BOLD: &str = "\x1b[1m";
+const ANSI_DIM: &str = "\x1b[2m";
+const ANSI_RED: &str = "\x1b[31m";
+const ANSI_GREEN: &str = "\x1b[32m";
+const ANSI_YELLOW: &str = "\x1b[33m";
+const ANSI_CYAN: &str = "\x1b[36m";
+
+/// Adaptive terminal rendering context wrapping [`EnvContext`].
+#[derive(Debug, Clone)]
+pub struct RenderContext {
+    pub env: EnvContext,
+    pub quiet: u8,
+    pub json: bool,
+}
+
+impl RenderContext {
+    /// Creates a new [`RenderContext`].
+    #[must_use]
+    pub const fn new(env: EnvContext, quiet: u8, json: bool) -> Self {
+        Self { env, quiet, json }
+    }
+
+    /// Returns `true` when base16 ANSI colors should be emitted.
+    #[must_use]
+    pub const fn color_enabled(&self) -> bool {
+        !self.json && matches!(self.env.color, ColorMode::On)
+    }
+
+    /// Wraps `text` with a base16 ANSI style code when color is enabled.
+    #[must_use]
+    pub fn style(&self, code: &str, text: &str) -> String {
+        if self.color_enabled() {
+            format!("{code}{text}{ANSI_RESET}")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// Renders `text` in base16 green when color is enabled.
+    #[must_use]
+    pub fn green(&self, text: &str) -> String {
+        self.style(ANSI_GREEN, text)
+    }
+
+    /// Renders `text` in base16 red when color is enabled.
+    #[must_use]
+    pub fn red(&self, text: &str) -> String {
+        self.style(ANSI_RED, text)
+    }
+
+    /// Renders `text` in base16 yellow when color is enabled.
+    #[must_use]
+    pub fn yellow(&self, text: &str) -> String {
+        self.style(ANSI_YELLOW, text)
+    }
+
+    /// Renders `text` in base16 cyan when color is enabled.
+    #[must_use]
+    pub fn cyan(&self, text: &str) -> String {
+        self.style(ANSI_CYAN, text)
+    }
+
+    /// Renders `text` in bold when color is enabled.
+    #[must_use]
+    pub fn bold(&self, text: &str) -> String {
+        self.style(ANSI_BOLD, text)
+    }
+
+    /// Renders `text` in dim when color is enabled.
+    #[must_use]
+    pub fn dim(&self, text: &str) -> String {
+        self.style(ANSI_DIM, text)
+    }
+
+    /// Wraps `label` in an OSC-8 terminal hyperlink when supported and allowed.
+    #[must_use]
+    pub fn hyperlink(&self, url: &str, label: &str) -> String {
+        if !self.json && self.env.osc8_hyperlinks {
+            format!(
+                "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
+                escape_controls(url),
+                escape_controls(label)
+            )
+        } else {
+            escape_controls(label)
+        }
+    }
+}
+
+/// Sanitizes untrusted strings (such as repository file paths or commit/step summaries)
+/// by escaping ASCII control characters and C1 control bytes so terminal escape injection
+/// is impossible.
+#[must_use]
+pub fn escape_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\x1b' => out.push_str("\\x1b"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push('\t'),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Writes `text` to stdout, gracefully swallowing `io::ErrorKind::BrokenPipe`
+/// (so piping to `| head` exits `0` without panicking).
+pub fn write_stdout_checked(text: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
 
 /// A single remediation action performed by `blood doctor --fix`.
 #[derive(Debug, Clone, Serialize)]
@@ -32,37 +165,54 @@ pub struct DoctorOutput {
     pub fixes_applied: Vec<DoctorFix>,
 }
 
-/// Serializes `value` as pretty JSON when `json` is enabled, or calls `render_human`.
+/// Uninitialized `blood status` structured output.
+#[derive(Debug, Serialize)]
+pub struct UninitializedStatusOutput {
+    pub initialized: bool,
+    pub workspace_root: String,
+    pub hint: &'static str,
+}
+
+/// Serializes `value` as pretty JSON when `ctx.json` is enabled, or calls `render_human`.
+///
+/// Honors `ctx.quiet >= 2` (suppresses non-JSON output) and handles `BrokenPipe` cleanly.
 pub fn emit<T: Serialize>(
-    json: bool,
+    ctx: &RenderContext,
     value: &T,
-    render_human: impl FnOnce(&T) -> String,
+    render_human: impl FnOnce(&T, &RenderContext) -> String,
 ) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(value)?);
-    } else {
-        print!("{}", render_human(value));
+    if ctx.json {
+        let mut s = serde_json::to_string_pretty(value)?;
+        s.push('\n');
+        write_stdout_checked(&s)?;
+    } else if ctx.quiet < 2 {
+        let rendered = render_human(value, ctx);
+        write_stdout_checked(&rendered)?;
     }
     Ok(())
 }
 
 /// Renders `blood init` output.
 #[must_use]
-pub fn format_init(status: &WorkspaceStatus) -> String {
+pub fn format_init(status: &WorkspaceStatus, ctx: &RenderContext) -> String {
     let head = status
         .head_step
         .as_ref()
         .map(|s| s.id.as_str())
         .unwrap_or("none");
     format!(
-        "Initialized blood workspace at {}\n  session: {}\n  branch:  {}\n  head:    {}\n",
-        status.workspace_root, status.session.id, status.active_branch.name, head
+        "{} at {}\n  session: {}\n  branch:  {}\n  head:    {}\n",
+        ctx.green("Initialized blood workspace"),
+        escape_controls(&status.workspace_root),
+        status.session.id,
+        escape_controls(&status.active_branch.name),
+        head
     )
 }
 
 /// Renders `blood run` output.
 #[must_use]
-pub fn format_run(res: &RunOutput) -> String {
+pub fn format_run(res: &RunOutput, ctx: &RenderContext) -> String {
     let mut out = String::new();
     if !res.streamed_live && !res.output.is_empty() {
         out.push_str(&res.output);
@@ -70,20 +220,25 @@ pub fn format_run(res: &RunOutput) -> String {
             out.push('\n');
         }
     }
-    out.push_str(&format!(
+    let header = format!(
         "Run finished (exit={}, {} ms, tier={:?}, files_changed={}, vcr_recorded={})\n",
         res.exit_code,
         res.duration_ms,
         res.isolation_tier,
         res.files_changed,
         res.vcr_exchanges_recorded
-    ));
+    );
+    if res.exit_code == 0 {
+        out.push_str(&ctx.dim(&header));
+    } else {
+        out.push_str(&ctx.red(&header));
+    }
     out
 }
 
 /// Renders `blood replay` output.
 #[must_use]
-pub fn format_replay(res: &ReplayOutput) -> String {
+pub fn format_replay(res: &ReplayOutput, ctx: &RenderContext) -> String {
     let mut out = String::new();
     if !res.output.is_empty() {
         out.push_str(&res.output);
@@ -91,17 +246,26 @@ pub fn format_replay(res: &ReplayOutput) -> String {
             out.push('\n');
         }
     }
-    out.push_str(&format!(
+    let summary = format!(
         "Replay '{}' finished (exit={}, {} ms, loaded_vcr={}, replayed_vcr={})\n",
-        res.target, res.exit_code, res.duration_ms, res.loaded_exchanges, res.replayed_exchanges
-    ));
+        escape_controls(&res.target),
+        res.exit_code,
+        res.duration_ms,
+        res.loaded_exchanges,
+        res.replayed_exchanges
+    );
+    out.push_str(&ctx.cyan(&summary));
     out
 }
 
 /// Renders `blood verify` output.
 #[must_use]
-pub fn format_verify(res: &VerifyOutput) -> String {
-    let status = if res.report.passed { "PASS" } else { "FAIL" };
+pub fn format_verify(res: &VerifyOutput, ctx: &RenderContext) -> String {
+    let status = if res.report.passed {
+        ctx.green("PASS")
+    } else {
+        ctx.red("FAIL")
+    };
     let mut out = format!(
         "Verification {status} (step={}, files={}, hunks={}, findings={})\n",
         res.step_id,
@@ -110,19 +274,20 @@ pub fn format_verify(res: &VerifyOutput) -> String {
         res.report.findings.len()
     );
     if res.dirty_working_tree {
-        out.push_str(
+        out.push_str(&ctx.yellow(
             "Warning: working tree has uncommitted edits not yet snapshotted (run `blood checkpoint` to include them).\n",
-        );
+        ));
     }
     for f in &res.report.findings {
+        let loc = ctx.hyperlink(&format!("file://{}", f.file_path), &f.file_path);
         out.push_str(&format!(
             "  [{:8}] {}  {}:{}-{}  {}\n",
             f.severity.as_str(),
             f.rule_id,
-            f.file_path,
+            loc,
             f.start_line,
             f.end_line,
-            f.rationale
+            escape_controls(&f.rationale)
         ));
     }
     out
@@ -130,10 +295,14 @@ pub fn format_verify(res: &VerifyOutput) -> String {
 
 /// Renders zero-init `blood verify --git-diff` / `--staged` output.
 #[must_use]
-pub fn format_verify_git(res: &GitVerifyOutput) -> String {
-    let status = if res.report.passed { "PASS" } else { "FAIL" };
+pub fn format_verify_git(res: &GitVerifyOutput, ctx: &RenderContext) -> String {
+    let status = if res.report.passed {
+        ctx.green("PASS")
+    } else {
+        ctx.red("FAIL")
+    };
     let scope = match &res.range {
-        Some(range) => format!("mode={}, range={range}", res.mode),
+        Some(range) => format!("mode={}, range={}", res.mode, escape_controls(range)),
         None => format!("mode={}", res.mode),
     };
     let mut out = format!(
@@ -143,14 +312,15 @@ pub fn format_verify_git(res: &GitVerifyOutput) -> String {
         res.report.findings.len()
     );
     for f in &res.report.findings {
+        let loc = ctx.hyperlink(&format!("file://{}", f.file_path), &f.file_path);
         out.push_str(&format!(
             "  [{:8}] {}  {}:{}-{}  {}\n",
             f.severity.as_str(),
             f.rule_id,
-            f.file_path,
+            loc,
             f.start_line,
             f.end_line,
-            f.rationale
+            escape_controls(&f.rationale)
         ));
     }
     out
@@ -158,40 +328,51 @@ pub fn format_verify_git(res: &GitVerifyOutput) -> String {
 
 /// Renders `blood hook install|uninstall` output.
 #[must_use]
-pub fn format_hook(res: &HookOutput) -> String {
-    format!("Hook {} ({}): {}\n", res.action, res.hook_path, res.details)
+pub fn format_hook(res: &HookOutput, ctx: &RenderContext) -> String {
+    format!(
+        "Hook {} ({}): {}\n",
+        ctx.cyan(res.action),
+        escape_controls(&res.hook_path),
+        escape_controls(&res.details)
+    )
 }
 
 /// Renders `blood checkpoint` output.
 #[must_use]
-pub fn format_checkpoint(step: &Step, changes: &[FileChange]) -> String {
+pub fn format_checkpoint(step: &Step, changes: &[FileChange], ctx: &RenderContext) -> String {
     format!(
         "Recorded {} {} ({} file change(s)): {}\n",
         step.kind,
-        step.id,
+        ctx.cyan(step.id.as_str()),
         changes.len(),
-        step.summary
+        escape_controls(&step.summary)
     )
 }
 
 /// Renders `blood status` output.
 #[must_use]
-pub fn format_status(status: &WorkspaceStatus) -> String {
+pub fn format_status(status: &WorkspaceStatus, ctx: &RenderContext) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Workspace: {}\n", status.workspace_root));
+    out.push_str(&format!(
+        "Workspace: {}\n",
+        escape_controls(&status.workspace_root)
+    ));
     out.push_str(&format!("Session:   {}", status.session.id));
     if let Some(name) = &status.session.name {
-        out.push_str(&format!(" ({name})"));
+        out.push_str(&format!(" ({})", escape_controls(name)));
     }
     out.push('\n');
     out.push_str(&format!(
         "Branch:    {} ({})\n",
-        status.active_branch.name, status.active_branch.id
+        escape_controls(&status.active_branch.name),
+        status.active_branch.id
     ));
     match &status.head_step {
         Some(head) => out.push_str(&format!(
             "HEAD:      {} [{}] {}\n",
-            head.id, head.kind, head.summary
+            head.id,
+            head.kind,
+            escape_controls(&head.summary)
         )),
         None => out.push_str("HEAD:      (none)\n"),
     }
@@ -201,22 +382,32 @@ pub fn format_status(status: &WorkspaceStatus) -> String {
     ));
 
     if status.dirty_changes.is_empty() {
-        out.push_str("Working tree clean\n");
+        out.push_str(&format!("{}\n", ctx.green("Working tree clean")));
     } else {
         out.push_str(&format!(
             "Dirty working tree ({} change(s)):\n",
             status.dirty_changes.len()
         ));
         for change in &status.dirty_changes {
-            out.push_str(&format!("  {:8} {}\n", change.kind.as_str(), change.path));
+            out.push_str(&format!(
+                "  {:8} {}\n",
+                change.kind.as_str(),
+                escape_controls(&change.path)
+            ));
         }
     }
     out
 }
 
+/// Renders concise 1-line hint when `blood status` is invoked outside `.blood/`.
+#[must_use]
+pub fn format_status_uninitialized(res: &UninitializedStatusOutput, ctx: &RenderContext) -> String {
+    format!("{}\n", ctx.yellow(res.hint))
+}
+
 /// Renders `blood log` output.
 #[must_use]
-pub fn format_log(steps: &[Step]) -> String {
+pub fn format_log(steps: &[Step], _ctx: &RenderContext) -> String {
     if steps.is_empty() {
         return "No steps recorded.\n".to_owned();
     }
@@ -224,7 +415,10 @@ pub fn format_log(steps: &[Step]) -> String {
     for step in steps {
         out.push_str(&format!(
             "#{:<4} {}  [{}]  {}\n",
-            step.seq, step.id, step.kind, step.summary
+            step.seq,
+            step.id,
+            step.kind,
+            escape_controls(&step.summary)
         ));
     }
     out
@@ -232,7 +426,7 @@ pub fn format_log(steps: &[Step]) -> String {
 
 /// Renders `blood show` output.
 #[must_use]
-pub fn format_show(details: &StepDetails) -> String {
+pub fn format_show(details: &StepDetails, _ctx: &RenderContext) -> String {
     let s = &details.step;
     let mut out = String::new();
     out.push_str(&format!("Step:      {}\n", s.id));
@@ -244,17 +438,21 @@ pub fn format_show(details: &StepDetails) -> String {
         out.push_str(&format!("Parent:    {parent}\n"));
     }
     out.push_str(&format!("Timestamp: {}\n", s.timestamp_ms));
-    out.push_str(&format!("Summary:   {}\n", s.summary));
+    out.push_str(&format!("Summary:   {}\n", escape_controls(&s.summary)));
     if let Some(tree) = &s.tree_blob {
         out.push_str(&format!("Tree:      {tree}\n"));
     }
     if let Some(payload) = &details.payload_preview {
-        out.push_str(&format!("Payload:   {payload}\n"));
+        out.push_str(&format!("Payload:   {}\n", escape_controls(payload)));
     }
     if !details.file_changes.is_empty() {
         out.push_str("Files:\n");
         for change in &details.file_changes {
-            out.push_str(&format!("  {:8} {}\n", change.kind.as_str(), change.path));
+            out.push_str(&format!(
+                "  {:8} {}\n",
+                change.kind.as_str(),
+                escape_controls(&change.path)
+            ));
         }
     }
     out
@@ -262,10 +460,14 @@ pub fn format_show(details: &StepDetails) -> String {
 
 /// Renders `blood rewind` output.
 #[must_use]
-pub fn format_rewind(res: &RewindResult) -> String {
+pub fn format_rewind(res: &RewindResult, ctx: &RenderContext) -> String {
     let mut out = format!(
-        "Rewound to {} (step {}, restored {}, removed {})\n",
-        res.target_step_id, res.rewind_step.id, res.restored_files, res.removed_files
+        "{} {} (step {}, restored {}, removed {})\n",
+        ctx.green("Rewound to"),
+        res.target_step_id,
+        res.rewind_step.id,
+        res.restored_files,
+        res.removed_files
     );
     if let Some(stash_id) = &res.stashed_step_id {
         out.push_str(&format!("Stashed dirty state in checkpoint {stash_id}\n"));
@@ -275,7 +477,7 @@ pub fn format_rewind(res: &RewindResult) -> String {
 
 /// Renders `blood fork` output.
 #[must_use]
-pub fn format_fork(branch: &Branch, switched: bool) -> String {
+pub fn format_fork(branch: &Branch, switched: bool, _ctx: &RenderContext) -> String {
     let base = branch
         .base_step_id
         .as_ref()
@@ -284,13 +486,16 @@ pub fn format_fork(branch: &Branch, switched: bool) -> String {
     let switch_note = if switched { " (active)" } else { "" };
     format!(
         "Created branch '{}' ({}) at step {}{}\n",
-        branch.name, branch.id, base, switch_note
+        escape_controls(&branch.name),
+        branch.id,
+        base,
+        switch_note
     )
 }
 
 /// Renders `blood blame` output.
 #[must_use]
-pub fn format_blame(lines: &[LineProvenance]) -> String {
+pub fn format_blame(lines: &[LineProvenance], _ctx: &RenderContext) -> String {
     let mut out = String::new();
     for line in lines {
         out.push_str(&format!(
@@ -298,7 +503,7 @@ pub fn format_blame(lines: &[LineProvenance]) -> String {
             line.line_number,
             line.step_id,
             line.step_kind.as_str(),
-            line.content_preview
+            escape_controls(&line.content_preview)
         ));
     }
     out
@@ -306,7 +511,7 @@ pub fn format_blame(lines: &[LineProvenance]) -> String {
 
 /// Renders `blood gc` output.
 #[must_use]
-pub fn format_gc(report: &GcReport) -> String {
+pub fn format_gc(report: &GcReport, _ctx: &RenderContext) -> String {
     let mode = if report.dry_run { " (dry-run)" } else { "" };
     format!(
         "GC{mode}: reachable={}, unreachable={}, deleted={}, reclaimed={} bytes\n",
@@ -319,11 +524,12 @@ pub fn format_gc(report: &GcReport) -> String {
 
 /// Renders `blood verify --proof <PATH>` output.
 #[must_use]
-pub fn format_verify_proof(res: &ProofVerifyOutput) -> String {
+pub fn format_verify_proof(res: &ProofVerifyOutput, ctx: &RenderContext) -> String {
     if res.valid {
         format!(
-            "Proof VALID ({}, schema={}, report_passed={}, attestation={})\n",
-            res.proof_path,
+            "Proof {} ({}, schema={}, report_passed={}, attestation={})\n",
+            ctx.green("VALID"),
+            escape_controls(&res.proof_path),
             res.schema_version.as_deref().unwrap_or("unknown"),
             res.report_passed
                 .map(|b| b.to_string())
@@ -332,16 +538,17 @@ pub fn format_verify_proof(res: &ProofVerifyOutput) -> String {
         )
     } else {
         format!(
-            "Proof INVALID ({}): {}\n",
-            res.proof_path,
-            res.reason.as_deref().unwrap_or("verification failed"),
+            "Proof {} ({}): {}\n",
+            ctx.red("INVALID"),
+            escape_controls(&res.proof_path),
+            escape_controls(res.reason.as_deref().unwrap_or("verification failed")),
         )
     }
 }
 
 /// Renders `blood mcp http` summary output.
 #[must_use]
-pub fn format_mcp_http(res: &McpHttpSummary) -> String {
+pub fn format_mcp_http(res: &McpHttpSummary, _ctx: &RenderContext) -> String {
     format!(
         "MCP HTTP proxy stopped (endpoint={}, vcr_mode={:?}, recorded_exchanges={})\n",
         res.endpoint_url, res.vcr_mode, res.recorded_exchanges
@@ -350,11 +557,19 @@ pub fn format_mcp_http(res: &McpHttpSummary) -> String {
 
 /// Renders `blood doctor` output including Linux isolation tier diagnostics.
 #[must_use]
-pub fn format_doctor(doc: &DoctorOutput) -> String {
+pub fn format_doctor(doc: &DoctorOutput, ctx: &RenderContext) -> String {
     let mut out = String::new();
     for check in &doc.report.checks {
-        let status = if check.passed { "PASS" } else { "FAIL" };
-        out.push_str(&format!("[{status}] {:22} {}\n", check.name, check.details));
+        let status = if check.passed {
+            ctx.green("PASS")
+        } else {
+            ctx.red("FAIL")
+        };
+        out.push_str(&format!(
+            "[{status}] {:22} {}\n",
+            check.name,
+            escape_controls(&check.details)
+        ));
     }
     out.push_str(&format!(
         "Isolation: probed={}, enforced_piped={}, enforced_pty={} (os={}, arch={}, seccomp={}, bpf={}, userns={}, mountns={}, pdeathsig={})\n",
@@ -372,13 +587,155 @@ pub fn format_doctor(doc: &DoctorOutput) -> String {
     if !doc.fixes_applied.is_empty() {
         out.push_str("Fixes applied:\n");
         for fix in &doc.fixes_applied {
-            out.push_str(&format!("  [FIX] {:22} {}\n", fix.action, fix.details));
+            out.push_str(&format!(
+                "  [FIX] {:22} {}\n",
+                fix.action,
+                escape_controls(&fix.details)
+            ));
         }
     }
-    out.push_str(if doc.report.healthy {
-        "Overall: HEALTHY\n"
+    if doc.report.healthy {
+        out.push_str(&format!("Overall: {}\n", ctx.green("HEALTHY")));
     } else {
-        "Overall: UNHEALTHY\n"
-    });
+        out.push_str(&format!("Overall: {}\n", ctx.red("UNHEALTHY")));
+    }
     out
+}
+
+/// Renders `blood install-hooks` output.
+#[must_use]
+pub fn format_install_hooks(res: &InstallHooksOutput, ctx: &RenderContext) -> String {
+    let mode = if res.dry_run { " (dry-run)" } else { "" };
+    let mut out = format!("Agent hooks {}{mode}:\n", ctx.bold(res.action));
+    for t in &res.targets {
+        out.push_str(&format!(
+            "  [{:15}] {:12} {}\n",
+            t.status,
+            t.target,
+            escape_controls(&t.path)
+        ));
+        if let Some(ref preview) = t.preview {
+            out.push_str(preview);
+        }
+    }
+    for w in &res.warnings {
+        out.push_str(&format!("  Warning: {}\n", ctx.yellow(&escape_controls(w))));
+    }
+    out
+}
+
+/// Renders `blood setup` output.
+#[must_use]
+pub fn format_setup(res: &SetupOutput, ctx: &RenderContext) -> String {
+    let mode = if res.dry_run { " (dry-run)" } else { "" };
+    let mut out = format!("Blood {}{mode}:\n", ctx.bold(res.action));
+    for s in &res.steps {
+        out.push_str(&format!(
+            "  [{:15}] {:16} {}\n",
+            s.status,
+            s.component,
+            escape_controls(&s.details)
+        ));
+    }
+    for w in &res.warnings {
+        out.push_str(&format!("  Warning: {}\n", ctx.yellow(&escape_controls(w))));
+    }
+    out
+}
+
+/// Renders `blood skill install` output.
+#[must_use]
+pub fn format_skill_install(res: &SkillInstallOutput, ctx: &RenderContext) -> String {
+    let mode = if res.dry_run { " (dry-run)" } else { "" };
+    let mut out = format!("Skill {}{mode}:\n", ctx.bold(res.action));
+    for t in &res.targets {
+        out.push_str(&format!(
+            "  [{:13}] {:10} {}\n",
+            t.status,
+            t.agent,
+            escape_controls(&t.path)
+        ));
+    }
+    for w in &res.warnings {
+        out.push_str(&format!("  Warning: {}\n", ctx.yellow(&escape_controls(w))));
+    }
+    out
+}
+
+/// Renders `blood daemon start|status|stop` output.
+#[must_use]
+pub fn format_daemon(res: &DaemonOutput, ctx: &RenderContext) -> String {
+    let mut out = format!("Daemon {}: {}\n", ctx.bold(res.action), res.details);
+    if let Some(ref snippet) = res.env_snippet {
+        out.push_str(&format!("  {}\n", ctx.cyan(snippet)));
+    }
+    out
+}
+
+/// Renders `blood bundle export` output.
+#[must_use]
+pub fn format_bundle_export(res: &BundleExportOutput, ctx: &RenderContext) -> String {
+    if !res.exported {
+        let mut out = format!(
+            "{} Refused to export {} ({} secret finding(s); pass --allow-secrets to override):\n",
+            ctx.red("BLOCKED"),
+            escape_controls(&res.output_path),
+            res.secret_findings.len()
+        );
+        for f in &res.secret_findings {
+            out.push_str(&format!(
+                "  [{:8}] {}  line {}  {}\n",
+                f.severity.as_str(),
+                f.rule_id,
+                f.start_line,
+                escape_controls(&f.rationale)
+            ));
+        }
+        return out;
+    }
+    format!(
+        "{} {} (session={}, steps={}, http_vcr={}, mcp_vcr={}, bytes={}, blake3={})\n",
+        ctx.green("Exported bundle"),
+        escape_controls(&res.output_path),
+        res.session_id,
+        res.steps_count,
+        res.http_exchanges_count,
+        res.mcp_exchanges_count,
+        res.compressed_bytes,
+        res.blake3_digest
+    )
+}
+
+/// Renders `blood bundle replay` output.
+#[must_use]
+pub fn format_bundle_replay(res: &BundleReplayOutput, ctx: &RenderContext) -> String {
+    format!(
+        "{} {} (schema={}, session={}, steps={}, http_vcr={}, mcp_vcr={}, cost=${:.2}, blake3={})\n",
+        ctx.green("Verified offline bundle"),
+        escape_controls(&res.bundle_path),
+        res.schema_version,
+        res.session_id,
+        res.steps_count,
+        res.http_exchanges_count,
+        res.mcp_exchanges_count,
+        res.estimated_api_cost_usd,
+        res.blake3_digest
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_controls_neutralizes_ansi_and_control_bytes() {
+        let hostile = "src/\x1b[31mevil\r\n\x07file.rs";
+        let safe = escape_controls(hostile);
+        assert!(!safe.contains('\x1b'));
+        assert!(!safe.contains('\r'));
+        assert!(!safe.contains('\n'));
+        assert!(!safe.contains('\x07'));
+        assert!(safe.contains("\\x1b"));
+        assert!(safe.contains("file.rs"));
+    }
 }

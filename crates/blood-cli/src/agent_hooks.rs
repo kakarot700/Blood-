@@ -1,0 +1,814 @@
+//! Multi-agent hook installer (`blood install-hooks`) and ultra-fast fail-open hook
+//! event processor (`blood hook-event <agent>`).
+//!
+//! Supports all 7 AI coding agents:
+//! Claude Code, Cursor, Codex, OpenCode, Windsurf, Gemini CLI, and GitHub Copilot.
+//!
+//! Design guarantees:
+//! - Atomic config writes (temp file in same directory + `fs::rename`)
+//! - `.bak` backup created once on first edit of an existing file
+//! - Idempotent insertion/removal preserving all existing user hooks and MCP servers
+//! - `--dry-run` produces a unified preview with zero disk writes
+//! - `blood hook-event` honors `BLOOD_BYPASS=1`, runs `blood-exec` AST policy guard on
+//!   pre-tool shell commands, runs lazy CAS checkpoint on post-tool/stop events, and
+//!   fails open on any internal error (logging 1 line to `<blood_home>/hook-errors.log`
+//!   and exiting `0`).
+
+use anyhow::{Context, Result, bail};
+use blood_core::{StepKind, now_ms};
+use blood_exec::{CommandPolicyGuard, PolicyConfig, PolicyDecision};
+use blood_store::BloodStore;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Supported AI coding agents for hook installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookAgent {
+    Claude,
+    Cursor,
+    Codex,
+    OpenCode,
+    Windsurf,
+    Gemini,
+    Copilot,
+}
+
+impl HookAgent {
+    /// All 7 supported agents in deterministic order.
+    pub const ALL: [Self; 7] = [
+        Self::Claude,
+        Self::Cursor,
+        Self::Codex,
+        Self::OpenCode,
+        Self::Windsurf,
+        Self::Gemini,
+        Self::Copilot,
+    ];
+
+    /// Parses an agent identifier (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claudecode" => Ok(Self::Claude),
+            "cursor" => Ok(Self::Cursor),
+            "codex" => Ok(Self::Codex),
+            "opencode" | "open-code" => Ok(Self::OpenCode),
+            "windsurf" => Ok(Self::Windsurf),
+            "gemini" | "gemini-cli" => Ok(Self::Gemini),
+            "copilot" | "github-copilot" => Ok(Self::Copilot),
+            other => bail!(
+                "unknown agent '{other}' (supported: claude, cursor, codex, opencode, windsurf, gemini, copilot)"
+            ),
+        }
+    }
+
+    /// Canonical lowercase agent slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Windsurf => "windsurf",
+            Self::Gemini => "gemini",
+            Self::Copilot => "copilot",
+        }
+    }
+
+    /// Relative config directory used to auto-detect whether the agent is installed.
+    #[must_use]
+    pub const fn detect_dir_rel(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Cursor => ".cursor",
+            Self::Codex => ".codex",
+            Self::OpenCode => ".config/opencode",
+            Self::Windsurf => ".codeium/windsurf",
+            Self::Gemini => ".gemini",
+            Self::Copilot => ".copilot",
+        }
+    }
+
+    /// Relative hook config JSON file path under `$HOME`.
+    #[must_use]
+    pub const fn config_path_rel(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude/settings.json",
+            Self::Cursor => ".cursor/hooks.json",
+            Self::Codex => ".codex/hooks.json",
+            Self::OpenCode => ".config/opencode/hooks.json",
+            Self::Windsurf => ".codeium/windsurf/hooks.json",
+            Self::Gemini => ".gemini/settings.json",
+            Self::Copilot => ".copilot/hooks.json",
+        }
+    }
+
+    /// Event hook keys registered for this agent.
+    #[must_use]
+    pub const fn hook_events(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude | Self::Codex => &["PreToolUse", "PostToolUse", "Stop"],
+            Self::Cursor => &["beforeShellExecution", "afterFileEdit", "stop"],
+            Self::OpenCode => &["preToolUse", "postToolUse", "stop"],
+            Self::Windsurf => &["pre_run_command", "post_write_code"],
+            Self::Gemini => &["BeforeTool", "AfterTool", "SessionEnd"],
+            Self::Copilot => &["preToolUse", "postToolUse", "sessionEnd"],
+        }
+    }
+}
+
+/// Options for `blood install-hooks`.
+#[derive(Debug, Clone, Default)]
+pub struct InstallHooksOptions {
+    pub dry_run: bool,
+    pub uninstall: bool,
+    pub mcp: bool,
+    pub agents: Option<Vec<HookAgent>>,
+    /// When `true`, only modify agents whose config directory already exists (used by `blood setup`).
+    pub only_detected: bool,
+}
+
+/// Report for a single modified/inspected config file.
+#[derive(Debug, Clone, Serialize)]
+pub struct HookTargetResult {
+    pub target: String,
+    pub path: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// Structured output for `blood install-hooks`.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallHooksOutput {
+    pub action: &'static str,
+    pub dry_run: bool,
+    pub targets: Vec<HookTargetResult>,
+    pub warnings: Vec<String>,
+}
+
+/// Resolves Blood's home directory (`BLOOD_HOME` env override or `~/.blood`).
+#[must_use]
+pub fn resolve_blood_home() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("BLOOD_HOME") {
+        let p = PathBuf::from(override_dir);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    crate::skill_cmd::resolve_home_dir().join(".blood")
+}
+
+/// Parses a comma-separated agent filter list.
+pub fn parse_agent_list(raw: &str) -> Result<Vec<HookAgent>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let agent = HookAgent::parse(trimmed)?;
+        if !out.contains(&agent) {
+            out.push(agent);
+        }
+    }
+    if out.is_empty() {
+        bail!("--agents list cannot be empty");
+    }
+    Ok(out)
+}
+
+/// Installs or uninstalls Blood hooks for configured AI agents (and optionally MCP client configs).
+pub fn execute_install_hooks(
+    home_dir: &Path,
+    opts: &InstallHooksOptions,
+) -> Result<InstallHooksOutput> {
+    let mut targets = Vec::new();
+    let mut warnings = Vec::new();
+
+    let agents: Vec<HookAgent> = match &opts.agents {
+        Some(list) => list.clone(),
+        None if opts.only_detected => HookAgent::ALL
+            .iter()
+            .copied()
+            .filter(|a| home_dir.join(a.detect_dir_rel()).is_dir())
+            .collect(),
+        None => HookAgent::ALL.to_vec(),
+    };
+
+    for agent in agents {
+        let path = home_dir.join(agent.config_path_rel());
+        match apply_agent_hook_file(agent, &path, opts.dry_run, opts.uninstall) {
+            Ok(res) => targets.push(res),
+            Err(err) => warnings.push(format!("{}: {err}", agent.slug())),
+        }
+    }
+
+    if opts.mcp {
+        let mcp_files: [(&str, PathBuf); 2] = [
+            ("mcp:claude", home_dir.join(".claude.json")),
+            ("mcp:cursor", home_dir.join(".cursor").join("mcp.json")),
+        ];
+        for (label, path) in mcp_files {
+            if opts.only_detected {
+                let parent_exists = path.parent().is_some_and(|p| p == home_dir || p.is_dir());
+                let is_claude_detected =
+                    label == "mcp:claude" && (home_dir.join(".claude").is_dir() || path.exists());
+                let is_cursor_detected =
+                    label == "mcp:cursor" && (home_dir.join(".cursor").is_dir() || path.exists());
+                if !parent_exists || (!is_claude_detected && !is_cursor_detected) {
+                    continue;
+                }
+            }
+            match apply_mcp_client_file(label, &path, opts.dry_run, opts.uninstall) {
+                Ok(res) => targets.push(res),
+                Err(err) => warnings.push(format!("{label}: {err}")),
+            }
+        }
+    }
+
+    Ok(InstallHooksOutput {
+        action: if opts.uninstall {
+            "uninstall"
+        } else {
+            "install"
+        },
+        dry_run: opts.dry_run,
+        targets,
+        warnings,
+    })
+}
+
+fn hook_command_for(agent: HookAgent) -> String {
+    format!("blood hook-event {}", agent.slug())
+}
+
+fn build_hook_entry(agent: HookAgent) -> Value {
+    let cmd = hook_command_for(agent);
+    match agent {
+        HookAgent::Claude | HookAgent::Codex | HookAgent::Gemini => json!({
+            "matcher": "*",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd
+                }
+            ]
+        }),
+        HookAgent::Cursor | HookAgent::OpenCode | HookAgent::Windsurf | HookAgent::Copilot => {
+            json!({
+                "type": "command",
+                "command": cmd
+            })
+        }
+    }
+}
+
+fn is_blood_hook_entry(val: &Value) -> bool {
+    if let Some(cmd) = val.get("command").and_then(Value::as_str) {
+        if cmd.contains("blood hook-event") {
+            return true;
+        }
+    }
+    if let Some(arr) = val.get("hooks").and_then(Value::as_array) {
+        if arr.iter().any(|inner| {
+            inner
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("blood hook-event"))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_agent_hook_file(
+    agent: HookAgent,
+    path: &Path,
+    dry_run: bool,
+    uninstall: bool,
+) -> Result<HookTargetResult> {
+    let existed = path.exists();
+    if uninstall && !existed {
+        return Ok(HookTargetResult {
+            target: agent.slug().to_owned(),
+            path: path.display().to_string(),
+            status: "not_found".to_owned(),
+            backup_path: None,
+            preview: None,
+        });
+    }
+
+    let original_str = if existed {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
+    } else {
+        "{}\n".to_owned()
+    };
+
+    let mut root_val: Value = if original_str.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&original_str)
+            .with_context(|| format!("failed to parse JSON in {}", path.display()))?
+    };
+
+    let Some(root_obj) = root_val.as_object_mut() else {
+        bail!("{} must contain a top-level JSON object", path.display());
+    };
+
+    let mut changed = false;
+
+    if uninstall {
+        if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) {
+            let mut empty_keys = Vec::new();
+            for (k, v) in hooks_obj.iter_mut() {
+                if let Some(arr) = v.as_array_mut() {
+                    let before = arr.len();
+                    arr.retain(|item| !is_blood_hook_entry(item));
+                    if arr.len() != before {
+                        changed = true;
+                    }
+                    if arr.is_empty() {
+                        empty_keys.push(k.clone());
+                    }
+                }
+            }
+            for k in empty_keys {
+                hooks_obj.remove(&k);
+            }
+            if hooks_obj.is_empty() {
+                root_obj.remove("hooks");
+            }
+        }
+    } else {
+        let hooks_val = root_obj
+            .entry("hooks".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(hooks_obj) = hooks_val.as_object_mut() else {
+            bail!("'hooks' field in {} is not a JSON object", path.display());
+        };
+        let entry = build_hook_entry(agent);
+        for &event_name in agent.hook_events() {
+            let arr_val = hooks_obj
+                .entry(event_name.to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let Some(arr) = arr_val.as_array_mut() else {
+                bail!(
+                    "'hooks.{event_name}' in {} is not a JSON array",
+                    path.display()
+                );
+            };
+            if !arr.iter().any(is_blood_hook_entry) {
+                arr.push(entry.clone());
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(HookTargetResult {
+            target: agent.slug().to_owned(),
+            path: path.display().to_string(),
+            status: "unchanged".to_owned(),
+            backup_path: None,
+            preview: None,
+        });
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&root_val)?;
+    rendered.push('\n');
+
+    if dry_run {
+        return Ok(HookTargetResult {
+            target: agent.slug().to_owned(),
+            path: path.display().to_string(),
+            status: if uninstall {
+                "would_uninstall".to_owned()
+            } else {
+                "would_install".to_owned()
+            },
+            backup_path: None,
+            preview: Some(unified_preview(path, &original_str, &rendered)),
+        });
+    }
+
+    let backup_path = atomic_write_with_backup(path, &original_str, existed, &rendered)?;
+
+    Ok(HookTargetResult {
+        target: agent.slug().to_owned(),
+        path: path.display().to_string(),
+        status: if uninstall {
+            "uninstalled".to_owned()
+        } else {
+            "installed".to_owned()
+        },
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        preview: None,
+    })
+}
+
+fn apply_mcp_client_file(
+    label: &str,
+    path: &Path,
+    dry_run: bool,
+    uninstall: bool,
+) -> Result<HookTargetResult> {
+    let existed = path.exists();
+    if uninstall && !existed {
+        return Ok(HookTargetResult {
+            target: label.to_owned(),
+            path: path.display().to_string(),
+            status: "not_found".to_owned(),
+            backup_path: None,
+            preview: None,
+        });
+    }
+
+    let original_str = if existed {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
+    } else {
+        "{}\n".to_owned()
+    };
+
+    let mut root_val: Value = if original_str.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&original_str)
+            .with_context(|| format!("failed to parse JSON in {}", path.display()))?
+    };
+
+    let Some(root_obj) = root_val.as_object_mut() else {
+        bail!("{} must contain a top-level JSON object", path.display());
+    };
+
+    let mut changed = false;
+
+    if uninstall {
+        if let Some(servers) = root_obj
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+        {
+            if servers.remove("blood").is_some() {
+                changed = true;
+            }
+        }
+    } else {
+        let servers_val = root_obj
+            .entry("mcpServers".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(servers) = servers_val.as_object_mut() else {
+            bail!("'mcpServers' in {} is not a JSON object", path.display());
+        };
+        let desired = json!({
+            "command": "blood",
+            "args": ["mcp-server"]
+        });
+        if servers.get("blood") != Some(&desired) {
+            servers.insert("blood".to_owned(), desired);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(HookTargetResult {
+            target: label.to_owned(),
+            path: path.display().to_string(),
+            status: "unchanged".to_owned(),
+            backup_path: None,
+            preview: None,
+        });
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&root_val)?;
+    rendered.push('\n');
+
+    if dry_run {
+        return Ok(HookTargetResult {
+            target: label.to_owned(),
+            path: path.display().to_string(),
+            status: if uninstall {
+                "would_uninstall".to_owned()
+            } else {
+                "would_install".to_owned()
+            },
+            backup_path: None,
+            preview: Some(unified_preview(path, &original_str, &rendered)),
+        });
+    }
+
+    let backup_path = atomic_write_with_backup(path, &original_str, existed, &rendered)?;
+
+    Ok(HookTargetResult {
+        target: label.to_owned(),
+        path: path.display().to_string(),
+        status: if uninstall {
+            "uninstalled".to_owned()
+        } else {
+            "installed".to_owned()
+        },
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        preview: None,
+    })
+}
+
+/// Atomically writes `new_content` to `path` via a temp file in the same directory + `fs::rename`,
+/// creating `<path>.bak` on first edit of an existing file.
+pub fn atomic_write_with_backup(
+    path: &Path,
+    original_content: &str,
+    existed: bool,
+    new_content: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+
+    let mut created_backup = None;
+    if existed {
+        let bak_path = PathBuf::from(format!("{}.bak", path.display()));
+        if !bak_path.exists() {
+            fs::write(&bak_path, original_content)
+                .with_context(|| format!("failed to write backup {}", bak_path.display()))?;
+            created_backup = Some(bak_path);
+        }
+    }
+
+    let parent = path
+        .parent()
+        .context("target config path has no parent directory")?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = parent.join(format!(".{file_name}.blood-tmp-{}", std::process::id()));
+    fs::write(&tmp_path, new_content)
+        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to atomically replace {}", path.display()))?;
+
+    Ok(created_backup)
+}
+
+fn unified_preview(path: &Path, before: &str, after: &str) -> String {
+    let mut out = format!("--- {}\n+++ {}\n", path.display(), path.display());
+    for line in before.lines() {
+        out.push_str(&format!("-{line}\n"));
+    }
+    for line in after.lines() {
+        out.push_str(&format!("+{line}\n"));
+    }
+    out
+}
+
+/// Processes a `blood hook-event <agent>` JSON payload from stdin.
+///
+/// Guarantees:
+/// - Honors `BLOOD_BYPASS=1` (immediate exit `0`, 0 bytes output)
+/// - Fast path (<10ms, zero network calls)
+/// - Pre-tool shell commands run through `blood-exec` AST policy guard
+/// - Post-tool / stop events record a CAS checkpoint if inside an initialized `.blood/` workspace
+/// - Fail-open: on ANY internal/IO/JSON/SQLite error, logs a single timestamped line to
+///   `<blood_home>/hook-errors.log` and returns `Ok(0)` (0 bytes stdout).
+pub fn execute_hook_event(agent_raw: &str, workspace_hint: &Path) -> i32 {
+    if std::env::var("BLOOD_BYPASS").is_ok_and(|v| v.trim() == "1") {
+        return 0;
+    }
+
+    let mut input = String::new();
+    if let Err(err) = io::stdin().read_to_string(&mut input) {
+        log_hook_error(agent_raw, &format!("stdin read error: {err}"));
+        return 0;
+    }
+
+    match process_hook_event_payload(agent_raw, &input, workspace_hint) {
+        Ok(Some(deny_json)) => {
+            let _ = writeln!(io::stdout(), "{deny_json}");
+            0
+        }
+        Ok(None) => 0,
+        Err(err) => {
+            log_hook_error(agent_raw, &err.to_string());
+            let fail_open = crate::config::load_blood_toml(workspace_hint)
+                .ok()
+                .flatten()
+                .and_then(|t| t.ui.fail_open_hooks)
+                .unwrap_or(true);
+            if fail_open { 0 } else { 1 }
+        }
+    }
+}
+
+/// Pure testable core of `blood hook-event <agent>`.
+///
+/// Returns `Ok(Some(json_str))` when a destructive command is denied by the AST policy guard,
+/// `Ok(None)` on allow/checkpoint (quiet-on-success), or `Err(...)` on internal/parse errors
+/// (which the outer fail-open wrapper logs to `hook-errors.log` and exits `0`).
+pub fn process_hook_event_payload(
+    agent_raw: &str,
+    raw_json: &str,
+    workspace_hint: &Path,
+) -> Result<Option<String>> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let payload: Value = serde_json::from_str(trimmed).context("invalid hook event JSON")?;
+    let event_name = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("event"))
+        .or_else(|| payload.get("hookEvent"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let cwd = payload
+        .get("cwd")
+        .or_else(|| payload.get("workspace"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_hint.to_path_buf());
+
+    let is_pre_event = is_pre_tool_event(event_name)
+        || (event_name.is_empty() && extract_shell_command(&payload).is_some());
+
+    if is_pre_event {
+        if let Some(cmd) = extract_shell_command(&payload) {
+            let guard = CommandPolicyGuard::new(&cwd, PolicyConfig::default());
+            if let PolicyDecision::Deny { rule, reason, .. } = guard.evaluate(&cmd)? {
+                let deny_payload = json!({
+                    "decision": "block",
+                    "continue": false,
+                    "reason": format!("Blood AST policy guard blocked command ({rule}): {reason}"),
+                    "rule": rule,
+                    "hookSpecificOutput": {
+                        "hookEventName": if event_name.is_empty() { "PreToolUse" } else { event_name },
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": format!("Blood AST policy guard blocked command ({rule}): {reason}")
+                    }
+                });
+                return Ok(Some(serde_json::to_string(&deny_payload)?));
+            }
+        }
+        return Ok(None);
+    }
+
+    if is_post_or_stop_event(event_name) {
+        if let Some(blood_root) = find_blood_root(&cwd) {
+            let mut store = BloodStore::open(&blood_root)?;
+            let summary = format!("Hook checkpoint ({agent_raw}:{event_name})");
+            let _ = store.snapshot_working_tree(&summary, StepKind::Checkpoint, None)?;
+        }
+    }
+
+    Ok(None)
+}
+
+fn is_pre_tool_event(event_name: &str) -> bool {
+    let lower = event_name.to_ascii_lowercase();
+    lower.contains("pretool")
+        || lower.contains("before")
+        || lower.contains("pre_run")
+        || lower.contains("pre_command")
+}
+
+fn is_post_or_stop_event(event_name: &str) -> bool {
+    let lower = event_name.to_ascii_lowercase();
+    lower.contains("post")
+        || lower.contains("after")
+        || lower.contains("stop")
+        || lower.contains("sessionend")
+        || lower.contains("session_end")
+}
+
+fn extract_shell_command(payload: &Value) -> Option<String> {
+    if let Some(cmd) = payload.get("command").and_then(Value::as_str) {
+        if !cmd.trim().is_empty() {
+            return Some(cmd.to_owned());
+        }
+    }
+    for container in ["tool_input", "input", "arguments", "args", "toolInput"] {
+        if let Some(cmd) = payload
+            .get(container)
+            .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
+            .and_then(Value::as_str)
+        {
+            if !cmd.trim().is_empty() {
+                return Some(cmd.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_blood_root(start: &Path) -> Option<PathBuf> {
+    for ancestor in start.ancestors() {
+        if ancestor.join(".blood").join("blood.db").is_file() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn log_hook_error(agent: &str, message: &str) {
+    let blood_home = resolve_blood_home();
+    let _ = fs::create_dir_all(&blood_home);
+    let log_path = blood_home.join("hook-errors.log");
+    let sanitized = message.replace(['\r', '\n'], " ");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(file, "[{}] agent={} error={}", now_ms(), agent, sanitized);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn install_hooks_preserves_existing_creates_bak_and_is_idempotent() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir)?;
+        let settings = claude_dir.join("settings.json");
+        fs::write(
+            &settings,
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo existing-user-hook" }] }
+    ]
+  }
+}
+"#,
+        )?;
+
+        let opts = InstallHooksOptions {
+            dry_run: false,
+            uninstall: false,
+            mcp: true,
+            agents: Some(vec![HookAgent::Claude, HookAgent::Cursor]),
+            only_detected: false,
+        };
+        let out1 = execute_install_hooks(home, &opts)?;
+        assert!(out1.warnings.is_empty());
+        assert!(home.join(".claude/settings.json.bak").is_file());
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
+        let pre = parsed["hooks"]["PreToolUse"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing PreToolUse"))?;
+        assert_eq!(pre.len(), 2);
+        assert!(
+            pre.iter()
+                .any(|v| v.to_string().contains("existing-user-hook"))
+        );
+        assert!(pre.iter().any(is_blood_hook_entry));
+
+        // Second run is idempotent
+        let out2 = execute_install_hooks(home, &opts)?;
+        assert!(out2.targets.iter().all(|t| t.status == "unchanged"));
+
+        // Uninstall preserves existing user hook
+        let uninst_opts = InstallHooksOptions {
+            uninstall: true,
+            ..opts
+        };
+        let _ = execute_install_hooks(home, &uninst_opts)?;
+        let after_uninst: Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
+        let pre_after = after_uninst["hooks"]["PreToolUse"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing PreToolUse after uninstall"))?;
+        assert_eq!(pre_after.len(), 1);
+        assert!(pre_after[0].to_string().contains("existing-user-hook"));
+        Ok(())
+    }
+
+    #[test]
+    fn hook_event_blocks_destructive_command_and_allows_safe() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let deny = process_hook_event_payload(
+            "claude",
+            r#"{"hook_event_name":"PreToolUse","tool_input":{"command":"rm -rf /"}}"#,
+            tmp.path(),
+        )?;
+        let deny_str = deny.ok_or_else(|| anyhow::anyhow!("expected deny response"))?;
+        let deny_val: Value = serde_json::from_str(&deny_str)?;
+        assert_eq!(deny_val["decision"], "block");
+
+        let allow = process_hook_event_payload(
+            "claude",
+            r#"{"hook_event_name":"PreToolUse","tool_input":{"command":"echo hello"}}"#,
+            tmp.path(),
+        )?;
+        assert!(allow.is_none());
+        Ok(())
+    }
+}

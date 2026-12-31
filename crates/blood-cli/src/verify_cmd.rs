@@ -150,10 +150,11 @@ pub fn emit_verify_output(rendered: &str, output_path: Option<&Path>) -> Result<
         fs::write(path, rendered)
             .with_context(|| format!("failed to write output to {}", path.display()))?;
     } else {
-        print!("{rendered}");
-        if !rendered.ends_with('\n') {
-            println!();
+        let mut text = rendered.to_owned();
+        if !text.ends_with('\n') {
+            text.push('\n');
         }
+        crate::output::write_stdout_checked(&text)?;
     }
     Ok(())
 }
