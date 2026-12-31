@@ -25,6 +25,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Community Health & OSS Docs**:
   - Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `llms.txt`, `AGENTS.md`, `CLAUDE.md`, GitHub issue/PR templates, `dependabot.yml`, and rewritten `README.md`.
 
+## [0.2.1] - 2026-12-31
+
+### Security
+- Exec guard: block `rm -rf .git`/`.blood`, recursive `chmod` lockouts (incl. owner read/execute removal and paths outside the workspace), forced `git clean`, destructive git ops (`branch -D`, `push --mirror`, `reset --merge`, `checkout -- .`, `restore .`, `stash clear`/`drop`), redirects into `.git`/`.blood`, pipe-to-runtime (`curl`/`wget` piped into `python`/`node`/etc.) and process substitution into shells; `busybox` unwrapping, `virtual_cwd` tainting on leaving the workspace, and `rm -rf` of the workspace root itself.
+- Proof bundles: unconditional signature-schema validation in `blood verify --proof`; keyed BLAKE3 signatures are verified by default when a local key exists, `--no-verify-signature` warns when skipped/unavailable/unsigned, and `--verify-signature` remains fail-closed.
+- Verifier recall under `--strict`: Python swallowed exceptions and always-equal mocks, TS/JS empty catch blocks and always-equal mocks, Rust/Go swallowed-error, early-return, stub and tautology patterns, CI test-step deletion, and linter/test suppressions, with safe-code false-positive regressions.
+
+### Fixed
+- Shim forwarding: `blood run -- <cmd>` now passes `--` so shimmed commands receive their own flags (e.g. `bash -c`) untouched.
+- Isolation: non-TTY `blood run` auto-switches to Piped mode so Linux seccomp is enforced; `--pty` opts back in and PTY mode without seccomp is explicitly reported as degraded.
+- Store/CLI edges: `blood gc --prune-corrupt`, `blood doctor --fix` gains `--repair` quarantine for corrupt orphan blobs, breaker `--max-repeats N` off-by-one fixed, positional proof file in `blood verify <PROOF_FILE>`, and 1-based step refs (`2` / `#2`) in `show`/`rewind`.
+
+### Changed
+- Packaging: Linux release builds move to ubuntu-22.04 (glibc 2.35; drops the GLIBC_2.39 requirement) and `LICENSE` is the exact SPDX Apache-2.0 text.
+- Dependencies: toml 1.2, webpki-roots 1.0, brotli-decompressor 6, crossterm 0.29, getrandom 0.4 (migrated to `getrandom::fill` in `blood-core`); GitHub Actions updated (checkout v7, upload-artifact v7, download-artifact v8, github-script v9, rust-toolchain pin).
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
