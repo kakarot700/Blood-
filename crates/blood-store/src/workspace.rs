@@ -236,6 +236,19 @@ impl BloodStore {
         &self.config
     }
 
+    /// Applies an updated runtime [`BloodConfig`] (e.g. merged from `.blood.toml`) to this
+    /// open store handle, refreshing CAS compression and max-blob settings.
+    pub fn apply_config(&mut self, config: BloodConfig) {
+        let objects_dir = self.root.join(BLOOD_DIR).join(OBJECTS_DIR);
+        self.cas = CasStore::new(
+            objects_dir,
+            config.compression_level,
+            config.compression_threshold_bytes,
+        )
+        .with_max_blob_bytes(config.max_blob_bytes as u64);
+        self.config = config;
+    }
+
     /// Returns the active session (most recently updated).
     pub fn active_session(&self) -> Result<Session> {
         self.conn

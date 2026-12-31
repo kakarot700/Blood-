@@ -1,24 +1,26 @@
 //! Entrypoint for the `blood` CLI binary.
 
 mod cli;
+mod config;
 mod exec_cmd;
+mod mcp_cmd;
 mod output;
 mod verify_cmd;
 
 use anyhow::Result;
 use blood_core::{BloodError, ExitCode, FileChange, Step, StepId, StepKind};
-use blood_exec::{ExecError, probe_capabilities};
-use blood_store::{BloodStore, DoctorCheck, RewindMode};
-use clap::Parser;
-use cli::{Cli, Command};
+use blood_exec::{ExecError, IsolationTier, probe_capabilities};
+use blood_store::{BloodStore, DoctorCheck, DoctorReport, RewindMode};
+use clap::{Parser, error::ErrorKind};
+use cli::{Cli, Command, McpCommand};
+use config::{ensure_gitignore_has_blood, write_default_blood_toml_if_missing};
 use exec_cmd::{ReplayOptions, RunOptions};
+use mcp_cmd::{McpHttpOptions, McpStdioOptions};
 use output::DoctorOutput;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process;
-
-const EXIT_POLICY_DENIED: i32 = 3;
-const EXIT_CIRCUIT_BREAKER: i32 = 4;
+use verify_cmd::ExportSummaryOutput;
 
 #[derive(Serialize)]
 struct CheckpointOutput {
@@ -45,7 +47,38 @@ struct ErrorOutput {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let raw_json_flag = std::env::args_os().any(|a| a == "--json");
+
+    let cli = match Cli::try_parse() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                process::exit(ExitCode::OK);
+            }
+            if raw_json_flag {
+                let payload = ErrorOutput {
+                    error: err.to_string().trim().to_owned(),
+                    exit_code: ExitCode::USAGE,
+                    code_kind: Some("usage_error"),
+                    rule: None,
+                    conflicting_paths: None,
+                };
+                if let Ok(serialized) = serde_json::to_string_pretty(&payload) {
+                    eprintln!("{serialized}");
+                } else {
+                    let _ = err.print();
+                }
+            } else {
+                let _ = err.print();
+            }
+            process::exit(ExitCode::USAGE);
+        }
+    };
+
     let json = cli.json;
 
     match run(cli) {
@@ -89,14 +122,14 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
         return match exec_err {
             ExecError::PolicyDenied { rule, .. } => ErrorOutput {
                 error: err.to_string(),
-                exit_code: EXIT_POLICY_DENIED,
+                exit_code: ExitCode::POLICY_DENIED,
                 code_kind: Some("policy_denied"),
                 rule: Some(rule.clone()),
                 conflicting_paths: None,
             },
             ExecError::CircuitBreakerTripped { .. } => ErrorOutput {
                 error: err.to_string(),
-                exit_code: EXIT_CIRCUIT_BREAKER,
+                exit_code: ExitCode::CIRCUIT_BREAKER,
                 code_kind: Some("circuit_breaker_tripped"),
                 rule: None,
                 conflicting_paths: None,
@@ -133,6 +166,11 @@ fn run(cli: Cli) -> Result<i32> {
 
     match cli.command {
         Command::Init { name } => {
+            // Prepare `.blood.toml` and `.gitignore` before initial snapshot so working tree starts clean.
+            if !root.join(".blood").join("blood.db").exists() {
+                let _ = write_default_blood_toml_if_missing(&root)?;
+                let _ = ensure_gitignore_has_blood(&root)?;
+            }
             let store = BloodStore::init(&root, name.as_deref())?;
             let status = store.status()?;
             output::emit(json, &status, output::format_init)?;
@@ -140,6 +178,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Run {
             secrets,
+            secret_envs,
             vcr_record,
             max_steps,
             max_cost,
@@ -152,6 +191,7 @@ fn run(cli: Cli) -> Result<i32> {
                 &root,
                 RunOptions {
                     secrets,
+                    secret_envs,
                     vcr_record,
                     max_steps,
                     max_cost,
@@ -184,8 +224,50 @@ fn run(cli: Cli) -> Result<i32> {
             output::emit(json, &res, output::format_replay)?;
             Ok(code)
         }
+        Command::Mcp { action } => match action {
+            McpCommand::Stdio {
+                vcr_record,
+                vcr_replay,
+                secrets,
+                secret_envs,
+                command,
+            } => mcp_cmd::execute_mcp_stdio(
+                &root,
+                McpStdioOptions {
+                    vcr_record,
+                    vcr_replay,
+                    secrets,
+                    secret_envs,
+                    command,
+                },
+            ),
+            McpCommand::Http {
+                upstream,
+                listen,
+                vcr_record,
+                vcr_replay,
+                secrets,
+                secret_envs,
+            } => {
+                let summary = mcp_cmd::execute_mcp_http(
+                    &root,
+                    McpHttpOptions {
+                        upstream,
+                        listen,
+                        vcr_record,
+                        vcr_replay,
+                        secrets,
+                        secret_envs,
+                    },
+                    json,
+                )?;
+                output::emit(json, &summary, output::format_mcp_http)?;
+                Ok(ExitCode::OK)
+            }
+        },
         Command::Checkpoint { message } => {
             let mut store = BloodStore::open(&root)?;
+            let _ = config::load_and_apply_config(&root, &mut store)?;
             let (step, changes) =
                 store.snapshot_working_tree(&message, StepKind::Checkpoint, None)?;
             let payload = CheckpointOutput { step, changes };
@@ -208,7 +290,8 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(ExitCode::OK)
         }
         Command::Status => {
-            let store = BloodStore::open(&root)?;
+            let mut store = BloodStore::open(&root)?;
+            let _ = config::load_and_apply_config(&root, &mut store)?;
             let status = store.status()?;
             output::emit(json, &status, output::format_status)?;
             Ok(ExitCode::OK)
@@ -253,7 +336,22 @@ fn run(cli: Cli) -> Result<i32> {
             output::emit(json, &lines, |l| output::format_blame(l))?;
             Ok(ExitCode::OK)
         }
-        Command::Verify { base, head, strict } => {
+        Command::Verify {
+            base,
+            head,
+            strict,
+            proof,
+        } => {
+            if let Some(proof_path) = proof {
+                let res = verify_cmd::execute_verify_proof(&proof_path)?;
+                let code = if res.valid {
+                    ExitCode::OK
+                } else {
+                    ExitCode::ERROR
+                };
+                output::emit(json, &res, output::format_verify_proof)?;
+                return Ok(code);
+            }
             let res = verify_cmd::execute_verify(&root, base, head, strict)?;
             let code = if res.report.passed {
                 ExitCode::OK
@@ -271,7 +369,7 @@ fn run(cli: Cli) -> Result<i32> {
             strict,
             save_artifact,
         } => {
-            let rendered = verify_cmd::execute_export(
+            let outcome = verify_cmd::execute_export(
                 &root,
                 verify_cmd::ExportOptions {
                     base,
@@ -283,11 +381,26 @@ fn run(cli: Cli) -> Result<i32> {
                     force_json: json,
                 },
             )?;
-            print!("{rendered}");
-            if !rendered.ends_with('\n') {
-                println!();
+            if let Some(ref path) = outcome.output_path
+                && json
+            {
+                let summary = ExportSummaryOutput {
+                    output_path: path.display().to_string(),
+                    attestation_hash: outcome.attestation_hash,
+                    passed: outcome.passed,
+                };
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print!("{}", outcome.rendered);
+                if !outcome.rendered.ends_with('\n') {
+                    println!();
+                }
             }
-            Ok(ExitCode::OK)
+            if strict && !outcome.passed {
+                Ok(ExitCode::ERROR)
+            } else {
+                Ok(ExitCode::OK)
+            }
         }
         Command::Gc { dry_run } => {
             let store = BloodStore::open(&root)?;
@@ -296,15 +409,42 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(ExitCode::OK)
         }
         Command::Doctor => {
-            let store = BloodStore::open(&root)?;
-            let mut report = store.doctor()?;
+            let (workspace_initialized, mut report) = match BloodStore::open(&root) {
+                Ok(store) => (true, store.doctor()?),
+                Err(BloodError::NotInitialized(_)) => (
+                    false,
+                    DoctorReport {
+                        healthy: true,
+                        checks: vec![DoctorCheck {
+                            name: "workspace_status".to_owned(),
+                            passed: true,
+                            details: format!(
+                                "uninitialized at {} (run `blood init` to create .blood/)",
+                                root.display()
+                            ),
+                        }],
+                    },
+                ),
+                Err(err) => return Err(err.into()),
+            };
+
             let isolation = probe_capabilities();
+            let probed_tier = isolation.recommended_tier;
+            let enforced_tier_piped = if cfg!(target_os = "linux")
+                && isolation.seccomp_available
+                && isolation.seccomp_bpf_compiled
+            {
+                IsolationTier::SeccompOnly
+            } else {
+                IsolationTier::ProcessGroupOnly
+            };
+            let enforced_tier_pty = IsolationTier::ProcessGroupOnly;
+
             report.checks.push(DoctorCheck {
                 name: "isolation_tier".to_owned(),
                 passed: true,
                 details: format!(
-                    "tier={}, seccomp={}, bpf={}, userns={}, mountns={}, pdeathsig={}",
-                    isolation.recommended_tier,
+                    "probed={probed_tier}, enforced_piped={enforced_tier_piped}, enforced_pty={enforced_tier_pty}, seccomp={}, bpf={}, userns={}, mountns={}, pdeathsig={}",
                     isolation.seccomp_available,
                     isolation.seccomp_bpf_compiled,
                     isolation.user_namespaces_available,
@@ -313,9 +453,12 @@ fn run(cli: Cli) -> Result<i32> {
                 ),
             });
             report.checks.push(DoctorCheck {
-                name: "mcp_protocol".to_owned(),
+                name: "mcp_cli".to_owned(),
                 passed: true,
-                details: format!("jsonrpc={}", blood_mcp::JSONRPC_VERSION),
+                details: format!(
+                    "blood mcp stdio|http available (jsonrpc={})",
+                    blood_mcp::JSONRPC_VERSION
+                ),
             });
             let code = if report.healthy {
                 ExitCode::OK
@@ -324,7 +467,12 @@ fn run(cli: Cli) -> Result<i32> {
             };
             let payload = DoctorOutput {
                 report,
+                workspace_initialized,
+                probed_tier,
+                enforced_tier_piped,
+                enforced_tier_pty,
                 isolation,
+                mcp_cli_available: true,
                 mcp_jsonrpc_version: blood_mcp::JSONRPC_VERSION,
             };
             output::emit(json, &payload, output::format_doctor)?;

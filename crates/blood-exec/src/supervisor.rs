@@ -198,9 +198,35 @@ impl CommandSupervisor {
 
         // 1. Policy pre-check before spawn (both shell commands and direct argv).
         if let Some(guard) = &self.policy_guard {
-            match &request.args {
-                None => guard.evaluate(&request.command)?.into_result()?,
-                Some(args) => guard.evaluate_argv(&request.command, args)?.into_result()?,
+            let decision = match &request.args {
+                None => guard.evaluate(&request.command)?,
+                Some(args) => guard.evaluate_argv(&request.command, args)?,
+            };
+            if let Err(err) = decision.into_result() {
+                if let (
+                    Some(s),
+                    ExecError::PolicyDenied {
+                        rule,
+                        command,
+                        reason,
+                    },
+                ) = (store, &err)
+                {
+                    let meta = serde_json::json!({
+                        "policy_denied": true,
+                        "rule": rule,
+                        "command": command,
+                        "reason": reason,
+                    })
+                    .to_string();
+                    let _ = s.record_step(
+                        StepKind::PolicyDenial,
+                        &format!("DENIED [{rule}]: {command}"),
+                        None,
+                        Some(&meta),
+                    );
+                }
+                return Err(err);
             }
         }
 

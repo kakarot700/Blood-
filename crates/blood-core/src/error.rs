@@ -14,6 +14,10 @@ impl ExitCode {
     pub const ERROR: i32 = 1;
     /// Invalid CLI usage or arguments.
     pub const USAGE: i32 = 2;
+    /// Command or tool call blocked by safety policy.
+    pub const POLICY_DENIED: i32 = 3;
+    /// Execution halted by a safety circuit breaker (steps, cost, repeats, or wall time).
+    pub const CIRCUIT_BREAKER: i32 = 4;
     /// Rewind refused due to uncommitted working-tree conflicts.
     pub const REWIND_CONFLICT: i32 = 5;
 }
@@ -112,6 +116,8 @@ mod tests {
         assert_eq!(ExitCode::OK, 0);
         assert_eq!(ExitCode::ERROR, 1);
         assert_eq!(ExitCode::USAGE, 2);
+        assert_eq!(ExitCode::POLICY_DENIED, 3);
+        assert_eq!(ExitCode::CIRCUIT_BREAKER, 4);
         assert_eq!(ExitCode::REWIND_CONFLICT, 5);
 
         let err = BloodError::RewindConflict {

@@ -1,10 +1,11 @@
 //! Human-readable and structured `--json` output renderers for `blood`.
 
 use crate::exec_cmd::{ReplayOutput, RunOutput};
-use crate::verify_cmd::VerifyOutput;
+use crate::mcp_cmd::McpHttpSummary;
+use crate::verify_cmd::{ProofVerifyOutput, VerifyOutput};
 use anyhow::Result;
 use blood_core::{Branch, FileChange, LineProvenance, Step};
-use blood_exec::IsolationCapabilities;
+use blood_exec::{IsolationCapabilities, IsolationTier};
 use blood_store::{DoctorReport, GcReport, RewindResult, StepDetails, WorkspaceStatus};
 use serde::Serialize;
 
@@ -13,7 +14,12 @@ use serde::Serialize;
 pub struct DoctorOutput {
     #[serde(flatten)]
     pub report: DoctorReport,
+    pub workspace_initialized: bool,
+    pub probed_tier: IsolationTier,
+    pub enforced_tier_piped: IsolationTier,
+    pub enforced_tier_pty: IsolationTier,
     pub isolation: IsolationCapabilities,
+    pub mcp_cli_available: bool,
     pub mcp_jsonrpc_version: &'static str,
 }
 
@@ -263,6 +269,37 @@ pub fn format_gc(report: &GcReport) -> String {
     )
 }
 
+/// Renders `blood verify --proof <PATH>` output.
+#[must_use]
+pub fn format_verify_proof(res: &ProofVerifyOutput) -> String {
+    if res.valid {
+        format!(
+            "Proof VALID ({}, schema={}, report_passed={}, attestation={})\n",
+            res.proof_path,
+            res.schema_version.as_deref().unwrap_or("unknown"),
+            res.report_passed
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            res.attestation_hash.as_deref().unwrap_or("none"),
+        )
+    } else {
+        format!(
+            "Proof INVALID ({}): {}\n",
+            res.proof_path,
+            res.reason.as_deref().unwrap_or("verification failed"),
+        )
+    }
+}
+
+/// Renders `blood mcp http` summary output.
+#[must_use]
+pub fn format_mcp_http(res: &McpHttpSummary) -> String {
+    format!(
+        "MCP HTTP proxy stopped (endpoint={}, vcr_mode={:?}, recorded_exchanges={})\n",
+        res.endpoint_url, res.vcr_mode, res.recorded_exchanges
+    )
+}
+
 /// Renders `blood doctor` output including Linux isolation tier diagnostics.
 #[must_use]
 pub fn format_doctor(doc: &DoctorOutput) -> String {
@@ -272,8 +309,10 @@ pub fn format_doctor(doc: &DoctorOutput) -> String {
         out.push_str(&format!("[{status}] {:22} {}\n", check.name, check.details));
     }
     out.push_str(&format!(
-        "Isolation: {} (os={}, arch={}, seccomp={}, bpf={}, userns={}, mountns={}, pdeathsig={})\n",
-        doc.isolation.recommended_tier,
+        "Isolation: probed={}, enforced_piped={}, enforced_pty={} (os={}, arch={}, seccomp={}, bpf={}, userns={}, mountns={}, pdeathsig={})\n",
+        doc.probed_tier,
+        doc.enforced_tier_piped,
+        doc.enforced_tier_pty,
         doc.isolation.os,
         doc.isolation.arch,
         doc.isolation.seccomp_available,

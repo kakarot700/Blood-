@@ -2,9 +2,13 @@
 name = "blood-proxy"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "HTTP/HTTPS MITM proxy, ephemeral ECDSA P-256 CA, zero-buffer SSE tee, Phantom Secret Vault, and hermetic VCR replay for blood"
 
 [lints]

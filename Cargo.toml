@@ -13,9 +13,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "Apache-2.0"
 authors = ["Blood Contributors"]
 repository = "https://github.com/kakarot700/Blood-"
+readme = "README.md"
+keywords = ["ai", "agent", "sandbox", "vcr", "verification"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -26,12 +30,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-blood-core = { path = "crates/blood-core" }
-blood-store = { path = "crates/blood-store" }
-blood-proxy = { path = "crates/blood-proxy" }
-blood-mcp = { path = "crates/blood-mcp" }
-blood-exec = { path = "crates/blood-exec" }
-blood-verify = { path = "crates/blood-verify" }
+blood-core = { version = "0.1.0", path = "crates/blood-core" }
+blood-store = { version = "0.1.0", path = "crates/blood-store" }
+blood-proxy = { version = "0.1.0", path = "crates/blood-proxy" }
+blood-mcp = { version = "0.1.0", path = "crates/blood-mcp" }
+blood-exec = { version = "0.1.0", path = "crates/blood-exec" }
+blood-verify = { version = "0.1.0", path = "crates/blood-verify" }
 
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 blake3 = "1.8.9"
@@ -44,6 +48,7 @@ thiserror = "2.0.27"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1.13.1", features = ["full"] }

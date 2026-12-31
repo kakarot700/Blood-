@@ -2,9 +2,14 @@
 name = "blood-store"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "SQLite WAL STRICT storage kernel, BLAKE3+zstd CAS, dirty-path snapshots, conflict-safe rewind, CoW fork, and blame for blood"
 
 [lints]
 workspace = true

@@ -1,10 +1,11 @@
-//! Verification (`blood verify`) and PR Proof Bundle export (`blood export`) command handlers.
+//! Verification (`blood verify`, `blood verify --proof`) and PR Proof Bundle export (`blood export`).
 
 use crate::cli::ExportFormat;
+use crate::config::load_and_apply_config;
 use anyhow::{Result, bail};
 use blood_core::{StepId, StepKind};
 use blood_store::BloodStore;
-use blood_verify::{Analyzer, ProofBundle, VerifyReport, resolve_step_range};
+use blood_verify::{Analyzer, PROOF_SCHEMA_VERSION, ProofBundle, VerifyReport, resolve_step_range};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,22 @@ pub struct ExportOptions {
     pub force_json: bool,
 }
 
+/// Result returned by `execute_export`.
+pub struct ExportOutcome {
+    pub rendered: String,
+    pub output_path: Option<PathBuf>,
+    pub attestation_hash: String,
+    pub passed: bool,
+}
+
+/// Compact summary emitted when `blood --json export --output <PATH>` is used.
+#[derive(Debug, Serialize)]
+pub struct ExportSummaryOutput {
+    pub output_path: String,
+    pub attestation_hash: String,
+    pub passed: bool,
+}
+
 /// Structured output emitted by `blood verify`.
 #[derive(Debug, Serialize)]
 pub struct VerifyOutput {
@@ -27,6 +44,18 @@ pub struct VerifyOutput {
     pub head_step_id: String,
     pub step_id: String,
     pub report: VerifyReport,
+}
+
+/// Structured output emitted by `blood verify --proof <PATH>`.
+#[derive(Debug, Serialize)]
+pub struct ProofVerifyOutput {
+    pub proof_path: String,
+    pub valid: bool,
+    pub schema_version: Option<String>,
+    pub attestation_hash: Option<String>,
+    pub report_passed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Executes `blood verify`, recording a `StepKind::VerifyResult` in `BloodStore`.
@@ -37,6 +66,7 @@ pub fn execute_verify(
     strict: bool,
 ) -> Result<VerifyOutput> {
     let mut store = BloodStore::open(root)?;
+    let _ = load_and_apply_config(root, &mut store)?;
     let base_id = base.map(StepId::new).transpose()?;
     let head_id = head.map(StepId::new).transpose()?;
     let (resolved_base, resolved_head) =
@@ -78,9 +108,71 @@ pub fn execute_verify(
     })
 }
 
+/// Executes `blood verify --proof <PATH>`, checking `blood.proof.v1` schema and BLAKE3 attestation.
+pub fn execute_verify_proof(proof_path: &Path) -> Result<ProofVerifyOutput> {
+    let path_str = proof_path.display().to_string();
+    let raw = match fs::read_to_string(proof_path) {
+        Ok(content) => content,
+        Err(err) => {
+            return Ok(ProofVerifyOutput {
+                proof_path: path_str,
+                valid: false,
+                schema_version: None,
+                attestation_hash: None,
+                report_passed: None,
+                reason: Some(format!("failed to read proof file: {err}")),
+            });
+        }
+    };
+
+    let bundle: ProofBundle = match serde_json::from_str(&raw) {
+        Ok(b) => b,
+        Err(err) => {
+            return Ok(ProofVerifyOutput {
+                proof_path: path_str,
+                valid: false,
+                schema_version: None,
+                attestation_hash: None,
+                report_passed: None,
+                reason: Some(format!("invalid blood.proof.v1 schema: {err}")),
+            });
+        }
+    };
+
+    if bundle.schema_version != PROOF_SCHEMA_VERSION {
+        return Ok(ProofVerifyOutput {
+            proof_path: path_str,
+            valid: false,
+            schema_version: Some(bundle.schema_version),
+            attestation_hash: Some(bundle.attestation_hash),
+            report_passed: Some(bundle.verify_report.passed),
+            reason: Some(format!(
+                "unsupported schema_version (expected '{PROOF_SCHEMA_VERSION}')"
+            )),
+        });
+    }
+
+    let attestation_ok = bundle.verify_attestation()?;
+    let reason = if attestation_ok {
+        None
+    } else {
+        Some("BLAKE3 attestation_hash mismatch (proof bundle was tampered or corrupted)".to_owned())
+    };
+
+    Ok(ProofVerifyOutput {
+        proof_path: path_str,
+        valid: attestation_ok,
+        schema_version: Some(bundle.schema_version),
+        attestation_hash: Some(bundle.attestation_hash),
+        report_passed: Some(bundle.verify_report.passed),
+        reason,
+    })
+}
+
 /// Executes `blood export`, building and verifying a `blood.proof.v1` PR Proof Bundle.
-pub fn execute_export(root: &Path, opts: ExportOptions) -> Result<String> {
+pub fn execute_export(root: &Path, opts: ExportOptions) -> Result<ExportOutcome> {
     let mut store = BloodStore::open(root)?;
+    let _ = load_and_apply_config(root, &mut store)?;
     let base_id = opts.base.map(StepId::new).transpose()?;
     let head_id = opts.head.map(StepId::new).transpose()?;
     let (resolved_base, resolved_head) =
@@ -93,6 +185,7 @@ pub fn execute_export(root: &Path, opts: ExportOptions) -> Result<String> {
         &resolved_head,
         opts.strict,
     )?;
+    let passed = report.passed;
     let bundle = ProofBundle::build(&store, resolved_base.as_ref(), &resolved_head, report)?;
 
     if !bundle.verify_attestation()? {
@@ -103,7 +196,7 @@ pub fn execute_export(root: &Path, opts: ExportOptions) -> Result<String> {
         let _ = bundle.store_as_artifact(&mut store, Some(&resolved_head))?;
     }
 
-    let effective_format = if opts.force_json {
+    let effective_format = if opts.force_json && opts.output_path.is_none() {
         ExportFormat::Json
     } else {
         opts.format
@@ -114,14 +207,19 @@ pub fn execute_export(root: &Path, opts: ExportOptions) -> Result<String> {
         ExportFormat::Markdown => bundle.to_markdown(),
     };
 
-    if let Some(path) = opts.output_path {
+    if let Some(ref path) = opts.output_path {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, &rendered)?;
+        fs::write(path, &rendered)?;
     }
 
-    Ok(rendered)
+    Ok(ExportOutcome {
+        rendered,
+        output_path: opts.output_path,
+        attestation_hash: bundle.attestation_hash,
+        passed,
+    })
 }

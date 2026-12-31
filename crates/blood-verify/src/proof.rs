@@ -370,19 +370,19 @@ fn collect_steps_in_range(
 fn extract_policy_denials(steps: &[Step]) -> Vec<PolicyDenialRecord> {
     let mut denials = Vec::new();
     for step in steps {
-        let Some(meta_raw) = &step.metadata_json else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta_raw) else {
-            continue;
-        };
-        let denied = meta
-            .get("policy_denied")
+        let meta = step
+            .metadata_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let meta_denied = meta
+            .as_ref()
+            .and_then(|m| m.get("policy_denied"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        if denied {
+        if step.kind == blood_core::StepKind::PolicyDenial || meta_denied {
             let reason = meta
-                .get("reason")
+                .as_ref()
+                .and_then(|m| m.get("reason"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("policy denied")
                 .to_owned();

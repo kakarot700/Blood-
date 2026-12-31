@@ -1,0 +1,142 @@
+name: 'Blood Verify'
+description: 'Run blood anti-reward-hacking verification and export a BLAKE3-attested blood.proof.v1 PR Proof Bundle'
+branding:
+  icon: 'shield'
+  color: 'red'
+
+inputs:
+  strict:
+    description: 'Fail verification on Medium findings in addition to High findings'
+    required: false
+    default: 'true'
+  base:
+    description: 'Optional base step ID (defaults to branch base or first step)'
+    required: false
+    default: ''
+  head:
+    description: 'Optional head step ID (defaults to branch HEAD)'
+    required: false
+    default: ''
+  proof-file:
+    description: 'Optional path to write the canonical blood.proof.v1 JSON bundle'
+    required: false
+    default: 'blood-proof.json'
+  export-markdown:
+    description: 'Optional path to also write a Markdown PR Proof Bundle summary'
+    required: false
+    default: ''
+  version:
+    description: 'Release tag of blood to install (e.g. v0.1.0, or "source" to build from workspace)'
+    required: false
+    default: 'latest'
+
+outputs:
+  passed:
+    description: 'Whether blood verification passed ("true" or "false")'
+    value: ${{ steps.verify.outputs.passed }}
+  attestation-hash:
+    description: '64-character BLAKE3 attestation digest of the exported proof bundle'
+    value: ${{ steps.verify.outputs.attestation-hash }}
+  proof-path:
+    description: 'Path to the exported blood.proof.v1 JSON file'
+    value: ${{ steps.verify.outputs.proof-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve blood binary
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v blood >/dev/null 2>&1; then
+          echo "bin=$(command -v blood)" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        VERSION="${{ inputs.version }}"
+        if [ "$VERSION" = "source" ]; then
+          cargo build --package blood-cli --locked --release
+          echo "bin=$(pwd)/target/release/blood" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}-${ARCH}" in
+          Linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
+          Darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
+          Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+          *)
+            echo "Unsupported platform ${OS}-${ARCH}; building from source" >&2
+            cargo install --path crates/blood-cli --locked
+            echo "bin=$(command -v blood)" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+
+        if [ "$VERSION" = "latest" ]; then
+          URL="https://github.com/kakarot700/Blood-/releases/latest/download/blood-${TARGET}.tar.gz"
+        else
+          URL="https://github.com/kakarot700/Blood-/releases/download/${VERSION}/blood-${VERSION}-${TARGET}.tar.gz"
+        fi
+
+        TMP_DIR="$(mktemp -d)"
+        if curl -fsSL "$URL" -o "${TMP_DIR}/blood.tar.gz"; then
+          tar -xzf "${TMP_DIR}/blood.tar.gz" -C "${TMP_DIR}"
+          BIN_PATH="$(find "${TMP_DIR}" -type f -name blood | head -n 1)"
+          chmod +x "${BIN_PATH}"
+          echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+        else
+          echo "Prebuilt binary unavailable at ${URL}; falling back to cargo build" >&2
+          cargo build --package blood-cli --locked --release
+          echo "bin=$(pwd)/target/release/blood" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Run blood verify & export proof bundle
+      id: verify
+      shell: bash
+      run: |
+        set -euo pipefail
+        BLOOD_BIN="${{ steps.install.outputs.bin }}"
+        PROOF_PATH="${{ inputs.proof-file }}"
+
+        ARGS=(--json export --format json --output "${PROOF_PATH}")
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        if [ -n "${{ inputs.base }}" ]; then
+          ARGS+=(--base "${{ inputs.base }}")
+        fi
+        if [ -n "${{ inputs.head }}" ]; then
+          ARGS+=(--head "${{ inputs.head }}")
+        fi
+
+        set +e
+        SUMMARY="$("${BLOOD_BIN}" "${ARGS[@]}")"
+        STATUS=$?
+        set -e
+
+        echo "${SUMMARY}"
+
+        PASSED="$(printf '%s' "${SUMMARY}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("true" if d.get("passed") else "false")')"
+        HASH="$(printf '%s' "${SUMMARY}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("attestation_hash", ""))')"
+
+        echo "passed=${PASSED}" >> "$GITHUB_OUTPUT"
+        echo "attestation-hash=${HASH}" >> "$GITHUB_OUTPUT"
+        echo "proof-path=${PROOF_PATH}" >> "$GITHUB_OUTPUT"
+
+        if [ -n "${{ inputs.export-markdown }}" ]; then
+          MD_ARGS=(export --format markdown --output "${{ inputs.export-markdown }}")
+          if [ -n "${{ inputs.base }}" ]; then
+            MD_ARGS+=(--base "${{ inputs.base }}")
+          fi
+          if [ -n "${{ inputs.head }}" ]; then
+            MD_ARGS+=(--head "${{ inputs.head }}")
+          fi
+          "${BLOOD_BIN}" "${MD_ARGS[@]}" >/dev/null || true
+        fi
+
+        "${BLOOD_BIN}" verify --proof "${PROOF_PATH}"
+
+        exit "${STATUS}"

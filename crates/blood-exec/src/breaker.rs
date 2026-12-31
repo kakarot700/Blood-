@@ -260,6 +260,35 @@ impl CircuitBreakerState {
         self.add_and_check_cost(cost_delta_usd)
     }
 
+    /// Hydrates historical state (from `BloodStore`) without tripping breakers, so subsequent
+    /// live calls to [`Self::record_step`] or [`Self::record_command`] enforce limits across
+    /// separate CLI invocations.
+    pub fn hydrate_step(&mut self, command: Option<&str>, cost_delta_usd: f64) {
+        self.steps = self.steps.saturating_add(1);
+        if cost_delta_usd.is_finite() && cost_delta_usd > 0.0 {
+            let scaled = (cost_delta_usd * MICROS_PER_USD).round();
+            if scaled.is_finite() && scaled >= 0.0 && scaled <= (u64::MAX as f64) {
+                self.cost_micros = self.cost_micros.saturating_add(scaled as u64);
+            }
+        }
+        if let Some(raw_cmd) = command {
+            let normalized = normalize_command(raw_cmd);
+            if !normalized.is_empty() {
+                if self.last_normalized_command.as_deref() == Some(normalized.as_str()) {
+                    self.consecutive_repeats = self.consecutive_repeats.saturating_add(1);
+                } else {
+                    self.last_normalized_command = Some(normalized.clone());
+                    self.consecutive_repeats = 1;
+                }
+                let max_win = self.config.window_size.max(1);
+                if self.recent_commands.len() >= max_win {
+                    self.recent_commands.pop_front();
+                }
+                self.recent_commands.push_back(normalized);
+            }
+        }
+    }
+
     fn track_command(&mut self, raw_cmd: &str) -> Result<()> {
         let normalized = normalize_command(raw_cmd);
         if normalized.is_empty() {
