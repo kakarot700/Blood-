@@ -14,6 +14,9 @@ pub const SARIF_VERSION: &str = "2.1.0";
 /// Information URI emitted in `runs[0].tool.driver.informationUri`.
 pub const TOOL_INFORMATION_URI: &str = "https://github.com/kakarot700/Blood-";
 
+/// Maximum number of results emitted per SARIF run (GitHub Code Scanning limit).
+pub const MAX_SARIF_RESULTS: usize = 5_000;
+
 #[derive(Debug, Serialize)]
 struct SarifLog {
     #[serde(rename = "$schema")]
@@ -99,6 +102,7 @@ struct SarifArtifactLocation {
 #[serde(rename_all = "camelCase")]
 struct SarifRegion {
     start_line: usize,
+    end_line: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -516,6 +520,34 @@ pub fn normalize_posix_path(path: &str) -> String {
     s.to_owned()
 }
 
+/// Percent-encodes a normalized POSIX path for RFC 3986 SARIF `artifactLocation.uri`.
+#[must_use]
+pub fn percent_encode_uri_path(posix_path: &str) -> String {
+    let mut out = String::with_capacity(posix_path.len());
+    for byte in posix_path.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if is_unreserved {
+            out.push(char::from(*byte));
+        } else {
+            out.push('%');
+            let hi = byte >> 4;
+            let lo = byte & 0x0f;
+            out.push(char::from(if hi < 10 {
+                b'0' + hi
+            } else {
+                b'A' + (hi - 10)
+            }));
+            out.push(char::from(if lo < 10 {
+                b'0' + lo
+            } else {
+                b'A' + (lo - 10)
+            }));
+        }
+    }
+    out
+}
+
 /// Computes the deterministic SARIF `primaryLocationLineHash` using BLAKE3 hex of
 /// `rule_id + ":" + posix_path + ":" + start_line + ":" + trimmed_redacted_snippet`.
 #[must_use]
@@ -582,9 +614,12 @@ pub fn render_sarif(findings: &[Finding], tool_version: &str) -> Result<String> 
 
     let results: Vec<SarifResult> = findings
         .iter()
+        .take(MAX_SARIF_RESULTS)
         .map(|f| {
             let posix_path = normalize_posix_path(&f.file_path);
+            let encoded_uri = percent_encode_uri_path(&posix_path);
             let start_line = f.start_line.max(1);
+            let end_line = f.end_line.max(start_line);
             let hash = primary_location_line_hash(&f.rule_id, &posix_path, start_line, &f.snippet);
             SarifResult {
                 rule_id: f.rule_id.clone(),
@@ -594,8 +629,11 @@ pub fn render_sarif(findings: &[Finding], tool_version: &str) -> Result<String> 
                 },
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri: posix_path },
-                        region: SarifRegion { start_line },
+                        artifact_location: SarifArtifactLocation { uri: encoded_uri },
+                        region: SarifRegion {
+                            start_line,
+                            end_line,
+                        },
                     },
                 }],
                 partial_fingerprints: SarifPartialFingerprints {
@@ -671,6 +709,10 @@ mod tests {
             res["locations"][0]["physicalLocation"]["region"]["startLine"],
             1
         );
+        assert_eq!(
+            res["locations"][0]["physicalLocation"]["region"]["endLine"],
+            1
+        );
         let expected_hash =
             primary_location_line_hash("secret.github_token", "src/config.rs", 1, "ghp_***...7jKl");
         assert_eq!(
@@ -698,6 +740,41 @@ mod tests {
                 .ok_or("results array")?
                 .len(),
             0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn percent_encodes_uri_emits_end_line_and_caps_at_5000()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let f = Finding {
+            rule_id: "rust.test_skip".to_owned(),
+            severity: Severity::High,
+            file_path: "tests/my file #1?.rs".to_owned(),
+            start_line: 3,
+            end_line: 7,
+            snippet: "#[ignore]".to_owned(),
+            rationale: "skipped".to_owned(),
+        };
+        let rendered = render_sarif(std::slice::from_ref(&f), "0.1.0")?;
+        let val: Value = serde_json::from_str(&rendered)?;
+        let loc = &val["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(
+            loc["artifactLocation"]["uri"],
+            "tests/my%20file%20%231%3F.rs"
+        );
+        assert_eq!(loc["region"]["startLine"], 3);
+        assert_eq!(loc["region"]["endLine"], 7);
+
+        let many = vec![f; MAX_SARIF_RESULTS + 50];
+        let capped = render_sarif(&many, "0.1.0")?;
+        let capped_val: Value = serde_json::from_str(&capped)?;
+        assert_eq!(
+            capped_val["runs"][0]["results"]
+                .as_array()
+                .ok_or("results")?
+                .len(),
+            MAX_SARIF_RESULTS
         );
         Ok(())
     }

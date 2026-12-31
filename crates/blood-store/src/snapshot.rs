@@ -10,7 +10,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -421,6 +421,7 @@ pub fn compute_tree_changes(prev: Option<&TreeManifest>, next: &TreeManifest) ->
     changes
 }
 
+#[derive(Debug)]
 enum HashFileOutcome {
     Stored(FileEntry, bool),
     SkippedOversized(u64),
@@ -572,42 +573,127 @@ pub fn capture_snapshot(
     })
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100_000 | 0o4_000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400_000 | 0o4_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
 fn hash_and_store_file(
     full_path: &Path,
     norm_path: &str,
     cas: &CasStore,
     config: &BloodConfig,
 ) -> Result<HashFileOutcome> {
-    let meta = match fs::symlink_metadata(full_path) {
+    let lmeta = match fs::symlink_metadata(full_path) {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
             return Ok(HashFileOutcome::SkippedUnreadable);
         }
         Err(e) => return Err(BloodError::Io(e)),
     };
-    if meta.file_type().is_symlink() {
+    if lmeta.file_type().is_symlink() {
         return Err(BloodError::InvalidPath(format!(
             "refusing to archive symlink '{norm_path}'"
         )));
+    }
+    if !lmeta.file_type().is_file() {
+        return Ok(HashFileOutcome::SkippedUnreadable);
+    }
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+            open_opts.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+        }
+    }
+
+    let file = match open_opts.open(full_path) {
+        Ok(f) => f,
+        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+            return Ok(HashFileOutcome::SkippedUnreadable);
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(40 | 62)) => {
+            // ELOOP from O_NOFOLLOW when a regular file was swapped for a symlink (TOCTOU).
+            return Err(BloodError::InvalidPath(format!(
+                "refusing to archive symlink '{norm_path}'"
+            )));
+        }
+        Err(e) => return Err(BloodError::Io(e)),
+    };
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(HashFileOutcome::SkippedUnreadable);
     }
     let size = meta.len();
     if usize::try_from(size).unwrap_or(usize::MAX) > config.max_blob_bytes {
         return Ok(HashFileOutcome::SkippedOversized(size));
     }
-    let bytes = match fs::read(full_path) {
-        Ok(b) => b,
-        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+
+    let max_bytes = u64::try_from(config.max_blob_bytes).unwrap_or(u64::MAX);
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(size)
+            .unwrap_or(0)
+            .min(config.max_blob_bytes),
+    );
+    match file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::NotFound | ErrorKind::WouldBlock
+            ) =>
+        {
             return Ok(HashFileOutcome::SkippedUnreadable);
         }
         Err(e) => return Err(BloodError::Io(e)),
-    };
+    }
+    if bytes.len() > config.max_blob_bytes {
+        return Ok(HashFileOutcome::SkippedOversized(bytes.len() as u64));
+    }
+
+    let actual_size = bytes.len() as u64;
     let (blob_hash, wrote) = cas.put_bytes(&bytes)?;
     let (mode, executable) = file_mode_and_exec(&meta);
     Ok(HashFileOutcome::Stored(
         FileEntry {
             path: norm_path.to_owned(),
             blob_hash,
-            size,
+            size: actual_size,
             mode,
             executable,
         },
@@ -681,6 +767,37 @@ mod tests {
             snap2.manifest.entries.get("b.txt"),
             snap1.manifest.entries.get("b.txt")
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_and_store_file_skips_symlinks_and_fifos_without_blocking() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = tempdir()?;
+        let root = dir.path();
+        let cas = CasStore::new(root.join(".blood/objects"), 3, 512);
+        let cfg = BloodConfig::default();
+
+        // Symlink to a real file must not be followed.
+        let real_file = root.join("real.txt");
+        fs::write(&real_file, "secret")?;
+        let link_file = root.join("link.txt");
+        symlink(&real_file, &link_file)?;
+        let link_out = hash_and_store_file(&link_file, "link.txt", &cas, &cfg);
+        assert!(
+            matches!(link_out, Err(BloodError::InvalidPath(_))),
+            "expected InvalidPath for symlink, got {link_out:?}"
+        );
+
+        // FIFO must not block when opened with O_NONBLOCK and must be skipped.
+        let fifo_path = root.join("pipe.fifo");
+        let status = Command::new("mkfifo").arg(&fifo_path).status()?;
+        assert!(status.success(), "mkfifo failed");
+        let fifo_out = hash_and_store_file(&fifo_path, "pipe.fifo", &cas, &cfg)?;
+        assert!(matches!(fifo_out, HashFileOutcome::SkippedUnreadable));
         Ok(())
     }
 }

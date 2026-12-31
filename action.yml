@@ -69,6 +69,8 @@ runs:
     - name: Resolve and verify blood binary
       id: install
       shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
         if command -v blood >/dev/null 2>&1; then
@@ -76,7 +78,7 @@ runs:
           exit 0
         fi
 
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUT_VERSION}"
         if [ "$VERSION" = "source" ]; then
           cargo build --package blood-cli --locked --release
           echo "bin=$(pwd)/target/release/blood" >> "$GITHUB_OUTPUT"
@@ -146,17 +148,27 @@ runs:
     - name: Run blood verify (--git-diff, GitHub annotations, SARIF & step summary)
       id: verify
       shell: bash
+      env:
+        BLOOD_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_PROOF_FILE: ${{ inputs.proof-file }}
+        INPUT_GIT_DIFF: ${{ inputs.git-diff }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_EXPORT_MARKDOWN: ${{ inputs.export-markdown }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         set -euo pipefail
-        BLOOD_BIN="${{ steps.install.outputs.bin }}"
         SARIF_PATH="${RUNNER_TEMP:-/tmp}/blood.sarif"
         JSON_PATH="${RUNNER_TEMP:-/tmp}/blood-verify.json"
-        PROOF_PATH="${{ inputs.proof-file }}"
+        PROOF_PATH="${INPUT_PROOF_FILE}"
 
-        RANGE="${{ inputs.git-diff }}"
-        if [ -z "$RANGE" ] && [ -n "${{ github.event.pull_request.base.sha }}" ] && [ -n "${{ github.event.pull_request.head.sha }}" ]; then
-          if git cat-file -e "${{ github.event.pull_request.base.sha }}^{commit}" 2>/dev/null; then
-            RANGE="${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+        RANGE="${INPUT_GIT_DIFF}"
+        if [ -z "$RANGE" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+          if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${PR_BASE_SHA}...${PR_HEAD_SHA}"
           fi
         fi
 
@@ -166,7 +178,7 @@ runs:
         else
           COMMON_ARGS+=(--git-diff)
         fi
-        if [ "${{ inputs.strict }}" = "true" ]; then
+        if [ "${INPUT_STRICT}" = "true" ]; then
           COMMON_ARGS+=(--strict)
         fi
 
@@ -182,7 +194,7 @@ runs:
         set -e
 
         # 3. Emit SARIF 2.1.0 when upload-sarif is enabled
-        if [ "${{ inputs.upload-sarif }}" = "true" ]; then
+        if [ "${INPUT_UPLOAD_SARIF}" = "true" ]; then
           set +e
           "${BLOOD_BIN}" "${COMMON_ARGS[@]}" --format sarif --output "${SARIF_PATH}"
           set -e
@@ -194,21 +206,21 @@ runs:
         ATTESTATION_HASH=""
         if [ -f ".blood/blood.db" ]; then
           EXP_ARGS=(--json export --format json --output "${PROOF_PATH}")
-          if [ "${{ inputs.strict }}" = "true" ]; then
+          if [ "${INPUT_STRICT}" = "true" ]; then
             EXP_ARGS+=(--strict)
           fi
-          if [ -n "${{ inputs.base }}" ]; then
-            EXP_ARGS+=(--base "${{ inputs.base }}")
+          if [ -n "${INPUT_BASE}" ]; then
+            EXP_ARGS+=(--base "${INPUT_BASE}")
           fi
-          if [ -n "${{ inputs.head }}" ]; then
-            EXP_ARGS+=(--head "${{ inputs.head }}")
+          if [ -n "${INPUT_HEAD}" ]; then
+            EXP_ARGS+=(--head "${INPUT_HEAD}")
           fi
           set +e
           EXP_OUT="$("${BLOOD_BIN}" "${EXP_ARGS[@]}")"
           set -e
           ATTESTATION_HASH="$(printf '%s' "${EXP_OUT}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("attestation_hash", ""))' 2>/dev/null || true)"
-          if [ -n "${{ inputs.export-markdown }}" ]; then
-            "${BLOOD_BIN}" export --format markdown --output "${{ inputs.export-markdown }}" >/dev/null || true
+          if [ -n "${INPUT_EXPORT_MARKDOWN}" ]; then
+            "${BLOOD_BIN}" export --format markdown --output "${INPUT_EXPORT_MARKDOWN}" >/dev/null || true
           fi
         fi
 
@@ -319,5 +331,7 @@ runs:
 
     - name: Enforce verification exit status
       shell: bash
+      env:
+        VERIFY_EXIT_CODE: ${{ steps.verify.outputs.exit-code }}
       run: |
-        exit "${{ steps.verify.outputs.exit-code }}"
+        exit "${VERIFY_EXIT_CODE}"

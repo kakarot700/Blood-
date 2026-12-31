@@ -676,8 +676,9 @@ fn run(cli: Cli) -> Result<i32> {
                 listen,
                 secrets,
                 secret_envs,
+                secrets_stdin,
             } => {
-                execute_daemon_serve(&listen, &secrets, &secret_envs)?;
+                execute_daemon_serve(&listen, &secrets, &secret_envs, secrets_stdin)?;
                 Ok(ExitCode::OK)
             }
         },
@@ -909,6 +910,17 @@ fn apply_doctor_fixes(
     Ok(())
 }
 
+/// Minimum age (1 hour) before `blood doctor --fix` considers a temporary file stale.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn is_older_than_stale_age(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age >= STALE_TEMP_AGE)
+}
+
 fn prune_stale_temp_files(blood_dir: &Path) -> Result<usize> {
     let mut removed = 0_usize;
     if !blood_dir.is_dir() {
@@ -921,12 +933,32 @@ fn prune_stale_temp_files(blood_dir: &Path) -> Result<usize> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if path.is_file() && (name.starts_with("ephemeral-ca-") || name.ends_with(".tmp")) {
+        let is_temp_candidate = name.starts_with("ephemeral-ca-")
+            || name.ends_with(".tmp")
+            || (name.starts_with("ca-bundle-") && name.ends_with(".pem"));
+        if path.is_file() && is_temp_candidate && is_older_than_stale_age(&path) {
             fs::remove_file(&path)?;
             removed += 1;
         }
     }
 
+    // Prune stale shims-* directories inside `.blood/tmp` only when older than 1 hour.
+    let tmp_dir = blood_dir.join("tmp");
+    if tmp_dir.is_dir() {
+        for entry in fs::read_dir(&tmp_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path.is_dir() && name.starts_with("shims-") && is_older_than_stale_age(&path) {
+                fs::remove_dir_all(&path)?;
+                removed += 1;
+            }
+        }
+    }
+
+    // Prune stale temp files in `.blood/objects` and sharded `.blood/objects/<xx>/.tmp.*`.
     let objects_dir = blood_dir.join("objects");
     if objects_dir.is_dir() {
         for entry in fs::read_dir(&objects_dir)? {
@@ -937,9 +969,25 @@ fn prune_stale_temp_files(blood_dir: &Path) -> Result<usize> {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| ext == "tmp")
+                && is_older_than_stale_age(&path)
             {
                 fs::remove_file(&path)?;
                 removed += 1;
+            } else if path.is_dir() {
+                for shard_entry in fs::read_dir(&path)? {
+                    let shard_entry = shard_entry?;
+                    let shard_path = shard_entry.path();
+                    let Some(name) = shard_entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if shard_path.is_file()
+                        && (name.starts_with(".tmp.") || name.ends_with(".tmp"))
+                        && is_older_than_stale_age(&shard_path)
+                    {
+                        fs::remove_file(&shard_path)?;
+                        removed += 1;
+                    }
+                }
             }
         }
     }

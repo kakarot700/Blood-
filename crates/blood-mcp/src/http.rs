@@ -13,16 +13,16 @@ use crate::protocol::{
 };
 use blood_core::PolicyRule;
 use blood_proxy::{
-    PhantomVault, ResponseEncoding, SseTeeBody, VcrMode, decompress_body, ensure_ring_provider,
-    ring_crypto_provider,
+    PhantomVault, ResponseEncoding, SseTeeBody, VcrMode, decompress_body_bounded,
+    ensure_ring_provider, normalize_host, ring_crypto_provider,
 };
 use blood_store::BloodStore;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{
     ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
-    HeaderMap, HeaderName, HeaderValue,
+    HeaderMap, HeaderName, HeaderValue, ORIGIN,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -40,6 +40,9 @@ type HttpBody = BoxBody<Bytes, BoxError>;
 
 /// Standard MCP Streamable-HTTP session header name.
 pub const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Maximum accepted HTTP request/response body size (16 MiB) to prevent OOM DoS.
+pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for [`HttpMcpProxy`].
 #[derive(Clone)]
@@ -149,8 +152,12 @@ impl HttpMcpProxy {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
+                        let (stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                continue;
+                            }
                         };
                         let st = Arc::clone(&shared);
                         tokio::spawn(async move {
@@ -181,15 +188,88 @@ async fn handle_mcp_http(
     req: Request<Incoming>,
     state: Arc<SharedHttpState>,
 ) -> std::result::Result<Response<HttpBody>, hyper::Error> {
+    if let Err(msg) = validate_local_request_security(req.headers(), state.config.listen_addr) {
+        return Ok(json_error_response(StatusCode::FORBIDDEN, &msg));
+    }
+
     let method = req.method().clone();
     match method {
-        Method::POST => handle_mcp_post(req, state).await,
+        Method::POST => {
+            if !has_json_content_type(req.headers()) {
+                return Ok(json_error_response(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "MCP Streamable-HTTP POST requires Content-Type: application/json",
+                ));
+            }
+            handle_mcp_post(req, state).await
+        }
         Method::GET | Method::DELETE => handle_mcp_passthrough(req, method, state).await,
         _ => Ok(json_error_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "MCP Streamable-HTTP proxy expects POST, GET, or DELETE",
         )),
     }
+}
+
+fn is_loopback_hostname(host: &str, listen_addr: SocketAddr) -> bool {
+    let norm = normalize_host(host);
+    if norm.is_empty() {
+        return false;
+    }
+    if norm == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = norm.parse::<IpAddr>() {
+        return ip.is_loopback() || ip == listen_addr.ip();
+    }
+    false
+}
+
+fn validate_local_request_security(
+    headers: &HeaderMap,
+    listen_addr: SocketAddr,
+) -> std::result::Result<(), String> {
+    // DNS rebinding protection: if Host is present, require a loopback host.
+    if let Some(host_val) = headers.get(HOST) {
+        let host_str = host_val
+            .to_str()
+            .map_err(|_| "invalid Host header".to_owned())?;
+        if !is_loopback_hostname(host_str, listen_addr) {
+            return Err(format!(
+                "rejected non-loopback Host header '{host_str}' (DNS rebinding protection)"
+            ));
+        }
+    }
+
+    // CSRF protection: if Origin is present, require a loopback origin.
+    if let Some(origin_val) = headers.get(ORIGIN) {
+        let origin_str = origin_val
+            .to_str()
+            .map_err(|_| "invalid Origin header".to_owned())?;
+        let uri: Uri = origin_str
+            .parse()
+            .map_err(|_| format!("rejected malformed Origin header '{origin_str}'"))?;
+        let Some(auth) = uri.authority() else {
+            return Err(format!(
+                "rejected Origin header without host '{origin_str}'"
+            ));
+        };
+        if !is_loopback_hostname(auth.host(), listen_addr) {
+            return Err(format!("rejected cross-origin request from '{origin_str}'"));
+        }
+    }
+
+    Ok(())
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") || lower.contains("+json")
+        })
 }
 
 async fn handle_mcp_passthrough(
@@ -275,7 +355,10 @@ async fn handle_mcp_passthrough(
         return Ok(resp);
     }
 
-    let raw_body = match upstream_resp.into_body().collect().await {
+    let raw_body = match Limited::new(upstream_resp.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return Ok(json_error_response(
@@ -285,7 +368,13 @@ async fn handle_mcp_passthrough(
         }
     };
     let decoded = if encoding != ResponseEncoding::Identity {
-        Bytes::from(decompress_body(encoding, &raw_body))
+        let Some(bytes) = decompress_body_bounded(encoding, &raw_body, MAX_HTTP_BODY_BYTES) else {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decompressed upstream response exceeded maximum allowed size",
+            ));
+        };
+        Bytes::from(bytes)
     } else {
         raw_body
     };
@@ -315,9 +404,21 @@ async fn handle_mcp_post(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let body_bytes = match req.into_body().collect().await {
+    let body_bytes = match Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return Ok(json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("request body exceeded limit of {MAX_HTTP_BODY_BYTES} bytes"),
+                ));
+            }
             return Ok(json_error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("failed to read body: {err}"),
@@ -523,7 +624,10 @@ async fn handle_mcp_post(
         return Ok(resp);
     }
 
-    let raw_body = match upstream_resp.into_body().collect().await {
+    let raw_body = match Limited::new(upstream_resp.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return Ok(json_error_response(
@@ -533,7 +637,13 @@ async fn handle_mcp_post(
         }
     };
     let decoded_body = if encoding != ResponseEncoding::Identity {
-        Bytes::from(decompress_body(encoding, &raw_body))
+        let Some(bytes) = decompress_body_bounded(encoding, &raw_body, MAX_HTTP_BODY_BYTES) else {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decompressed upstream response exceeded maximum allowed size",
+            ));
+        };
+        Bytes::from(bytes)
     } else {
         raw_body
     };
@@ -673,7 +783,10 @@ async fn handle_mcp_post_batch(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| session_id.map(str::to_owned));
-    let raw_upstream_bytes = match upstream_resp.into_body().collect().await {
+    let raw_upstream_bytes = match Limited::new(upstream_resp.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
         Err(err) => {
             return json_error_response(
@@ -683,7 +796,15 @@ async fn handle_mcp_post_batch(
         }
     };
     let upstream_bytes = if encoding != ResponseEncoding::Identity {
-        Bytes::from(decompress_body(encoding, &raw_upstream_bytes))
+        let Some(bytes) =
+            decompress_body_bounded(encoding, &raw_upstream_bytes, MAX_HTTP_BODY_BYTES)
+        else {
+            return json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "decompressed upstream batch response exceeded maximum allowed size",
+            );
+        };
+        Bytes::from(bytes)
     } else {
         raw_upstream_bytes
     };
@@ -1054,4 +1175,34 @@ fn json_error_response(status: StatusCode, message: &str) -> Response<HttpBody> 
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_loopback_host_origin_and_json_content_type() {
+        let listen = SocketAddr::from(([127, 0, 0, 1], 8080));
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        ok_headers.insert(ORIGIN, HeaderValue::from_static("http://localhost:3000"));
+        ok_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(validate_local_request_security(&ok_headers, listen).is_ok());
+        assert!(has_json_content_type(&ok_headers));
+
+        let mut rebind_headers = HeaderMap::new();
+        rebind_headers.insert(HOST, HeaderValue::from_static("evil.attacker.com"));
+        assert!(validate_local_request_security(&rebind_headers, listen).is_err());
+
+        let mut csrf_headers = HeaderMap::new();
+        csrf_headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        csrf_headers.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(validate_local_request_security(&csrf_headers, listen).is_err());
+
+        let mut text_headers = HeaderMap::new();
+        text_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!has_json_content_type(&text_headers));
+    }
 }

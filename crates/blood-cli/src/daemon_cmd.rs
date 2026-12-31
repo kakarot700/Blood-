@@ -5,11 +5,12 @@
 use crate::agent_hooks::resolve_blood_home;
 use crate::exec_cmd::{parse_secret_env_spec, parse_secret_spec};
 use anyhow::{Context, Result, bail};
-use blood_core::now_ms;
+use blood_core::{StepId, now_ms};
 use blood_exec::process_alive;
 use blood_proxy::{EphemeralCa, MitmProxy, PhantomVault, ProxyConfig, VcrCassette, VcrMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +27,16 @@ pub struct DaemonState {
     pub proxy_addr: String,
     pub ca_cert_path: String,
     pub started_at: i64,
+    #[serde(default)]
+    pub instance_nonce: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DaemonSecretsStdin {
+    #[serde(default)]
+    secrets: Vec<String>,
+    #[serde(default)]
+    secret_envs: Vec<String>,
 }
 
 /// Structured output emitted by `blood daemon start|status|stop`.
@@ -91,12 +102,55 @@ pub fn inspect_daemon_state(blood_home: &Path) -> Result<(Option<DaemonState>, b
         }
     };
 
-    if process_alive(state.pid) {
+    if process_alive(state.pid) && verify_daemon_healthz(&state) {
         Ok((Some(state), false))
     } else {
         cleanup_daemon_files(blood_home, Some(&state));
         Ok((None, true))
     }
+}
+
+/// Probes `GET /healthz` on the daemon's recorded proxy address and verifies that the
+/// responder reports the exact recorded PID and per-instance nonce. Prevents killing an
+/// unrelated process on PID reuse or forged `daemon.json`.
+pub fn verify_daemon_healthz(state: &DaemonState) -> bool {
+    let Ok(addr) = state.proxy_addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if stream.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let resp = String::from_utf8_lossy(&buf);
+    let Some((_, body)) = resp.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    let resp_pid = val
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok());
+    if resp_pid != Some(state.pid) {
+        return false;
+    }
+    if let Some(ref expected_nonce) = state.instance_nonce {
+        let resp_nonce = val.get("nonce").and_then(serde_json::Value::as_str);
+        if resp_nonce != Some(expected_nonce.as_str()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Starts the background daemon (or runs in foreground when `opts.foreground` is true).
@@ -122,7 +176,7 @@ pub fn execute_daemon_start(opts: DaemonStartOptions) -> Result<DaemonOutput> {
     }
 
     if opts.foreground {
-        execute_daemon_serve(&opts.listen, &opts.secrets, &opts.secret_envs)?;
+        execute_daemon_serve(&opts.listen, &opts.secrets, &opts.secret_envs, false)?;
         return Ok(DaemonOutput {
             action: "start",
             running: false,
@@ -134,20 +188,32 @@ pub fn execute_daemon_start(opts: DaemonStartOptions) -> Result<DaemonOutput> {
     }
 
     let exe = std::env::current_exe().context("failed to locate current `blood` executable")?;
+    let has_secrets = !opts.secrets.is_empty() || !opts.secret_envs.is_empty();
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", "__serve", "--listen", &opts.listen]);
-    for s in &opts.secrets {
-        cmd.args(["--secret", s]);
-    }
-    for s in &opts.secret_envs {
-        cmd.args(["--secret-env", s]);
+    if has_secrets {
+        cmd.arg("--secrets-stdin");
     }
     cmd.env("BLOOD_HOME", &blood_home)
-        .stdin(Stdio::null())
+        .stdin(if has_secrets {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
     let mut child = cmd.spawn().context("failed to spawn background daemon")?;
+    if has_secrets && let Some(mut stdin) = child.stdin.take() {
+        let payload = serde_json::to_vec(&DaemonSecretsStdin {
+            secrets: opts.secrets.clone(),
+            secret_envs: opts.secret_envs.clone(),
+        })?;
+        stdin
+            .write_all(&payload)
+            .context("failed to pass secrets to background daemon over stdin")?;
+        drop(stdin);
+    }
     let child_pid = child.id();
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -155,21 +221,22 @@ pub fn execute_daemon_start(opts: DaemonStartOptions) -> Result<DaemonOutput> {
         if let Ok(Some(status)) = child.try_wait() {
             bail!("background daemon exited prematurely with status {status}");
         }
-        if let Ok((Some(state), _)) = inspect_daemon_state(&blood_home) {
-            if state.pid == child_pid && TcpStream::connect(&state.proxy_addr).is_ok() {
-                let snippet = build_env_snippet(&state);
-                return Ok(DaemonOutput {
-                    action: "start",
-                    running: true,
-                    stale_cleaned,
-                    env_snippet: Some(snippet),
-                    details: format!(
-                        "started background daemon (pid={}, proxy={})",
-                        state.pid, state.proxy_addr
-                    ),
-                    state: Some(state),
-                });
-            }
+        if let Ok((Some(state), _)) = inspect_daemon_state(&blood_home)
+            && state.pid == child_pid
+            && TcpStream::connect(&state.proxy_addr).is_ok()
+        {
+            let snippet = build_env_snippet(&state);
+            return Ok(DaemonOutput {
+                action: "start",
+                running: true,
+                stale_cleaned,
+                env_snippet: Some(snippet),
+                details: format!(
+                    "started background daemon (pid={}, proxy={})",
+                    state.pid, state.proxy_addr
+                ),
+                state: Some(state),
+            });
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -258,6 +325,7 @@ pub fn execute_daemon_serve(
     listen: &str,
     secrets: &[String],
     secret_envs: &[String],
+    secrets_stdin: bool,
 ) -> Result<()> {
     let blood_home = resolve_blood_home();
     fs::create_dir_all(&blood_home)
@@ -267,20 +335,38 @@ pub fn execute_daemon_serve(
         .parse()
         .with_context(|| format!("invalid listen address '{listen}'"))?;
 
+    let mut all_secrets = secrets.to_vec();
+    let mut all_secret_envs = secret_envs.to_vec();
+    if secrets_stdin {
+        let mut raw_stdin = Vec::new();
+        std::io::stdin()
+            .take(1024 * 1024)
+            .read_to_end(&mut raw_stdin)
+            .context("failed to read secrets from stdin")?;
+        if !raw_stdin.is_empty() {
+            let parsed: DaemonSecretsStdin = serde_json::from_slice(&raw_stdin)
+                .context("failed to parse daemon secrets JSON from stdin")?;
+            all_secrets.extend(parsed.secrets);
+            all_secret_envs.extend(parsed.secret_envs);
+        }
+    }
+
     let mut vault = PhantomVault::new();
-    for spec in secrets {
+    for spec in &all_secrets {
         let (name, value, hosts) = parse_secret_spec(spec)?;
         vault.register(&name, &value, hosts)?;
     }
-    for spec in secret_envs {
+    for spec in &all_secret_envs {
         let (name, value, hosts) = parse_secret_env_spec(spec)?;
         vault.register(&name, &value, hosts)?;
     }
 
+    let instance_nonce = StepId::generate().to_string();
     let cfg = ProxyConfig {
         listen_addr,
         vcr_mode: VcrMode::Passthrough,
         enable_healthz: true,
+        healthz_nonce: Some(instance_nonce.clone()),
         ..ProxyConfig::default()
     };
 
@@ -311,6 +397,7 @@ pub fn execute_daemon_serve(
             proxy_addr: handle.addr().to_string(),
             ca_cert_path: ca_cert_path.display().to_string(),
             started_at: now_ms(),
+            instance_nonce: Some(instance_nonce),
         };
         write_daemon_state_atomic(&blood_home, &state)?;
 
@@ -393,5 +480,31 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn inspect_daemon_state_rejects_unrelated_live_pid_without_matching_healthz() -> Result<()> {
+        let dir = tempdir()?;
+        let state = DaemonState {
+            // Our own process PID is guaranteed alive, but we are NOT serving /healthz on port 1.
+            pid: std::process::id(),
+            proxy_addr: "127.0.0.1:1".to_owned(),
+            ca_cert_path: dir.path().join("ca.pem").display().to_string(),
+            started_at: now_ms(),
+            instance_nonce: Some("expected-nonce".to_owned()),
+        };
+        write_daemon_state_atomic(dir.path(), &state)?;
+
+        let (live, stale_cleaned) = inspect_daemon_state(dir.path())?;
+        assert!(live.is_none());
+        assert!(stale_cleaned);
+        assert!(!daemon_state_path(dir.path()).exists());
+        Ok(())
     }
 }

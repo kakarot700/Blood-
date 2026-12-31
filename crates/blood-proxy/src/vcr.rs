@@ -129,46 +129,46 @@ fn canonicalize_json_value_inner(val: &serde_json::Value, is_root: bool) -> serd
                     continue;
                 }
                 if let Some(v) = map.get(k) {
-                    if is_root && k == "metadata" {
-                        if let serde_json::Value::Object(meta_map) = v {
-                            let mut cleaned_meta = serde_json::Map::new();
-                            let mut meta_keys: Vec<&String> = meta_map.keys().collect();
-                            meta_keys.sort();
-                            for mk in meta_keys {
-                                if matches!(mk.as_str(), "user_id" | "session_id") {
-                                    continue;
-                                }
-                                if let Some(mv) = meta_map.get(mk) {
-                                    cleaned_meta.insert(
-                                        mk.clone(),
-                                        canonicalize_json_value_inner(mv, false),
-                                    );
-                                }
+                    if is_root
+                        && k == "metadata"
+                        && let serde_json::Value::Object(meta_map) = v
+                    {
+                        let mut cleaned_meta = serde_json::Map::new();
+                        let mut meta_keys: Vec<&String> = meta_map.keys().collect();
+                        meta_keys.sort();
+                        for mk in meta_keys {
+                            if matches!(mk.as_str(), "user_id" | "session_id") {
+                                continue;
                             }
-                            if !cleaned_meta.is_empty() {
-                                sorted.insert(k.clone(), serde_json::Value::Object(cleaned_meta));
+                            if let Some(mv) = meta_map.get(mk) {
+                                cleaned_meta
+                                    .insert(mk.clone(), canonicalize_json_value_inner(mv, false));
                             }
-                            continue;
                         }
+                        if !cleaned_meta.is_empty() {
+                            sorted.insert(k.clone(), serde_json::Value::Object(cleaned_meta));
+                        }
+                        continue;
                     }
-                    if is_root && k == "tools" {
-                        if let serde_json::Value::Array(tools) = v {
-                            let mut canon_tools: Vec<serde_json::Value> = tools
-                                .iter()
-                                .map(|item| canonicalize_json_value_inner(item, false))
-                                .collect();
-                            canon_tools.sort_by(|a, b| {
-                                let name_a = extract_tool_sort_name(a);
-                                let name_b = extract_tool_sort_name(b);
-                                name_a.cmp(&name_b).then_with(|| {
-                                    serde_json::to_string(a)
-                                        .unwrap_or_default()
-                                        .cmp(&serde_json::to_string(b).unwrap_or_default())
-                                })
-                            });
-                            sorted.insert(k.clone(), serde_json::Value::Array(canon_tools));
-                            continue;
-                        }
+                    if is_root
+                        && k == "tools"
+                        && let serde_json::Value::Array(tools) = v
+                    {
+                        let mut canon_tools: Vec<serde_json::Value> = tools
+                            .iter()
+                            .map(|item| canonicalize_json_value_inner(item, false))
+                            .collect();
+                        canon_tools.sort_by(|a, b| {
+                            let name_a = extract_tool_sort_name(a);
+                            let name_b = extract_tool_sort_name(b);
+                            name_a.cmp(&name_b).then_with(|| {
+                                serde_json::to_string(a)
+                                    .unwrap_or_default()
+                                    .cmp(&serde_json::to_string(b).unwrap_or_default())
+                            })
+                        });
+                        sorted.insert(k.clone(), serde_json::Value::Array(canon_tools));
+                        continue;
                     }
                     sorted.insert(k.clone(), canonicalize_json_value_inner(v, false));
                 }

@@ -360,10 +360,20 @@ fn doctor_fix_initializes_repairs_gitignore_checkpoints_wal_and_prunes_stale_tem
             .any(|f| f["action"] == "sqlite_wal_checkpoint")
     );
 
-    // 2. Remove `.blood/` from `.gitignore` and drop a stale temp file in `.blood/`
+    // 2. Remove `.blood/` from `.gitignore`, drop a genuinely stale temp file (>1h old)
+    // and an active fresh temp file in `.blood/`
     fs::write(root.join(".gitignore"), "target/\n")?;
     let stale_tmp = root.join(".blood/ephemeral-ca-stale.pem");
-    fs::write(&stale_tmp, "stale")?;
+    {
+        let file = fs::File::create(&stale_tmp)?;
+        std::io::Write::write_all(&mut &file, b"stale")?;
+        let two_hours_ago = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(7200))
+            .ok_or("time underflow")?;
+        file.set_modified(two_hours_ago)?;
+    }
+    let active_tmp = root.join(".blood/ephemeral-ca-active.pem");
+    fs::write(&active_tmp, "in-use")?;
 
     let fix2 = run_blood(root, &["doctor", "--fix"])?;
     assert_eq!(fix2.status.code(), Some(ExitCode::OK));
@@ -373,6 +383,7 @@ fn doctor_fix_initializes_repairs_gitignore_checkpoints_wal_and_prunes_stale_tem
     assert!(text.contains("pruned_stale_temp_files"));
     assert!(text.contains("sqlite_wal_checkpoint"));
     assert!(!stale_tmp.exists());
+    assert!(active_tmp.exists(), "fresh temp file must not be deleted");
     assert!(fs::read_to_string(root.join(".gitignore"))?.contains(".blood/"));
     Ok(())
 }

@@ -559,24 +559,24 @@ fn canonicalize_json(val: &Value) -> Value {
             let mut sorted = serde_json::Map::new();
             for k in keys {
                 if let Some(v) = map.get(k) {
-                    if k == "_meta" {
-                        if let Value::Object(meta_map) = v {
-                            let mut meta_keys: Vec<&String> = meta_map.keys().collect();
-                            meta_keys.sort();
-                            let mut filtered = serde_json::Map::new();
-                            for mk in meta_keys {
-                                if mk == "progressToken" {
-                                    continue;
-                                }
-                                if let Some(mv) = meta_map.get(mk) {
-                                    filtered.insert(mk.clone(), canonicalize_json(mv));
-                                }
+                    if k == "_meta"
+                        && let Value::Object(meta_map) = v
+                    {
+                        let mut meta_keys: Vec<&String> = meta_map.keys().collect();
+                        meta_keys.sort();
+                        let mut filtered = serde_json::Map::new();
+                        for mk in meta_keys {
+                            if mk == "progressToken" {
+                                continue;
                             }
-                            if !filtered.is_empty() {
-                                sorted.insert(k.clone(), Value::Object(filtered));
+                            if let Some(mv) = meta_map.get(mk) {
+                                filtered.insert(mk.clone(), canonicalize_json(mv));
                             }
-                            continue;
                         }
+                        if !filtered.is_empty() {
+                            sorted.insert(k.clone(), Value::Object(filtered));
+                        }
+                        continue;
                     }
                     sorted.insert(k.clone(), canonicalize_json(v));
                 }

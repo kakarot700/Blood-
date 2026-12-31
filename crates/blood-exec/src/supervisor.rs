@@ -334,43 +334,43 @@ impl CommandSupervisor {
 
         // Optional stdin forwarding into the PTY master (interactive mode or test channel).
         let stop_stdin = Arc::new(AtomicBool::new(false));
-        if request.forward_stdin || request.stdin_rx.is_some() {
-            if let Ok(mut writer) = pair.master.take_writer() {
-                let custom_rx = request
-                    .stdin_rx
-                    .as_ref()
-                    .and_then(|arc| arc.lock().ok().and_then(|mut g| g.take()));
-                let stop_flag = Arc::clone(&stop_stdin);
-                thread::spawn(move || {
-                    if let Some(rx) = custom_rx {
-                        while !stop_flag.load(Ordering::Relaxed) {
-                            match rx.recv_timeout(Duration::from_millis(25)) {
-                                Ok(bytes) => {
-                                    if writer.write_all(&bytes).is_err() || writer.flush().is_err()
-                                    {
-                                        break;
-                                    }
+        let mut custom_stdin_handle: Option<thread::JoinHandle<()>> = None;
+        if (request.forward_stdin || request.stdin_rx.is_some())
+            && let Ok(mut writer) = pair.master.take_writer()
+        {
+            let custom_rx = request
+                .stdin_rx
+                .as_ref()
+                .and_then(|arc| arc.lock().ok().and_then(|mut g| g.take()));
+            let stop_flag = Arc::clone(&stop_stdin);
+            if let Some(rx) = custom_rx {
+                custom_stdin_handle = Some(thread::spawn(move || {
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(bytes) => {
+                                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                                    break;
                                 }
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
-                    } else {
-                        let mut stdin = std::io::stdin();
-                        let mut buf = [0u8; 1024];
-                        while !stop_flag.load(Ordering::Relaxed) {
-                            match stdin.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if writer.write_all(&buf[..n]).is_err()
-                                        || writer.flush().is_err()
-                                    {
-                                        break;
-                                    }
+                    }
+                }));
+            } else {
+                thread::spawn(move || {
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 1024];
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buf[..n]).is_err() || writer.flush().is_err() {
+                                    break;
                                 }
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(_) => break,
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
                         }
                     }
                 });
@@ -430,9 +430,14 @@ impl CommandSupervisor {
 
         // Clean up any stray background descendants left in the PTY process group.
         stop_stdin.store(true, Ordering::Relaxed);
-        terminate_process_group(child_pid, grace);
+        if wait_result.is_ok() {
+            terminate_process_group(child_pid, grace);
+        }
         pgid_guard.disarm();
         drop(pair.master);
+        if let Some(handle) = custom_stdin_handle {
+            let _ = handle.join();
+        }
 
         let exit_status = match wait_result {
             Ok(status) => status,
@@ -522,7 +527,9 @@ impl CommandSupervisor {
             thread::sleep(Duration::from_millis(15));
         };
 
-        terminate_process_group(child_pid, grace);
+        if wait_result.is_ok() {
+            terminate_process_group(child_pid, grace);
+        }
         pgid_guard.disarm();
 
         let mut combined = Vec::new();
@@ -774,6 +781,10 @@ pub fn terminate_process_group(pgid: Option<u32>, grace_period: Duration) {
             return;
         }
         let target = Pid::from_raw(pgid_i32);
+        // Never signal our own process group.
+        if target == nix::unistd::getpgrp() {
+            return;
+        }
 
         // Send SIGTERM to the entire process group.
         if killpg(target, Signal::SIGTERM).is_err() {
@@ -849,6 +860,9 @@ pub fn process_alive(pid: u32) -> bool {
         let Ok(pid_i32) = i32::try_from(pid) else {
             return false;
         };
+        if pid_i32 <= 1 {
+            return false;
+        }
         nix::sys::signal::kill(Pid::from_raw(pid_i32), None).is_ok()
     }
 

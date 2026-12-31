@@ -148,11 +148,11 @@ pub fn execute_skill_install(
             continue;
         }
 
-        if let Some(parent) = skill_path.parent() {
-            if let Err(err) = fs::create_dir_all(parent) {
-                warnings.push(format!("failed to create {}: {err}", parent.display()));
-                continue;
-            }
+        if let Some(parent) = skill_path.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            warnings.push(format!("failed to create {}: {err}", parent.display()));
+            continue;
         }
 
         match atomic_write_text(&skill_path, EMBEDDED_SKILL_MD) {

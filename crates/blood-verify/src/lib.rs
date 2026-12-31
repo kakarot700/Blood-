@@ -20,7 +20,10 @@ pub use diff::{
     ChangedLines, DiffHunk, FileDiff, collect_step_diffs, compute_changed_lines, resolve_step_range,
 };
 pub use error::{Result, VerifyError};
-pub use git_diff::{EMPTY_TREE_HASH, collect_git_diff, resolve_git_root};
+pub use git_diff::{
+    EMPTY_TREE_HASH, collect_git_diff, resolve_git_root, validate_git_range,
+    validate_git_ref_component,
+};
 pub use proof::{
     ChangedFileSummary, PROOF_ARTIFACT_KIND, PROOF_SCHEMA_VERSION, PolicyDenialRecord, ProofBundle,
 };

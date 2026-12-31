@@ -22,6 +22,9 @@ use tokio::io::{
 };
 use tokio::process::Command;
 
+/// Maximum accepted JSON-RPC line size in the stdio proxy (16 MiB).
+pub const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Configuration for the MCP stdio proxy.
 #[derive(Clone)]
 pub struct StdioProxyConfig {
@@ -56,7 +59,7 @@ pub struct StdioProxyStats {
 /// Proxies newline-delimited JSON-RPC 2.0 messages concurrently between a client stream pair and
 /// an optional MCP server stream pair (in `VcrMode::ReplayStrict`, `server` may be `None`).
 pub async fn proxy_stdio_streams<CR, CW, SR, SW>(
-    client_in: CR,
+    mut client_in: CR,
     mut client_out: CW,
     server: Option<(SR, SW)>,
     config: StdioProxyConfig,
@@ -68,11 +71,11 @@ where
     SW: AsyncWrite + Unpin,
 {
     let mut stats = StdioProxyStats::default();
-    let mut client_lines = client_in.lines();
 
     // Hermetic replay path: no server stream needed.
     if config.vcr_mode == VcrMode::ReplayStrict {
-        while let Some(line) = client_lines.next_line().await? {
+        while let Some(line) = read_bounded_stdio_line(&mut client_in, MAX_STDIO_LINE_BYTES).await?
+        {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -97,21 +100,20 @@ where
         return Ok(stats);
     }
 
-    let Some((server_out, server_in)) = server else {
+    let Some((mut server_out, server_in)) = server else {
         return Err(McpError::Stdio(
             "no MCP server attached outside ReplayStrict mode".to_owned(),
         ));
     };
 
     let mut server_in = Some(server_in);
-    let mut server_lines = server_out.lines();
     let mut pending: HashMap<JsonRpcId, JsonRpcRequest> = HashMap::new();
     let mut client_eof = false;
     let mut server_eof = false;
 
     while !server_eof && !(client_eof && pending.is_empty()) {
         tokio::select! {
-            res = client_lines.next_line(), if !client_eof => {
+            res = read_bounded_stdio_line(&mut client_in, MAX_STDIO_LINE_BYTES), if !client_eof => {
                 match res? {
                     Some(line) => {
                         let trimmed = line.trim();
@@ -153,7 +155,7 @@ where
                     }
                 }
             }
-            res = server_lines.next_line(), if !server_eof => {
+            res = read_bounded_stdio_line(&mut server_out, MAX_STDIO_LINE_BYTES), if !server_eof => {
                 match res? {
                     Some(line) => {
                         let trimmed = line.trim();
@@ -477,6 +479,7 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| McpError::Stdio(format!("failed to spawn MCP server '{program}': {e}")))?;
 
@@ -585,4 +588,22 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> R
     writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
+}
+
+async fn read_bounded_stdio_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(McpError::Stdio(format!(
+            "JSON-RPC line exceeded maximum size of {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }

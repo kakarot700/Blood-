@@ -70,12 +70,12 @@ pub fn render_github_annotation_line(
 
     let mut props =
         format!("title=blood ({esc_rule}),file={esc_file_prop},line={start},endLine={end}");
-    if start == end {
-        if let Some(c) = col.filter(|&c| c > 0) {
-            props.push_str(&format!(",col={c}"));
-            if let Some(ec) = end_col.filter(|&ec| ec >= c) {
-                props.push_str(&format!(",endColumn={ec}"));
-            }
+    if start == end
+        && let Some(c) = col.filter(|&c| c > 0)
+    {
+        props.push_str(&format!(",col={c}"));
+        if let Some(ec) = end_col.filter(|&ec| ec >= c) {
+            props.push_str(&format!(",endColumn={ec}"));
         }
     }
 
@@ -141,10 +141,10 @@ pub fn relativize_to_project_dir(file_path: &str, ci_project_dir: Option<&str>) 
     if let Some(project_dir) = ci_project_dir.filter(|s| !s.trim().is_empty()) {
         let norm_dir = project_dir.replace('\\', "/");
         let trimmed_dir = norm_dir.trim_end_matches('/');
-        if let Some(rest) = norm_path.strip_prefix(trimmed_dir) {
-            if let Some(rel) = rest.strip_prefix('/') {
-                return normalize_posix_path(rel);
-            }
+        if let Some(rest) = norm_path.strip_prefix(trimmed_dir)
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return normalize_posix_path(rel);
         }
     }
     normalize_posix_path(&norm_path)

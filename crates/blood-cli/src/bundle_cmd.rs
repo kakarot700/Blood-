@@ -17,6 +17,7 @@ use blood_verify::{ChangedLines, Finding, scan_secrets};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 /// Magic header identifying a Blood zstd-compressed VCR bundle with BLAKE3 integrity framing.
@@ -27,6 +28,9 @@ pub const BUNDLE_SCHEMA_VERSION: &str = "blood.bundle.v1";
 
 /// Header length in bytes (`8` magic + `32` BLAKE3 digest).
 const BUNDLE_HEADER_LEN: usize = 8 + 32;
+
+/// Maximum decompressed `.blood.zst` bundle size (64 MiB) to guard against zstd decompression bombs.
+pub const MAX_BUNDLE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Deterministic JSON payload stored inside a `.blood.zst` bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,13 +83,13 @@ pub fn execute_bundle_export(
     let store = BloodStore::open(root)?;
     let session = store.active_session()?;
 
-    if let Some(requested) = session_filter {
-        if requested != session.id.as_str() {
-            bail!(
-                "session '{requested}' not found (active session is '{}')",
-                session.id
-            );
-        }
+    if let Some(requested) = session_filter
+        && requested != session.id.as_str()
+    {
+        bail!(
+            "session '{requested}' not found (active session is '{}')",
+            session.id
+        );
     }
 
     let steps = store.log(None, None)?;
@@ -207,7 +211,7 @@ pub fn execute_bundle_replay(bundle_path: &Path) -> Result<BundleReplayOutput> {
         );
     }
 
-    let decompressed = zstd::decode_all(compressed)
+    let decompressed = decompress_bundle_bounded(compressed, MAX_BUNDLE_DECOMPRESSED_BYTES)
         .with_context(|| format!("failed to decompress zstd bundle {}", bundle_path.display()))?;
 
     let payload: VcrBundlePayload = serde_json::from_slice(&decompressed)
@@ -247,6 +251,21 @@ pub fn execute_bundle_replay(bundle_path: &Path) -> Result<BundleReplayOutput> {
     })
 }
 
+fn decompress_bundle_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .context("failed to initialize zstd decoder")?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut decompressed = Vec::new();
+    decoder
+        .take(limit)
+        .read_to_end(&mut decompressed)
+        .context("zstd decompression failed")?;
+    if decompressed.len() > max_bytes {
+        bail!("decompressed bundle exceeds maximum allowed size of {max_bytes} bytes");
+    }
+    Ok(decompressed)
+}
+
 fn compute_payload_attestation(
     session: &Session,
     steps: &[Step],
@@ -272,4 +291,28 @@ fn scan_all_lines_for_secrets(file_path: &str, content: &str) -> Vec<Finding> {
         lines_removed: 0,
     };
     scan_secrets(file_path, content, &changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompress_bundle_bounded_rejects_zstd_bomb() -> Result<()> {
+        let payload = vec![b'A'; 64 * 1024];
+        let compressed = zstd::encode_all(payload.as_slice(), 3)?;
+        assert!(
+            compressed.len() < 1024,
+            "highly compressible payload should compress below 1 KiB"
+        );
+
+        let err = decompress_bundle_bounded(&compressed, 4096)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected zstd bomb to be rejected"))?;
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+
+        let ok = decompress_bundle_bounded(&compressed, 64 * 1024)?;
+        assert_eq!(ok.len(), payload.len());
+        Ok(())
+    }
 }

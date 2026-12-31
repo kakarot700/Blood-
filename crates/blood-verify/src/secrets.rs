@@ -45,7 +45,20 @@ const PEM_PRIVATE_KEY_HEADERS: &[&str] = &[
     "-----BEGIN DSA PRIVATE KEY-----",
     "-----BEGIN OPENSSH PRIVATE KEY-----",
     "-----BEGIN PGP PRIVATE KEY-----",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
 ];
+
+fn is_lockfile_path(file_path: &str) -> bool {
+    let norm = file_path.replace('\\', "/");
+    let file_name = std::path::Path::new(&norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&norm);
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock"
+    )
+}
 
 /// Computes Shannon entropy in bits per character for `input`.
 #[must_use]
@@ -84,7 +97,7 @@ pub fn redact_secret(prefix: &str, token: &str) -> String {
 /// Scans only added/modified lines in `content` (per `changed`) for hardcoded secrets.
 #[must_use]
 pub fn scan_secrets(file_path: &str, content: &str, changed: &ChangedLines) -> Vec<Finding> {
-    if changed.lines.is_empty() {
+    if changed.lines.is_empty() || is_lockfile_path(file_path) {
         return Vec::new();
     }
 
@@ -139,15 +152,31 @@ fn scan_line(file_path: &str, line_no: usize, line: &str, out: &mut Vec<Finding>
         out,
     );
 
-    // 3. OpenAI API keys: `sk-proj-...` or `sk-...` (excluding `sk-ant-`, already claimed)
+    // 3a. OpenAI project API keys: `sk-proj-...`
     scan_prefix_rule(
         file_path,
         line_no,
         line,
-        &["sk-proj-", "sk-"],
+        &["sk-proj-"],
         20,
         None,
         is_token_char_dash_underscore,
+        is_boundary_before_dash_token,
+        "secret.openai_key",
+        "OpenAI API key",
+        &mut claimed,
+        out,
+    );
+
+    // 3b. Legacy OpenAI API keys: `sk-<48+ alphanumeric chars>` (tightened to avoid CSS/UUID false positives)
+    scan_prefix_rule(
+        file_path,
+        line_no,
+        line,
+        &["sk-"],
+        48,
+        None,
+        is_alnum_ascii,
         is_boundary_before_dash_token,
         "secret.openai_key",
         "OpenAI API key",
@@ -330,8 +359,7 @@ fn is_allowlisted_token(token: &str, line: &str, start: usize, end: usize) -> bo
     {
         return true;
     }
-    let line_lower = line.to_ascii_lowercase();
-    line_lower.contains("blood_secret_")
+    false
 }
 
 const fn is_alnum_ascii(b: u8) -> bool {
@@ -435,13 +463,13 @@ mod tests {
         let aws_example = make_token("AKIA", "IOSFODNN7EXAMPLE");
         let anthropic_test = make_token("sk-ant-", "api03-test-9zK4mP2qR7vW1xY8nB5cD6fG0hJ3kL");
         let placeholder = make_token("ghp_", "YOUR_PLACEHOLDER_TOKEN_9kLm2NpQ4rSt6UvW");
-        let phantom_line = format!(
-            "BLOOD_SECRET_API_KEY_1234567890abcdef {}",
-            make_token("sk-proj-", "8aB3cD9eF2gH7iJ4kL1mN6oP5qR0sT8uV3wX2yZ9")
+        let phantom_token = make_token(
+            "sk-proj-",
+            "blood_secret_8aB3cD9eF2gH7iJ4kL1mN6oP5qR0sT8uV3wX2yZ9",
         );
 
         let content = format!(
-            "A={low_entropy}\nB={aws_example}\nC={anthropic_test}\nD={placeholder}\nE={phantom_line}\n"
+            "A={low_entropy}\nB={aws_example}\nC={anthropic_test}\nD={placeholder}\nE={phantom_token}\n"
         );
         let changed = compute_changed_lines(None, &content);
         let findings = scan_secrets("docs/example.md", &content, &changed);
@@ -449,6 +477,36 @@ mod tests {
             findings.is_empty(),
             "expected allowlisted/low-entropy tokens to be ignored, got: {findings:?}"
         );
+    }
+
+    #[test]
+    fn blood_secret_comment_on_same_line_does_not_bypass_scanner() {
+        let real_key = make_token("sk-proj-", "8aB3cD9eF2gH7iJ4kL1mN6oP5qR0sT8uV3wX2yZ9");
+        let content = format!("let k = \"{real_key}\"; /* blood_secret_ */\n");
+        let changed = compute_changed_lines(None, &content);
+        let findings = scan_secrets("src/config.rs", &content, &changed);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "secret.openai_key");
+    }
+
+    #[test]
+    fn tightens_bare_sk_detects_pgp_block_and_skips_lockfiles() {
+        let css_or_uuid = "class=\"sk-container-header-wrapper-9a8b7c6d\" id=\"sk-12345678-9abc-def0-1234-56789abcdef0\"\n";
+        let changed = compute_changed_lines(None, css_or_uuid);
+        assert!(scan_secrets("web/app.css", css_or_uuid, &changed).is_empty());
+
+        let legacy_openai = make_token("sk-", "8aB3cD9eF2gH7iJ4kL1mN6oP5qR0sT8uV3wX2yZ9AbCdEf12");
+        let pgp = ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].concat();
+        let content = format!("KEY={legacy_openai}\n{pgp}\n");
+        let changed = compute_changed_lines(None, &content);
+        let findings = scan_secrets("src/keys.txt", &content, &changed);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].rule_id, "secret.openai_key");
+        assert_eq!(findings[1].rule_id, "secret.private_key");
+
+        // Lockfiles are skipped
+        assert!(scan_secrets("Cargo.lock", &content, &changed).is_empty());
+        assert!(scan_secrets("web/package-lock.json", &content, &changed).is_empty());
     }
 
     #[test]

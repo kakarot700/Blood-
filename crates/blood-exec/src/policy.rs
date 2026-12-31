@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
 const MAX_EVAL_DEPTH: usize = 8;
+const MAX_AST_DEPTH: usize = 256;
 
 /// Configurable toggles for built-in destructive-command AST rules plus custom `PolicyRule`s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +187,9 @@ impl CommandPolicyGuard {
             return Ok(decision);
         }
 
+        let normalized_script = strip_shell_line_continuations(script);
+        let script = normalized_script.as_str();
+
         let mut parser = Parser::new();
         let language = tree_sitter_bash::LANGUAGE.into();
         parser
@@ -205,7 +209,7 @@ impl CommandPolicyGuard {
             });
         }
 
-        if let Some(denial) = self.walk_node(tree.root_node(), script.as_bytes(), state, depth) {
+        if let Some(denial) = self.walk_node(tree.root_node(), script.as_bytes(), state, depth, 0) {
             return Ok(denial);
         }
 
@@ -218,11 +222,27 @@ impl CommandPolicyGuard {
         src: &[u8],
         state: &mut WalkState,
         depth: usize,
+        ast_depth: usize,
     ) -> Option<PolicyDecision> {
+        if ast_depth > MAX_AST_DEPTH {
+            return Some(PolicyDecision::Deny {
+                rule: "ast_depth_limit".to_owned(),
+                reason: format!(
+                    "shell script AST nesting exceeded maximum depth of {MAX_AST_DEPTH}"
+                ),
+                command: node_text(node, src).chars().take(120).collect(),
+                resolved_cwd: state.cwd.current.clone(),
+            });
+        }
+        let next_ast_depth = ast_depth + 1;
         match node.kind() {
-            "list" => self.walk_list(node, src, state, depth),
-            "if_statement" | "case_statement" => self.walk_branching(node, src, state, depth),
-            "redirected_statement" => self.walk_redirected_statement(node, src, state, depth),
+            "list" => self.walk_list(node, src, state, depth, next_ast_depth),
+            "if_statement" | "case_statement" => {
+                self.walk_branching(node, src, state, depth, next_ast_depth)
+            }
+            "redirected_statement" => {
+                self.walk_redirected_statement(node, src, state, depth, next_ast_depth)
+            }
             "pipeline" => {
                 if let Some(denial) = self.check_pipeline(node, src, state) {
                     return Some(denial);
@@ -232,7 +252,9 @@ impl CommandPolicyGuard {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     let mut stage_state = state.clone();
-                    if let Some(denial) = self.walk_node(child, src, &mut stage_state, depth) {
+                    if let Some(denial) =
+                        self.walk_node(child, src, &mut stage_state, depth, next_ast_depth)
+                    {
                         return Some(denial);
                     }
                 }
@@ -242,7 +264,9 @@ impl CommandPolicyGuard {
                 let mut sub_state = state.clone();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    if let Some(denial) = self.walk_node(child, src, &mut sub_state, depth) {
+                    if let Some(denial) =
+                        self.walk_node(child, src, &mut sub_state, depth, next_ast_depth)
+                    {
                         return Some(denial);
                     }
                 }
@@ -257,7 +281,9 @@ impl CommandPolicyGuard {
                 let mut sub_state = state.clone();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    if let Some(denial) = self.walk_node(child, src, &mut sub_state, depth) {
+                    if let Some(denial) =
+                        self.walk_node(child, src, &mut sub_state, depth, next_ast_depth)
+                    {
                         return Some(denial);
                     }
                 }
@@ -267,18 +293,18 @@ impl CommandPolicyGuard {
                 if let Some(denial) = self.check_file_redirect(node, src, &state.cwd) {
                     return Some(denial);
                 }
-                self.walk_embedded_substitutions(node, src, state, depth)
+                self.walk_embedded_substitutions(node, src, state, depth, next_ast_depth)
             }
             "command" => {
                 if let Some(denial) = self.check_simple_command(node, src, state, depth) {
                     return Some(denial);
                 }
-                self.walk_embedded_substitutions(node, src, state, depth)
+                self.walk_embedded_substitutions(node, src, state, depth, next_ast_depth)
             }
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    if let Some(denial) = self.walk_node(child, src, state, depth) {
+                    if let Some(denial) = self.walk_node(child, src, state, depth, next_ast_depth) {
                         return Some(denial);
                     }
                 }
@@ -293,7 +319,18 @@ impl CommandPolicyGuard {
         src: &[u8],
         state: &mut WalkState,
         depth: usize,
+        ast_depth: usize,
     ) -> Option<PolicyDecision> {
+        if ast_depth > MAX_AST_DEPTH {
+            return Some(PolicyDecision::Deny {
+                rule: "ast_depth_limit".to_owned(),
+                reason: format!(
+                    "shell script AST nesting exceeded maximum depth of {MAX_AST_DEPTH}"
+                ),
+                command: node_text(node, src).chars().take(120).collect(),
+                resolved_cwd: state.cwd.current.clone(),
+            });
+        }
         let mut is_or_list = false;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -306,7 +343,7 @@ impl CommandPolicyGuard {
         if !is_or_list {
             let mut named_cursor = node.walk();
             for child in node.named_children(&mut named_cursor) {
-                if let Some(denial) = self.walk_node(child, src, state, depth) {
+                if let Some(denial) = self.walk_node(child, src, state, depth, ast_depth + 1) {
                     return Some(denial);
                 }
             }
@@ -320,7 +357,7 @@ impl CommandPolicyGuard {
         let children: Vec<Node<'_>> = node.named_children(&mut named_cursor).collect();
         if children.len() < 2 {
             for child in children {
-                if let Some(denial) = self.walk_node(child, src, state, depth) {
+                if let Some(denial) = self.walk_node(child, src, state, depth, ast_depth + 1) {
                     return Some(denial);
                 }
             }
@@ -328,13 +365,17 @@ impl CommandPolicyGuard {
         }
 
         let mut left_state = state.clone();
-        if let Some(denial) = self.walk_node(children[0], src, &mut left_state, depth) {
+        if let Some(denial) =
+            self.walk_node(children[0], src, &mut left_state, depth, ast_depth + 1)
+        {
             return Some(denial);
         }
 
         let mut right_state = state.clone();
         for child in &children[1..] {
-            if let Some(denial) = self.walk_node(*child, src, &mut right_state, depth) {
+            if let Some(denial) =
+                self.walk_node(*child, src, &mut right_state, depth, ast_depth + 1)
+            {
                 return Some(denial);
             }
         }
@@ -356,13 +397,16 @@ impl CommandPolicyGuard {
         src: &[u8],
         state: &mut WalkState,
         depth: usize,
+        ast_depth: usize,
     ) -> Option<PolicyDecision> {
         let before_cwd = state.cwd.current.clone();
         let mut any_cwd_changed = false;
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             let mut branch_state = state.clone();
-            if let Some(denial) = self.walk_node(child, src, &mut branch_state, depth) {
+            if let Some(denial) =
+                self.walk_node(child, src, &mut branch_state, depth, ast_depth + 1)
+            {
                 return Some(denial);
             }
             if branch_state.cwd.current != before_cwd || branch_state.cwd.tainted {
@@ -381,12 +425,13 @@ impl CommandPolicyGuard {
         src: &[u8],
         state: &mut WalkState,
         depth: usize,
+        ast_depth: usize,
     ) -> Option<PolicyDecision> {
         let mut body_is_shell = false;
         if let Some(body) = node.child_by_field_name("body") {
-            let names = extract_stage_command_names(body, src);
+            let names = extract_stage_command_names(body, src, 0);
             body_is_shell = names.iter().any(|n| is_shell_interpreter(n));
-            if let Some(denial) = self.walk_node(body, src, state, depth) {
+            if let Some(denial) = self.walk_node(body, src, state, depth, ast_depth + 1) {
                 return Some(denial);
             }
         }
@@ -405,7 +450,7 @@ impl CommandPolicyGuard {
             if matches!(child.kind(), "heredoc_redirect" | "herestring_redirect") {
                 continue;
             }
-            if let Some(denial) = self.walk_node(child, src, state, depth) {
+            if let Some(denial) = self.walk_node(child, src, state, depth, ast_depth + 1) {
                 return Some(denial);
             }
         }
@@ -474,13 +519,26 @@ impl CommandPolicyGuard {
         src: &[u8],
         state: &WalkState,
         depth: usize,
+        ast_depth: usize,
     ) -> Option<PolicyDecision> {
+        if ast_depth > MAX_AST_DEPTH {
+            return Some(PolicyDecision::Deny {
+                rule: "ast_depth_limit".to_owned(),
+                reason: format!(
+                    "shell script AST nesting exceeded maximum depth of {MAX_AST_DEPTH}"
+                ),
+                command: node_text(node, src).chars().take(120).collect(),
+                resolved_cwd: state.cwd.current.clone(),
+            });
+        }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             match child.kind() {
                 "command_substitution" | "process_substitution" | "subshell" => {
                     let mut sub_state = state.clone();
-                    if let Some(denial) = self.walk_node(child, src, &mut sub_state, depth) {
+                    if let Some(denial) =
+                        self.walk_node(child, src, &mut sub_state, depth, ast_depth + 1)
+                    {
                         return Some(denial);
                     }
                 }
@@ -488,13 +546,15 @@ impl CommandPolicyGuard {
                     if let Some(denial) = self.check_file_redirect(child, src, &state.cwd) {
                         return Some(denial);
                     }
-                    if let Some(denial) = self.walk_embedded_substitutions(child, src, state, depth)
+                    if let Some(denial) =
+                        self.walk_embedded_substitutions(child, src, state, depth, ast_depth + 1)
                     {
                         return Some(denial);
                     }
                 }
                 _ => {
-                    if let Some(denial) = self.walk_embedded_substitutions(child, src, state, depth)
+                    if let Some(denial) =
+                        self.walk_embedded_substitutions(child, src, state, depth, ast_depth + 1)
                     {
                         return Some(denial);
                     }
@@ -520,16 +580,19 @@ impl CommandPolicyGuard {
 
         let mut seen_downloader = false;
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            let stage_cmds = extract_stage_command_names(child, src);
-            if seen_downloader
+        for (stage_idx, child) in node.named_children(&mut cursor).enumerate() {
+            let stage_cmds = extract_stage_command_names(child, src, 0);
+            if stage_idx > 0
                 && let Some(shell) = stage_cmds.iter().find(|c| is_shell_interpreter(c))
             {
+                let reason = if seen_downloader {
+                    format!("remote download piped directly into shell interpreter '{shell}'")
+                } else {
+                    format!("command output piped directly into shell interpreter '{shell}'")
+                };
                 return Some(PolicyDecision::Deny {
                     rule: "pipe_to_shell".to_owned(),
-                    reason: format!(
-                        "remote download piped directly into shell interpreter '{shell}'"
-                    ),
+                    reason,
                     command: raw_pipeline.to_owned(),
                     resolved_cwd: state.cwd.current.clone(),
                 });
@@ -552,7 +615,7 @@ impl CommandPolicyGuard {
             return None;
         }
 
-        let self_calls = count_command_invocations(body_node, src, fn_name);
+        let self_calls = count_command_invocations(body_node, src, fn_name, 0);
         let has_background_or_pipe = body_text.contains('&') || body_text.contains('|');
         if self_calls >= 2 && has_background_or_pipe {
             return Some(PolicyDecision::Deny {
@@ -643,7 +706,7 @@ impl CommandPolicyGuard {
             if is_shell_interpreter(base) {
                 if self.config.block_pipe_to_shell
                     && !self.matches_custom_allow(raw_cmd, Some("pipe_to_shell"))
-                    && contains_process_sub_downloader(node, src)
+                    && contains_process_sub_downloader(node, src, 0)
                 {
                     return Some(PolicyDecision::Deny {
                         rule: "pipe_to_shell".to_owned(),
@@ -674,7 +737,23 @@ impl CommandPolicyGuard {
             return None;
         }
 
-        let (cmd_tok, arg_toks) = unwrap_command_prefix(tokens);
+        // Inspect any `env -S` / `--split-string` payloads before prefix unwrapping discards them.
+        let (cmd_tok, arg_toks, env_split_payloads) = unwrap_command_prefix_full(tokens);
+        for payload in env_split_payloads {
+            let mut sub_state = state.clone();
+            match self.evaluate_with_state(&payload, &mut sub_state, depth + 1) {
+                Ok(PolicyDecision::Allow) => {}
+                Ok(denial) => return Some(denial),
+                Err(err) => {
+                    return Some(PolicyDecision::Deny {
+                        rule: "parse_error".to_owned(),
+                        reason: format!("failed to evaluate `env -S` payload: {err}"),
+                        command: raw_cmd.to_owned(),
+                        resolved_cwd: state.cwd.current.clone(),
+                    });
+                }
+            }
+        }
         if cmd_tok.text.is_empty() {
             return None;
         }
@@ -846,7 +925,7 @@ impl CommandPolicyGuard {
                 break;
             }
         }
-        let inner = &arg_toks[idx..];
+        let inner = arg_toks.get(idx..)?;
         if inner.is_empty() {
             return None;
         }
@@ -931,25 +1010,34 @@ impl CommandPolicyGuard {
                 idx += 1;
             } else if matches!(a, "-exec" | "-execdir" | "-ok" | "-okdir") {
                 idx += 1;
-                let mut exec_tokens = Vec::new();
+                let mut raw_exec_tokens = Vec::new();
                 while idx < args.len() {
                     let tok = args[idx].as_str();
                     idx += 1;
                     if tok == ";" || tok == "+" {
                         break;
                     }
-                    let substituted = if tok == "{}" {
-                        search_paths[0].to_owned()
-                    } else {
-                        tok.to_owned()
-                    };
-                    exec_tokens.push(ResolvedToken::literal(substituted));
+                    raw_exec_tokens.push(tok);
                 }
-                if !exec_tokens.is_empty()
-                    && let Some(denial) =
-                        self.check_command_tokens(raw_cmd, &exec_tokens, state, depth + 1)
-                {
-                    return Some(denial);
+                if !raw_exec_tokens.is_empty() {
+                    for path in &search_paths {
+                        let exec_tokens: Vec<ResolvedToken> = raw_exec_tokens
+                            .iter()
+                            .map(|tok| {
+                                let substituted = if tok.contains("{}") {
+                                    tok.replace("{}", path)
+                                } else {
+                                    (*tok).to_owned()
+                                };
+                                ResolvedToken::literal(substituted)
+                            })
+                            .collect();
+                        if let Some(denial) =
+                            self.check_command_tokens(raw_cmd, &exec_tokens, state, depth + 1)
+                        {
+                            return Some(denial);
+                        }
+                    }
                 }
             } else {
                 idx += 1;
@@ -1142,16 +1230,32 @@ impl CommandPolicyGuard {
 
         if base_cmd == "dd" {
             for arg in args {
-                if let Some(target) = arg.strip_prefix("of=")
-                    && target.starts_with("/dev/")
-                    && target != "/dev/null"
-                {
-                    return Some(PolicyDecision::Deny {
-                        rule: "disk_device_hazard".to_owned(),
-                        reason: format!("raw device write via `dd {arg}` is blocked"),
-                        command: raw_cmd.to_owned(),
-                        resolved_cwd: cwd.current.clone(),
-                    });
+                if let Some(target) = arg.strip_prefix("of=") {
+                    if matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+                        continue;
+                    }
+                    if target.starts_with("/dev/") {
+                        return Some(PolicyDecision::Deny {
+                            rule: "disk_device_hazard".to_owned(),
+                            reason: format!("raw device write via `dd {arg}` is blocked"),
+                            command: raw_cmd.to_owned(),
+                            resolved_cwd: cwd.current.clone(),
+                        });
+                    }
+                    let (resolved, trusted) = cwd.resolve_checked(target);
+                    if !trusted || !is_within_workspace(&resolved, &self.workspace_root) {
+                        return Some(PolicyDecision::Deny {
+                            rule: "disk_device_hazard".to_owned(),
+                            reason: format!(
+                                "dd output target '{}' resolves to '{}' outside workspace '{}'",
+                                target,
+                                resolved.display(),
+                                self.workspace_root.display()
+                            ),
+                            command: raw_cmd.to_owned(),
+                            resolved_cwd: cwd.current.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -1159,11 +1263,25 @@ impl CommandPolicyGuard {
         if base_cmd == "chmod" {
             let mut recursive = false;
             let mut permissive_mode = false;
+            let mut end_of_flags = false;
             let mut targets = Vec::new();
             for arg in args {
-                if arg == "-R" || arg == "--recursive" {
+                if !end_of_flags && arg == "--" {
+                    end_of_flags = true;
+                    continue;
+                }
+                if !end_of_flags && arg == "--recursive" {
                     recursive = true;
-                } else if arg.starts_with('-') {
+                } else if !end_of_flags
+                    && arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.len() > 1
+                {
+                    if arg[1..].contains('R') {
+                        recursive = true;
+                    }
+                    continue;
+                } else if !end_of_flags && arg.starts_with('-') {
                     continue;
                 } else if !permissive_mode
                     && (arg == "777" || arg == "0777" || arg == "a+rwx" || arg == "ugo+rwx")
@@ -1525,24 +1643,69 @@ fn resolve_bash_word(node: Node<'_>, src: &[u8]) -> ResolvedToken {
             }
             ResolvedToken { text, is_dynamic }
         }
-        "simple_expansion" | "expansion" | "command_substitution" | "process_substitution" => {
+        "simple_expansion"
+        | "expansion"
+        | "command_substitution"
+        | "process_substitution"
+        | "brace_expression"
+        | "extglob_pattern" => ResolvedToken {
+            text: node_text(node, src).trim().to_owned(),
+            is_dynamic: true,
+        },
+        "word" => {
+            let raw = node_text(node, src).trim();
             ResolvedToken {
-                text: node_text(node, src).trim().to_owned(),
-                is_dynamic: true,
+                text: unescape_bare_word(raw),
+                is_dynamic: has_unescaped_glob_or_brace(raw),
             }
         }
-        "word" => ResolvedToken::literal(unescape_bare_word(node_text(node, src).trim())),
-        _ => ResolvedToken::literal(unquote_token(node_text(node, src))),
+        _ => {
+            let raw = node_text(node, src).trim();
+            ResolvedToken {
+                text: unquote_token(raw),
+                is_dynamic: has_unescaped_glob_or_brace(raw),
+            }
+        }
     }
+}
+
+fn has_unescaped_glob_or_brace(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    let mut saw_unescaped_lbrace = false;
+    let mut saw_brace_sep = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let _ = chars.next();
+            continue;
+        }
+        if matches!(ch, '*' | '?' | '[') {
+            return true;
+        }
+        if ch == '{' {
+            saw_unescaped_lbrace = true;
+        } else if saw_unescaped_lbrace && (ch == ',' || (ch == '.' && chars.peek() == Some(&'.'))) {
+            saw_brace_sep = true;
+        } else if saw_unescaped_lbrace && ch == '}' && saw_brace_sep {
+            return true;
+        }
+    }
+    false
 }
 
 fn unescape_bare_word(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
+            match chars.next() {
+                Some('\n') => {}
+                Some('\r') => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                Some(next) => out.push(next),
+                None => {}
             }
         } else {
             out.push(ch);
@@ -1553,16 +1716,22 @@ fn unescape_bare_word(raw: &str) -> String {
 
 fn unescape_double_quoted(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            if let Some(next) = chars.next() {
-                if matches!(next, '"' | '\\' | '$' | '`') {
-                    out.push(next);
-                } else {
+            match chars.next() {
+                Some('\n') => {}
+                Some('\r') => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                Some(next) if matches!(next, '"' | '\\' | '$' | '`') => out.push(next),
+                Some(next) => {
                     out.push('\\');
                     out.push(next);
                 }
+                None => {}
             }
         } else {
             out.push(ch);
@@ -1573,16 +1742,99 @@ fn unescape_double_quoted(raw: &str) -> String {
 
 fn unescape_ansi_c(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.next() {
+                Some('a') => out.push('\x07'),
+                Some('b') => out.push('\x08'),
+                Some('e' | 'E') => out.push('\x1b'),
+                Some('f') => out.push('\x0c'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
+                Some('v') => out.push('\x0b'),
                 Some('\\') => out.push('\\'),
                 Some('\'') => out.push('\''),
                 Some('"') => out.push('"'),
+                Some('?') => out.push('?'),
+                Some('x') => {
+                    let mut hex = String::with_capacity(2);
+                    for _ in 0..2 {
+                        if let Some(&c) = chars.peek()
+                            && c.is_ascii_hexdigit()
+                        {
+                            hex.push(c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                        out.push(char::from(byte));
+                    } else {
+                        out.push_str("\\x");
+                    }
+                }
+                Some('u') => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(&c) = chars.peek()
+                            && c.is_ascii_hexdigit()
+                        {
+                            hex.push(c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(decoded) =
+                        u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                    {
+                        out.push(decoded);
+                    } else {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+                Some('U') => {
+                    let mut hex = String::with_capacity(8);
+                    for _ in 0..8 {
+                        if let Some(&c) = chars.peek()
+                            && c.is_ascii_hexdigit()
+                        {
+                            hex.push(c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(decoded) =
+                        u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                    {
+                        out.push(decoded);
+                    } else {
+                        out.push_str("\\U");
+                        out.push_str(&hex);
+                    }
+                }
+                Some(oct @ '0'..='7') => {
+                    let mut oct_str = String::with_capacity(3);
+                    oct_str.push(oct);
+                    for _ in 0..2 {
+                        if let Some(&c) = chars.peek()
+                            && matches!(c, '0'..='7')
+                        {
+                            oct_str.push(c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(val) = u16::from_str_radix(&oct_str, 8) {
+                        out.push(char::from((val & 0xff) as u8));
+                    }
+                }
                 Some(other) => out.push(other),
                 None => {}
             }
@@ -1597,10 +1849,110 @@ fn looks_dynamic_command(cmd: &str) -> bool {
     cmd.starts_with('$') || cmd.contains("$(") || cmd.contains('`')
 }
 
+fn strip_shell_line_continuations(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut chars = script.chars().peekable();
+    let mut in_single = false;
+    let mut in_ansi_c = false;
+    let mut in_double = false;
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            out.push(ch);
+        } else if in_ansi_c {
+            if ch == '\\' {
+                out.push(ch);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                if ch == '\'' {
+                    in_ansi_c = false;
+                }
+                out.push(ch);
+            }
+        } else if in_double {
+            if ch == '\\' {
+                match chars.peek() {
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    Some('\r') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    }
+                    Some(_) => {
+                        out.push(ch);
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    }
+                    None => out.push(ch),
+                }
+            } else {
+                if ch == '"' {
+                    in_double = false;
+                }
+                out.push(ch);
+            }
+        } else {
+            match ch {
+                '$' if chars.peek() == Some(&'\'') => {
+                    in_ansi_c = true;
+                    out.push(ch);
+                    if let Some(q) = chars.next() {
+                        out.push(q);
+                    }
+                }
+                '\'' => {
+                    in_single = true;
+                    out.push(ch);
+                }
+                '"' => {
+                    in_double = true;
+                    out.push(ch);
+                }
+                '\\' => match chars.peek() {
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    Some('\r') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    }
+                    Some(_) => {
+                        out.push(ch);
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    }
+                    None => out.push(ch),
+                },
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
 fn unwrap_command_prefix(tokens: &[ResolvedToken]) -> (&ResolvedToken, &[ResolvedToken]) {
+    let (cmd, args, _) = unwrap_command_prefix_full(tokens);
+    (cmd, args)
+}
+
+fn unwrap_command_prefix_full(
+    tokens: &[ResolvedToken],
+) -> (&ResolvedToken, &[ResolvedToken], Vec<String>) {
     static EMPTY_TOKEN: std::sync::LazyLock<ResolvedToken> =
         std::sync::LazyLock::new(|| ResolvedToken::literal(String::new()));
 
+    let mut env_split_payloads = Vec::new();
     let mut idx = 0;
     while idx < tokens.len() {
         if tokens[idx].is_dynamic {
@@ -1669,16 +2021,34 @@ fn unwrap_command_prefix(tokens: &[ResolvedToken]) -> (&ResolvedToken, &[Resolve
                         idx += 1;
                         break;
                     }
-                    if matches!(
+                    if matches!(a, "-S" | "--split-string") {
+                        if let Some(val) = tokens.get(idx + 1) {
+                            let mut combined = val.text.clone();
+                            if let Some(rest) = tokens.get(idx + 2..) {
+                                for r in rest {
+                                    combined.push(' ');
+                                    combined.push_str(&r.text);
+                                }
+                            }
+                            env_split_payloads.push(combined);
+                        }
+                        idx += 2;
+                    } else if let Some(val) = a
+                        .strip_prefix("--split-string=")
+                        .or_else(|| a.strip_prefix("-S").filter(|s| !s.is_empty()))
+                    {
+                        let mut combined = val.to_owned();
+                        if let Some(rest) = tokens.get(idx + 1..) {
+                            for r in rest {
+                                combined.push(' ');
+                                combined.push_str(&r.text);
+                            }
+                        }
+                        env_split_payloads.push(combined);
+                        idx += 1;
+                    } else if matches!(
                         a,
-                        "-u" | "-C"
-                            | "-S"
-                            | "-P"
-                            | "-a"
-                            | "--unset"
-                            | "--chdir"
-                            | "--split-string"
-                            | "--argv0"
+                        "-u" | "-C" | "-P" | "-a" | "--unset" | "--chdir" | "--argv0"
                     ) {
                         idx += 2;
                     } else if a.starts_with('-') || is_env_assignment(a) {
@@ -1779,9 +2149,9 @@ fn unwrap_command_prefix(tokens: &[ResolvedToken]) -> (&ResolvedToken, &[Resolve
         }
     }
     if idx < tokens.len() {
-        (&tokens[idx], &tokens[idx + 1..])
+        (&tokens[idx], &tokens[idx + 1..], env_split_payloads)
     } else {
-        (&EMPTY_TOKEN, &[])
+        (&EMPTY_TOKEN, &[], env_split_payloads)
     }
 }
 
@@ -1802,15 +2172,19 @@ fn extract_shell_c_script(args: &[String]) -> Option<&str> {
             idx += 1;
             break;
         }
+        if matches!(a, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+            idx += 2;
+            continue;
+        }
         if a == "-c" || a == "--command" {
             saw_c = true;
             idx += 1;
-            break;
+            continue;
         }
         if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 && a[1..].contains('c') {
             saw_c = true;
             idx += 1;
-            break;
+            continue;
         }
         if a.starts_with('-') || a.starts_with('+') {
             idx += 1;
@@ -1825,7 +2199,10 @@ fn extract_shell_c_script(args: &[String]) -> Option<&str> {
     }
 }
 
-fn extract_stage_command_names(node: Node<'_>, src: &[u8]) -> Vec<String> {
+fn extract_stage_command_names(node: Node<'_>, src: &[u8], ast_depth: usize) -> Vec<String> {
+    if ast_depth > MAX_AST_DEPTH {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     match node.kind() {
         "command" => {
@@ -1837,13 +2214,13 @@ fn extract_stage_command_names(node: Node<'_>, src: &[u8]) -> Vec<String> {
         }
         "redirected_statement" => {
             if let Some(body) = node.child_by_field_name("body") {
-                out.extend(extract_stage_command_names(body, src));
+                out.extend(extract_stage_command_names(body, src, ast_depth + 1));
             }
         }
         "subshell" | "compound_statement" | "list" | "pipeline" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                out.extend(extract_stage_command_names(child, src));
+                out.extend(extract_stage_command_names(child, src, ast_depth + 1));
             }
         }
         _ => {}
@@ -1851,25 +2228,36 @@ fn extract_stage_command_names(node: Node<'_>, src: &[u8]) -> Vec<String> {
     out
 }
 
-fn contains_process_sub_downloader(node: Node<'_>, src: &[u8]) -> bool {
+fn contains_process_sub_downloader(node: Node<'_>, src: &[u8], ast_depth: usize) -> bool {
+    if ast_depth > MAX_AST_DEPTH {
+        return false;
+    }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() == "process_substitution" {
             let mut ps_cursor = child.walk();
             for ps_child in child.named_children(&mut ps_cursor) {
-                let cmds = extract_stage_command_names(ps_child, src);
+                let cmds = extract_stage_command_names(ps_child, src, ast_depth + 1);
                 if cmds.iter().any(|c| is_downloader(c)) {
                     return true;
                 }
             }
-        } else if contains_process_sub_downloader(child, src) {
+        } else if contains_process_sub_downloader(child, src, ast_depth + 1) {
             return true;
         }
     }
     false
 }
 
-fn count_command_invocations(node: Node<'_>, src: &[u8], target_name: &str) -> usize {
+fn count_command_invocations(
+    node: Node<'_>,
+    src: &[u8],
+    target_name: &str,
+    ast_depth: usize,
+) -> usize {
+    if ast_depth > MAX_AST_DEPTH {
+        return 0;
+    }
     let mut count = 0;
     if node.kind() == "command"
         && let Some(name_node) = node.child_by_field_name("name")
@@ -1879,7 +2267,7 @@ fn count_command_invocations(node: Node<'_>, src: &[u8], target_name: &str) -> u
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        count += count_command_invocations(child, src, target_name);
+        count += count_command_invocations(child, src, target_name, ast_depth + 1);
     }
     count
 }
@@ -2002,6 +2390,120 @@ mod tests {
             denied,
             PolicyDecision::Deny { ref rule, .. } if rule == "deny-npm-publish"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn xargs_dangling_flag_does_not_panic() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(guard.evaluate("xargs -I")?.is_allowed());
+        assert!(guard.evaluate("xargs -n")?.is_allowed());
+        assert!(guard.evaluate("xargs --replace")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_ansi_c_hex_octal_unicode_obfuscated_rm() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(!guard.evaluate("$'\\x72\\x6d' -rf /")?.is_allowed());
+        assert!(!guard.evaluate("$'\\162\\155' -rf /")?.is_allowed());
+        assert!(!guard.evaluate("$'\\u0072\\u006d' -rf /")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_glob_and_brace_expansion_commands() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(!guard.evaluate("/b?n/r? -rf /")?.is_allowed());
+        assert!(!guard.evaluate("/bin/r* -rf /")?.is_allowed());
+        assert!(!guard.evaluate("/bin/[r]m -rf /")?.is_allowed());
+        assert!(!guard.evaluate("{rm,-rf,/}")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_env_split_string_bypass() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(!guard.evaluate("env -S 'rm -rf /'")?.is_allowed());
+        assert!(
+            !guard
+                .evaluate("env --split-string='rm -rf /'")?
+                .is_allowed()
+        );
+        assert!(!guard.evaluate("sudo env -S 'rm -rf /'")?.is_allowed());
+        assert!(!guard.evaluate("env -S 'rm -rf' /")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_shell_c_option_variants() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(!guard.evaluate("bash -c -- 'rm -rf /'")?.is_allowed());
+        assert!(!guard.evaluate("sh -c -e 'rm -rf /'")?.is_allowed());
+        assert!(!guard.evaluate("sh -o errexit -c 'rm -rf /'")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_general_pipe_to_shell() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(
+            !guard
+                .evaluate("echo cm0gLXJmIC8= | base64 -d | sh")?
+                .is_allowed()
+        );
+        assert!(!guard.evaluate("cat script.txt | bash")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_line_continuation_obfuscation() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(!guard.evaluate("r\\\nm -rf /")?.is_allowed());
+        assert!(!guard.evaluate("\"r\\\nm\" -rf /")?.is_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_max_ast_depth_without_stack_overflow() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        let mut nested = String::from("true");
+        for _ in 0..300 {
+            nested = format!("( {nested} )");
+        }
+        let decision = guard.evaluate(&nested)?;
+        assert!(matches!(
+            decision,
+            PolicyDecision::Deny { ref rule, .. } if rule == "ast_depth_limit"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_find_multipath_braces_dd_outside_and_chmod_combined_flags() -> Result<()> {
+        let guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(
+            !guard
+                .evaluate("find ./safe /etc -exec rm -rf {} \\;")?
+                .is_allowed()
+        );
+        assert!(
+            !guard
+                .evaluate("find /etc -exec rm -rf {}/* \\;")?
+                .is_allowed()
+        );
+        assert!(
+            !guard
+                .evaluate("dd if=/dev/zero of=/etc/passwd bs=1M")?
+                .is_allowed()
+        );
+        assert!(
+            guard
+                .evaluate("dd if=/dev/zero of=./tmp.bin bs=1 count=1")?
+                .is_allowed()
+        );
+        assert!(!guard.evaluate("chmod -Rf 777 /etc")?.is_allowed());
+        assert!(!guard.evaluate("chmod -fR 777 /etc")?.is_allowed());
         Ok(())
     }
 }

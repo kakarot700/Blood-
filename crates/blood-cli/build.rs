@@ -13,12 +13,12 @@ fn main() {
         let head_path = git_dir.join("HEAD");
         if head_path.is_file() {
             println!("cargo:rerun-if-changed=../../.git/HEAD");
-            if let Ok(head_contents) = std::fs::read_to_string(&head_path) {
-                if let Some(ref_rel) = head_contents.trim().strip_prefix("ref: ") {
-                    let ref_path = git_dir.join(ref_rel);
-                    if ref_path.is_file() {
-                        println!("cargo:rerun-if-changed=../../.git/{ref_rel}");
-                    }
+            if let Ok(head_contents) = std::fs::read_to_string(&head_path)
+                && let Some(ref_rel) = head_contents.trim().strip_prefix("ref: ")
+            {
+                let ref_path = git_dir.join(ref_rel);
+                if ref_path.is_file() {
+                    println!("cargo:rerun-if-changed=../../.git/{ref_rel}");
                 }
             }
         }

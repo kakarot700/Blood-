@@ -2,7 +2,7 @@
 //!
 //! Configuration precedence: CLI flags > `.blood.toml` > `.blood/config.json` > built-in defaults.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use blood_core::{BloodConfig, PolicyEffect, PolicyRule};
 use blood_exec::SeccompProfile;
 use blood_proxy::DEFAULT_NO_PROXY;
@@ -196,6 +196,14 @@ pub fn load_blood_toml(root: &Path) -> Result<Option<BloodTomlFile>> {
         fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
     let parsed: BloodTomlFile =
         toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+    if let Some(cost) = parsed.breakers.max_cost_usd
+        && (!cost.is_finite() || cost < 0.0)
+    {
+        bail!(
+            "invalid breakers.max_cost_usd ({cost}) in {}: must be a finite non-negative number",
+            path.display()
+        );
+    }
     Ok(Some(parsed))
 }
 
@@ -301,7 +309,10 @@ pub fn load_and_apply_config(root: &Path, store: &mut BloodStore) -> Result<Effe
 /// Returns `true` if the file was created, `false` if it already existed.
 pub fn write_default_blood_toml_if_missing(root: &Path) -> Result<bool> {
     let path = root.join(BLOOD_TOML_FILE);
-    if path.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to follow symlink at {}", path.display());
+        }
         return Ok(false);
     }
     fs::write(&path, DEFAULT_BLOOD_TOML)
@@ -315,10 +326,20 @@ pub fn write_default_blood_toml_if_missing(root: &Path) -> Result<bool> {
 /// Returns `true` if `.gitignore` was created or updated, `false` if already present.
 pub fn ensure_gitignore_has_blood(root: &Path) -> Result<bool> {
     let path = root.join(".gitignore");
-    if !path.exists() {
-        fs::write(&path, ".blood/\n")
-            .with_context(|| format!("failed to create {}", path.display()))?;
-        return Ok(true);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at {}", path.display());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(&path, ".blood/\n")
+                .with_context(|| format!("failed to create {}", path.display()))?;
+            return Ok(true);
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
     }
 
     let existing =
@@ -338,4 +359,46 @@ pub fn ensure_gitignore_has_blood(root: &Path) -> Result<bool> {
     updated.push_str(".blood/\n");
     fs::write(&path, updated).with_context(|| format!("failed to update {}", path.display()))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_blood_toml_rejects_nan_inf_and_negative_max_cost_usd() -> Result<()> {
+        for bad in ["nan", "inf", "-1.0"] {
+            let dir = tempdir()?;
+            fs::write(
+                dir.path().join(BLOOD_TOML_FILE),
+                format!("[breakers]\nmax_cost_usd = {bad}\n"),
+            )?;
+            let res = load_blood_toml(dir.path());
+            assert!(
+                res.is_err(),
+                "expected load_blood_toml to reject max_cost_usd = {bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_targets_for_blood_toml_and_gitignore() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir()?;
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "original")?;
+
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws)?;
+        symlink(&outside, ws.join(".gitignore"))?;
+        symlink(&outside, ws.join(BLOOD_TOML_FILE))?;
+
+        assert!(ensure_gitignore_has_blood(&ws).is_err());
+        assert!(write_default_blood_toml_if_missing(&ws).is_err());
+        assert_eq!(fs::read_to_string(&outside)?, "original");
+        Ok(())
+    }
 }

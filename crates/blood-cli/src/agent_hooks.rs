@@ -270,20 +270,20 @@ fn build_hook_entry(agent: HookAgent) -> Value {
 }
 
 fn is_blood_hook_entry(val: &Value) -> bool {
-    if let Some(cmd) = val.get("command").and_then(Value::as_str) {
-        if cmd.contains("blood hook-event") {
-            return true;
-        }
+    if let Some(cmd) = val.get("command").and_then(Value::as_str)
+        && cmd.contains("blood hook-event")
+    {
+        return true;
     }
-    if let Some(arr) = val.get("hooks").and_then(Value::as_array) {
-        if arr.iter().any(|inner| {
+    if let Some(arr) = val.get("hooks").and_then(Value::as_array)
+        && arr.iter().any(|inner| {
             inner
                 .get("command")
                 .and_then(Value::as_str)
                 .is_some_and(|c| c.contains("blood hook-event"))
-        }) {
-            return true;
-        }
+        })
+    {
+        return true;
     }
     false
 }
@@ -453,10 +453,9 @@ fn apply_mcp_client_file(
         if let Some(servers) = root_obj
             .get_mut("mcpServers")
             .and_then(Value::as_object_mut)
+            && servers.remove("blood").is_some()
         {
-            if servers.remove("blood").is_some() {
-                changed = true;
-            }
+            changed = true;
         }
     } else {
         let servers_val = root_obj
@@ -567,15 +566,24 @@ fn unified_preview(path: &Path, before: &str, after: &str) -> String {
     out
 }
 
+/// Outcome returned by [`process_hook_event_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEventOutcome {
+    /// Optional JSON or message payload to emit on stdout/stderr.
+    pub output: Option<String>,
+    /// Process exit code (`0` for allow or JSON-denied hooks like Claude/Cursor; `2` for Windsurf deny).
+    pub exit_code: i32,
+}
+
 /// Processes a `blood hook-event <agent>` JSON payload from stdin.
 ///
 /// Guarantees:
 /// - Honors `BLOOD_BYPASS=1` (immediate exit `0`, 0 bytes output)
 /// - Fast path (<10ms, zero network calls)
-/// - Pre-tool shell commands run through `blood-exec` AST policy guard
-/// - Post-tool / stop events record a CAS checkpoint if inside an initialized `.blood/` workspace
+/// - Pre-tool shell commands run through `blood-exec` AST policy guard (with `.blood.toml` custom rules)
+/// - Post-tool / stop events record a lightweight checkpoint (hashing only the modified file when provided)
 /// - Fail-open: on ANY internal/IO/JSON/SQLite error, logs a single timestamped line to
-///   `<blood_home>/hook-errors.log` and returns `Ok(0)` (0 bytes stdout).
+///   `<blood_home>/hook-errors.log` and returns `0` (0 bytes stdout).
 pub fn execute_hook_event(agent_raw: &str, workspace_hint: &Path) -> i32 {
     if std::env::var("BLOOD_BYPASS").is_ok_and(|v| v.trim() == "1") {
         return 0;
@@ -587,12 +595,17 @@ pub fn execute_hook_event(agent_raw: &str, workspace_hint: &Path) -> i32 {
         return 0;
     }
 
-    match process_hook_event_payload(agent_raw, &input, workspace_hint) {
-        Ok(Some(deny_json)) => {
-            let _ = writeln!(io::stdout(), "{deny_json}");
-            0
+    match process_hook_event_detailed(agent_raw, &input, workspace_hint) {
+        Ok(outcome) => {
+            if let Some(out) = outcome.output {
+                if outcome.exit_code == 2 {
+                    let _ = writeln!(io::stderr(), "{out}");
+                } else {
+                    let _ = writeln!(io::stdout(), "{out}");
+                }
+            }
+            outcome.exit_code
         }
-        Ok(None) => 0,
         Err(err) => {
             log_hook_error(agent_raw, &err.to_string());
             let fail_open = crate::config::load_blood_toml(workspace_hint)
@@ -610,14 +623,27 @@ pub fn execute_hook_event(agent_raw: &str, workspace_hint: &Path) -> i32 {
 /// Returns `Ok(Some(json_str))` when a destructive command is denied by the AST policy guard,
 /// `Ok(None)` on allow/checkpoint (quiet-on-success), or `Err(...)` on internal/parse errors
 /// (which the outer fail-open wrapper logs to `hook-errors.log` and exits `0`).
+#[cfg(test)]
 pub fn process_hook_event_payload(
     agent_raw: &str,
     raw_json: &str,
     workspace_hint: &Path,
 ) -> Result<Option<String>> {
+    Ok(process_hook_event_detailed(agent_raw, raw_json, workspace_hint)?.output)
+}
+
+/// Detailed testable core of `blood hook-event <agent>` returning both output and exit code.
+pub fn process_hook_event_detailed(
+    agent_raw: &str,
+    raw_json: &str,
+    workspace_hint: &Path,
+) -> Result<HookEventOutcome> {
     let trimmed = raw_json.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(HookEventOutcome {
+            output: None,
+            exit_code: 0,
+        });
     }
 
     let payload: Value = serde_json::from_str(trimmed).context("invalid hook event JSON")?;
@@ -640,34 +666,123 @@ pub fn process_hook_event_payload(
 
     if is_pre_event {
         if let Some(cmd) = extract_shell_command(&payload) {
-            let guard = CommandPolicyGuard::new(&cwd, PolicyConfig::default());
+            let mut policy_cfg = PolicyConfig::default();
+            let config_root = find_blood_root(&cwd).unwrap_or_else(|| cwd.clone());
+            if let Ok(Some(toml_cfg)) = crate::config::load_blood_toml(&config_root) {
+                policy_cfg.custom_rules =
+                    toml_cfg.policy.rules.into_iter().map(Into::into).collect();
+            }
+            let guard = CommandPolicyGuard::new(&cwd, policy_cfg);
             if let PolicyDecision::Deny { rule, reason, .. } = guard.evaluate(&cmd)? {
-                let deny_payload = json!({
-                    "decision": "block",
-                    "continue": false,
-                    "reason": format!("Blood AST policy guard blocked command ({rule}): {reason}"),
-                    "rule": rule,
-                    "hookSpecificOutput": {
-                        "hookEventName": if event_name.is_empty() { "PreToolUse" } else { event_name },
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": format!("Blood AST policy guard blocked command ({rule}): {reason}")
+                let message = format!("Blood AST policy guard blocked command ({rule}): {reason}");
+                let agent = HookAgent::parse(agent_raw).ok();
+                return match agent {
+                    Some(HookAgent::Cursor) => {
+                        let deny_payload = json!({
+                            "permission": "deny",
+                            "userMessage": message,
+                            "agentMessage": message,
+                            "decision": "block",
+                            "rule": rule,
+                        });
+                        Ok(HookEventOutcome {
+                            output: Some(serde_json::to_string(&deny_payload)?),
+                            exit_code: 0,
+                        })
                     }
-                });
-                return Ok(Some(serde_json::to_string(&deny_payload)?));
+                    Some(HookAgent::Windsurf) => Ok(HookEventOutcome {
+                        output: Some(message),
+                        exit_code: 2,
+                    }),
+                    _ => {
+                        let deny_payload = json!({
+                            "decision": "block",
+                            "continue": false,
+                            "reason": message,
+                            "rule": rule,
+                            "hookSpecificOutput": {
+                                "hookEventName": if event_name.is_empty() { "PreToolUse" } else { event_name },
+                                "permissionDecision": "deny",
+                                "permissionDecisionReason": message
+                            }
+                        });
+                        Ok(HookEventOutcome {
+                            output: Some(serde_json::to_string(&deny_payload)?),
+                            exit_code: 0,
+                        })
+                    }
+                };
             }
         }
-        return Ok(None);
+        return Ok(HookEventOutcome {
+            output: None,
+            exit_code: 0,
+        });
     }
 
-    if is_post_or_stop_event(event_name) {
-        if let Some(blood_root) = find_blood_root(&cwd) {
-            let mut store = BloodStore::open(&blood_root)?;
-            let summary = format!("Hook checkpoint ({agent_raw}:{event_name})");
-            let _ = store.snapshot_working_tree(&summary, StepKind::Checkpoint, None)?;
+    if is_post_or_stop_event(event_name)
+        && let Some(blood_root) = find_blood_root(&cwd)
+    {
+        let mut store = BloodStore::open(&blood_root)?;
+        let summary = format!("Hook checkpoint ({agent_raw}:{event_name})");
+        // Keep hook-event on the <10ms hot path: only hash explicitly edited dirty paths
+        // instead of walking the entire repository synchronously.
+        if let Some(dirty_rel) = extract_dirty_file_path(&payload, &blood_root) {
+            let _ =
+                store.snapshot_working_tree(&summary, StepKind::Checkpoint, Some(&[dirty_rel]))?;
+        } else {
+            let meta = json!({
+                "agent": agent_raw,
+                "event": event_name,
+                "lightweight_checkpoint": true,
+            })
+            .to_string();
+            let _ = store.record_step(StepKind::Checkpoint, &summary, None, Some(&meta))?;
         }
     }
 
-    Ok(None)
+    Ok(HookEventOutcome {
+        output: None,
+        exit_code: 0,
+    })
+}
+
+fn extract_dirty_file_path(payload: &Value, blood_root: &Path) -> Option<PathBuf> {
+    let raw = payload
+        .get("file_path")
+        .or_else(|| payload.get("filePath"))
+        .or_else(|| payload.get("path"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            for container in ["tool_input", "input", "arguments", "args", "toolInput"] {
+                if let Some(p) = payload
+                    .get(container)
+                    .and_then(|v| {
+                        v.get("file_path")
+                            .or_else(|| v.get("filePath"))
+                            .or_else(|| v.get("path"))
+                            .or_else(|| v.get("target_file"))
+                    })
+                    .and_then(Value::as_str)
+                {
+                    return Some(p);
+                }
+            }
+            None
+        })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        candidate
+            .strip_prefix(blood_root)
+            .ok()
+            .map(Path::to_path_buf)
+    } else {
+        Some(candidate.to_path_buf())
+    }
 }
 
 fn is_pre_tool_event(event_name: &str) -> bool {
@@ -688,20 +803,19 @@ fn is_post_or_stop_event(event_name: &str) -> bool {
 }
 
 fn extract_shell_command(payload: &Value) -> Option<String> {
-    if let Some(cmd) = payload.get("command").and_then(Value::as_str) {
-        if !cmd.trim().is_empty() {
-            return Some(cmd.to_owned());
-        }
+    if let Some(cmd) = payload.get("command").and_then(Value::as_str)
+        && !cmd.trim().is_empty()
+    {
+        return Some(cmd.to_owned());
     }
     for container in ["tool_input", "input", "arguments", "args", "toolInput"] {
         if let Some(cmd) = payload
             .get(container)
             .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
             .and_then(Value::as_str)
+            && !cmd.trim().is_empty()
         {
-            if !cmd.trim().is_empty() {
-                return Some(cmd.to_owned());
-            }
+            return Some(cmd.to_owned());
         }
     }
     None
@@ -809,6 +923,49 @@ mod tests {
             tmp.path(),
         )?;
         assert!(allow.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn hook_event_emits_cursor_and_windsurf_deny_formats_and_honors_blood_toml_rules() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        fs::write(
+            tmp.path().join(".blood.toml"),
+            r#"
+[policy]
+[[policy.rules]]
+id = "deny-prod-deploy"
+description = "Block prod deploys"
+pattern = "deploy-prod"
+effect = "deny"
+enabled = true
+"#,
+        )?;
+
+        // Cursor expects {"permission": "deny", ...} with exit code 0.
+        let cursor_out = process_hook_event_detailed(
+            "cursor",
+            r#"{"event":"beforeShellExecution","command":"deploy-prod --all"}"#,
+            tmp.path(),
+        )?;
+        assert_eq!(cursor_out.exit_code, 0);
+        let cursor_json: Value = serde_json::from_str(
+            cursor_out
+                .output
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("expected cursor deny JSON"))?,
+        )?;
+        assert_eq!(cursor_json["permission"], "deny");
+
+        // Windsurf expects exit code 2.
+        let windsurf_out = process_hook_event_detailed(
+            "windsurf",
+            r#"{"event":"pre_run_command","command":"deploy-prod --all"}"#,
+            tmp.path(),
+        )?;
+        assert_eq!(windsurf_out.exit_code, 2);
+        assert!(windsurf_out.output.is_some());
         Ok(())
     }
 }

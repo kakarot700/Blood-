@@ -12,11 +12,63 @@ pub const BEGIN_MARKER: &str = "# BEGIN BLOOD MANAGED HOOK";
 /// Closing marker for the Blood-managed section inside `.git/hooks/pre-commit`.
 pub const END_MARKER: &str = "# END BLOOD MANAGED HOOK";
 
-/// Managed hook body executed on `git commit`.
-const MANAGED_BLOCK: &str = "\
-# BEGIN BLOOD MANAGED HOOK
-blood verify --staged
-# END BLOOD MANAGED HOOK";
+/// Generates the managed hook block executed on `git commit`, preferring `blood` on `PATH`
+/// and falling back to the resolved executable path when `PATH` is minimal (e.g. GUI Git clients).
+fn build_managed_block() -> String {
+    let exe_fallback = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .filter(|s| !s.is_empty());
+
+    match exe_fallback {
+        Some(exe) => {
+            let escaped = exe.replace('\'', "'\\''");
+            format!(
+                "{BEGIN_MARKER}\n\
+if command -v blood >/dev/null 2>&1; then\n\
+  blood verify --staged\n\
+elif [ -x '{escaped}' ]; then\n\
+  '{escaped}' verify --staged\n\
+else\n\
+  echo \"blood: binary not found in PATH\" >&2\n\
+  exit 1\n\
+fi\n\
+{END_MARKER}"
+            )
+        }
+        None => format!("{BEGIN_MARKER}\nblood verify --staged\n{END_MARKER}"),
+    }
+}
+
+/// Returns `true` if `content` has no shebang or uses a POSIX-compatible shell shebang.
+fn is_posix_shell_hook(content: &str) -> bool {
+    let Some(first_line) = content.lines().next() else {
+        return true;
+    };
+    let trimmed = first_line.trim();
+    let Some(shebang) = trimmed.strip_prefix("#!") else {
+        return true;
+    };
+    let parts: Vec<&str> = shebang.split_whitespace().collect();
+    let Some(interp) = parts.first() else {
+        return true;
+    };
+    let base = Path::new(interp)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(interp);
+    let actual = if base == "env" {
+        parts
+            .iter()
+            .skip(1)
+            .find(|tok| !tok.starts_with('-'))
+            .copied()
+            .unwrap_or("")
+    } else {
+        base
+    };
+    matches!(actual, "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh")
+}
 
 /// Structured output emitted by `blood hook install` and `blood hook uninstall`.
 #[derive(Debug, Serialize)]
@@ -95,13 +147,21 @@ pub fn execute_hook_install(dir: &Path, force: bool) -> Result<HookOutput> {
 
     let hook_path = hooks_dir.join("pre-commit");
     let mut preserved_existing = false;
+    let managed_block = build_managed_block();
 
     let new_content = if !hook_path.exists() || force {
-        format!("#!/bin/sh\nset -e\n\n{MANAGED_BLOCK}\n")
+        format!("#!/bin/sh\nset -e\n\n{managed_block}\n")
     } else {
         let existing = fs::read_to_string(&hook_path)
             .with_context(|| format!("failed to read {}", hook_path.display()))?;
-        if let Some(replaced) = replace_managed_block(&existing) {
+        if !is_posix_shell_hook(&existing) {
+            bail!(
+                "existing pre-commit hook at {} uses a non-POSIX interpreter (shebang); \
+                 refusing to append POSIX shell syntax (pass --force to replace or invoke `blood verify --staged` from your existing hook)",
+                hook_path.display()
+            );
+        }
+        if let Some(replaced) = replace_managed_block(&existing, &managed_block) {
             preserved_existing = has_non_blood_content(&strip_managed_block(&existing));
             replaced
         } else {
@@ -113,7 +173,7 @@ pub fn execute_hook_install(dir: &Path, force: bool) -> Result<HookOutput> {
             if !updated.is_empty() {
                 updated.push('\n');
             }
-            updated.push_str(MANAGED_BLOCK);
+            updated.push_str(&managed_block);
             updated.push('\n');
             updated
         }
@@ -193,13 +253,13 @@ pub fn execute_hook_uninstall(dir: &Path) -> Result<HookOutput> {
     }
 }
 
-fn replace_managed_block(content: &str) -> Option<String> {
+fn replace_managed_block(content: &str, managed_block: &str) -> Option<String> {
     let start = content.find(BEGIN_MARKER)?;
     let end_marker_start = content[start..].find(END_MARKER)? + start;
     let end = end_marker_start + END_MARKER.len();
     let mut out = String::with_capacity(content.len());
     out.push_str(&content[..start]);
-    out.push_str(MANAGED_BLOCK);
+    out.push_str(managed_block);
     out.push_str(&content[end..]);
     if !out.ends_with('\n') {
         out.push('\n');
@@ -253,4 +313,19 @@ fn set_executable(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_shebang_check_rejects_python_and_node_hooks() {
+        assert!(is_posix_shell_hook("#!/bin/sh\necho ok\n"));
+        assert!(is_posix_shell_hook("#!/usr/bin/env bash\necho ok\n"));
+        assert!(!is_posix_shell_hook("#!/usr/bin/env python3\nimport sys\n"));
+        assert!(!is_posix_shell_hook(
+            "#!/usr/bin/env node\nconsole.log(1)\n"
+        ));
+    }
 }

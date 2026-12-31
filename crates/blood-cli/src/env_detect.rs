@@ -233,10 +233,10 @@ impl EnvContext {
             self.is_stdout_tty,
         );
 
-        if let Some(ascii) = cfg_ascii {
-            if ascii {
-                self.use_unicode = false;
-            }
+        if let Some(ascii) = cfg_ascii
+            && ascii
+        {
+            self.use_unicode = false;
         }
 
         self.osc8_hyperlinks = match cfg_hyperlinks {

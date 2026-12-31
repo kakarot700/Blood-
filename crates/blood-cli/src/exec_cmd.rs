@@ -25,6 +25,15 @@ use tempfile::{NamedTempFile, TempDir};
 /// Environment variable storing the active `blood` PATH shim directory.
 const BLOOD_SHIM_DIR_ENV: &str = "BLOOD_SHIM_DIR";
 
+/// Environment variable tracking nested shim invocation depth to prevent fork-bomb recursion.
+const BLOOD_SHIM_DEPTH_ENV: &str = "BLOOD_SHIM_DEPTH";
+
+/// Maximum nested shim invocations permitted before aborting.
+const MAX_SHIM_DEPTH: u32 = 8;
+
+/// Marker line embedded in every generated `blood` PATH shim script.
+const BLOOD_SHIM_MARKER: &str = "# blood-shim-v1";
+
 /// Commands shimmed in `PATH` when `shim_child_commands` is enabled.
 const SHIMMED_COMMANDS: &[&str] = &["sh", "bash", "rm", "git", "curl", "wget", "dd", "chmod"];
 
@@ -160,7 +169,7 @@ impl TempShimDir {
         for &prog in SHIMMED_COMMANDS {
             let script_path = dir.path().join(prog);
             let script = format!(
-                "#!/bin/sh\nexec {exe_escaped} --dir {root_escaped} __shim {prog} \"$@\"\n"
+                "#!/bin/sh\n{BLOOD_SHIM_MARKER}\nexec {exe_escaped} --dir {root_escaped} __shim {prog} \"$@\"\n"
             );
             fs::write(&script_path, script)?;
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
@@ -696,6 +705,16 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
 /// Executes `blood __shim <program> [args...]` to policy-check nested child commands before
 /// delegating to the real binary on `PATH`.
 pub fn execute_internal_shim(root: &Path, program: &str, args: &[String]) -> Result<i32> {
+    let depth: u32 = std::env::var(BLOOD_SHIM_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if depth >= MAX_SHIM_DEPTH {
+        anyhow::bail!(
+            "blood shim recursion depth limit ({MAX_SHIM_DEPTH}) exceeded while resolving '{program}'"
+        );
+    }
+
     let custom_rules = if let Ok(mut store) = BloodStore::open(root)
         && let Ok(eff) = load_and_apply_config(root, &mut store)
     {
@@ -745,7 +764,10 @@ pub fn execute_internal_shim(root: &Path, program: &str, args: &[String]) -> Res
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(&real_bin).args(args).exec();
+        let err = std::process::Command::new(&real_bin)
+            .args(args)
+            .env(BLOOD_SHIM_DEPTH_ENV, (depth + 1).to_string())
+            .exec();
         Err(anyhow::anyhow!(
             "failed to exec {}: {err}",
             real_bin.display()
@@ -754,16 +776,34 @@ pub fn execute_internal_shim(root: &Path, program: &str, args: &[String]) -> Res
 
     #[cfg(not(unix))]
     {
-        let status = std::process::Command::new(&real_bin).args(args).status()?;
+        let status = std::process::Command::new(&real_bin)
+            .args(args)
+            .env(BLOOD_SHIM_DEPTH_ENV, (depth + 1).to_string())
+            .status()?;
         Ok(status.code().unwrap_or(1))
     }
 }
 
-/// Resolves `program` on `PATH` while skipping `shim_dir` so shims never recurse infinitely.
+/// Returns `true` if `path` is a Blood-generated PATH shim script tagged with `BLOOD_SHIM_MARKER`.
+fn is_blood_shim_script(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 256];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    std::str::from_utf8(&buf[..n]).is_ok_and(|head| head.contains(BLOOD_SHIM_MARKER))
+}
+
+/// Resolves `program` on `PATH` while skipping `shim_dir` and any tagged Blood shim scripts so
+/// shims never recurse infinitely even if `BLOOD_SHIM_DIR` was unset.
 fn resolve_real_executable(program: &str, shim_dir: Option<&Path>) -> Option<PathBuf> {
     let prog_path = Path::new(program);
     if prog_path.components().count() > 1 {
-        return prog_path.is_file().then(|| prog_path.to_path_buf());
+        return (prog_path.is_file() && !is_blood_shim_script(prog_path))
+            .then(|| prog_path.to_path_buf());
     }
 
     let shim_canon = shim_dir.and_then(|d| fs::canonicalize(d).ok().or(Some(d.to_path_buf())));
@@ -776,7 +816,7 @@ fn resolve_real_executable(program: &str, shim_dir: Option<&Path>) -> Option<Pat
             }
         }
         let candidate = dir.join(program);
-        if is_executable_file(&candidate) {
+        if is_executable_file(&candidate) && !is_blood_shim_script(&candidate) {
             return Some(candidate);
         }
     }

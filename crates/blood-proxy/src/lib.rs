@@ -22,8 +22,9 @@ pub use proxy::{
     should_bypass_proxy, should_bypass_proxy_for_port,
 };
 pub use sse::{
-    CapturedToolCall, LlmProvider, ResponseEncoding, SseParser, SseSummary, SseTeeBody, TokenUsage,
-    decompress_body, parse_json_llm_response,
+    CapturedToolCall, LlmProvider, MAX_DECOMPRESSED_BODY_BYTES, ResponseEncoding, SseParser,
+    SseSummary, SseTeeBody, TokenUsage, decompress_body, decompress_body_bounded,
+    parse_json_llm_response,
 };
 pub use vault::{
     InjectedText, InjectionReport, PhantomVault, SecretEntry, StreamOutputMask,

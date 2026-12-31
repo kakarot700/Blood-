@@ -20,13 +20,18 @@ use crate::protocol::{
 };
 use blood_core::{BloodError, StepId, StepKind};
 use blood_store::{BloodStore, RewindMode};
-use blood_verify::{Analyzer, collect_git_diff, resolve_git_root, resolve_step_range};
+use blood_verify::{
+    Analyzer, collect_git_diff, resolve_git_root, resolve_step_range, validate_git_range,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// MCP protocol version advertised by the native Blood MCP server.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Maximum accepted JSON-RPC line size over stdio (16 MiB) to prevent OOM DoS.
+pub const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for [`BloodMcpServer`].
 #[derive(Debug, Clone)]
@@ -68,27 +73,55 @@ impl BloodMcpServer {
     ///
     /// Never panics on malformed JSON, unknown methods, unknown tools, or uninitialized workspaces;
     /// every error is returned as a structured JSON-RPC error or MCP `isError: true` tool result.
-    pub async fn serve_stdio<R, W>(&self, mut reader: R, mut writer: W) -> Result<()>
+    pub async fn serve_stdio<R, W>(&self, reader: R, writer: W) -> Result<()>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut line = String::new();
+        self.serve_stdio_with_limit(reader, writer, MAX_JSONRPC_LINE_BYTES)
+            .await
+    }
+
+    /// Serves line-delimited JSON-RPC 2.0 messages with a configurable maximum line size.
+    pub async fn serve_stdio_with_limit<R, W>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        max_line_bytes: usize,
+    ) -> Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(response) = self.handle_raw_line(trimmed) {
-                let mut encoded = serde_json::to_string(&response)?;
-                encoded.push('\n');
-                writer.write_all(encoded.as_bytes()).await?;
-                writer.flush().await?;
+            match read_bounded_line(&mut reader, max_line_bytes).await? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    let err_resp = JsonRpcResponse::err(
+                        JsonRpcId::Null,
+                        -32600,
+                        format!(
+                            "Invalid Request: JSON-RPC line exceeded maximum size of {max_line_bytes} bytes"
+                        ),
+                        None,
+                    );
+                    let mut encoded = serde_json::to_string(&err_resp)?;
+                    encoded.push('\n');
+                    writer.write_all(encoded.as_bytes()).await?;
+                    writer.flush().await?;
+                }
+                BoundedLine::Line(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(response) = self.handle_raw_line(trimmed) {
+                        let mut encoded = serde_json::to_string(&response)?;
+                        encoded.push('\n');
+                        writer.write_all(encoded.as_bytes()).await?;
+                        writer.flush().await?;
+                    }
+                }
             }
         }
         Ok(())
@@ -225,6 +258,11 @@ impl BloodMcpServer {
         let use_git = staged || git_range.is_some() || !has_store;
 
         if use_git {
+            if let Some(range) = git_range
+                && let Err(err) = validate_git_range(range)
+            {
+                return mcp_error_result(&format!("Invalid git_range: {err}"));
+            }
             let repo_root = match resolve_git_root(&self.config.workspace_root) {
                 Ok(r) => r,
                 Err(err) => {
@@ -537,6 +575,48 @@ where
     server.serve_stdio(reader, writer).await
 }
 
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > max_bytes && buf.last() != Some(&b'\n') {
+        // Drain the rest of the oversized line without unbounded allocation.
+        let mut discard = [0u8; 4096];
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = chunk.len().min(discard.len());
+            discard[..len].copy_from_slice(&chunk[..len]);
+            reader.consume(len);
+        }
+        return Ok(BoundedLine::TooLong);
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLine::TooLong);
+    }
+    Ok(BoundedLine::Line(
+        String::from_utf8_lossy(&buf).into_owned(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +769,59 @@ mod tests {
         let restored = fs::read_to_string(root.join("app.rs"))?;
         assert!(!restored.contains("pub fn sub"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn blood_verify_rejects_flag_injected_git_range()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let server = BloodMcpServer::new(BloodMcpServerConfig::new(dir.path()));
+        let resp = call(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "blood_verify",
+                    "arguments": {
+                        "git_range": "--output=/tmp/pwned"
+                    }
+                }
+            }),
+        )
+        .ok_or("expected response")?;
+        let res = resp.result.ok_or("expected result")?;
+        assert_eq!(res["isError"], true);
+        let msg = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("Invalid git_range"),
+            "unexpected message: {msg}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_stdio_rejects_oversized_jsonrpc_line_without_oom()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let server = BloodMcpServer::new(BloodMcpServerConfig::new(dir.path()));
+        let huge = format!(
+            "{}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}\n",
+            "a".repeat(2048)
+        );
+        let mut out = Vec::new();
+        server
+            .serve_stdio_with_limit(std::io::Cursor::new(huge.as_bytes()), &mut out, 256)
+            .await?;
+        let out_str = String::from_utf8(out)?;
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: JsonRpcResponse = serde_json::from_str(lines[0])?;
+        assert_eq!(first.error.as_ref().map(|e| e.code), Some(-32600));
+        let second: JsonRpcResponse = serde_json::from_str(lines[1])?;
+        assert!(second.error.is_none());
         Ok(())
     }
 }

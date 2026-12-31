@@ -186,6 +186,8 @@ pub enum DaemonCommand {
         secrets: Vec<String>,
         #[arg(long = "secret-env")]
         secret_envs: Vec<String>,
+        #[arg(long = "secrets-stdin", default_value_t = false)]
+        secrets_stdin: bool,
     },
 }
 
