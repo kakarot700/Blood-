@@ -1,0 +1,329 @@
+//! `clap` derive CLI specification for the `blood` binary.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+/// Output format for `blood export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    /// Canonical `blood.proof.v1` JSON with BLAKE3 attestation.
+    Json,
+    /// Human-readable PR Proof Bundle Markdown summary.
+    Markdown,
+}
+
+/// Causal Agent Flight Recorder, Per-Step Time-Travel & Verification Kernel.
+#[derive(Debug, Parser)]
+#[command(
+    name = "blood",
+    version,
+    about,
+    long_about = None,
+    after_help = "Examples:\n  blood init --name my-session\n  blood run --vcr-record -- cargo test\n  blood replay latest -- cargo test\n  blood verify --strict\n  blood export --format json --output proof.json\n  blood mcp stdio --vcr-record -- npx @modelcontextprotocol/server-filesystem ."
+)]
+pub struct Cli {
+    /// Emit structured JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Subcommands under `blood mcp`.
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Proxy a stdio MCP server child process (or replay recorded MCP exchanges offline).
+    #[command(
+        after_help = "Examples:\n  blood mcp stdio --vcr-record -- npx @modelcontextprotocol/server-filesystem .\n  blood mcp stdio --vcr-replay latest"
+    )]
+    Stdio {
+        /// Record MCP JSON-RPC exchanges into `.blood/` artifacts.
+        #[arg(long, conflicts_with = "vcr_replay")]
+        vcr_record: bool,
+
+        /// Replay recorded MCP exchanges offline from a step ID, session ID, or `latest`.
+        #[arg(long, value_name = "TARGET", conflicts_with = "vcr_record")]
+        vcr_replay: Option<String>,
+
+        /// Phantom Secret Vault binding in `NAME=VALUE@HOST[,HOST2...]` format.
+        #[arg(long = "secret", value_name = "NAME=VALUE@HOST")]
+        secrets: Vec<String>,
+
+        /// Phantom Secret Vault binding reading `NAME` from parent env (`NAME@HOST[,HOST2...]`).
+        #[arg(long = "secret-env", value_name = "NAME@HOST")]
+        secret_envs: Vec<String>,
+
+        /// MCP server command and arguments to spawn (after `--`).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+
+    /// Start a local Streamable-HTTP MCP proxy forwarding to an upstream URL or replaying VCR.
+    #[command(
+        after_help = "Examples:\n  blood mcp http --upstream https://mcp.example.com/mcp --listen 127.0.0.1:8787 --vcr-record\n  blood mcp http --vcr-replay latest --listen 127.0.0.1:8787"
+    )]
+    Http {
+        /// Upstream Streamable-HTTP MCP server URL (required unless `--vcr-replay` is set).
+        #[arg(long, value_name = "URL")]
+        upstream: Option<String>,
+
+        /// Local bind address (`HOST:PORT`, defaults to `127.0.0.1:0` for ephemeral port).
+        #[arg(long, default_value = "127.0.0.1:0", value_name = "ADDR")]
+        listen: String,
+
+        /// Record MCP JSON-RPC exchanges into `.blood/` artifacts.
+        #[arg(long, conflicts_with = "vcr_replay")]
+        vcr_record: bool,
+
+        /// Replay recorded MCP exchanges offline from a step ID, session ID, or `latest`.
+        #[arg(long, value_name = "TARGET", conflicts_with = "vcr_record")]
+        vcr_replay: Option<String>,
+
+        /// Phantom Secret Vault binding in `NAME=VALUE@HOST[,HOST2...]` format.
+        #[arg(long = "secret", value_name = "NAME=VALUE@HOST")]
+        secrets: Vec<String>,
+
+        /// Phantom Secret Vault binding reading `NAME` from parent env (`NAME@HOST[,HOST2...]`).
+        #[arg(long = "secret-env", value_name = "NAME@HOST")]
+        secret_envs: Vec<String>,
+    },
+}
+
+/// Top-level subcommands supported by `blood`.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Initialize a `.blood/` workspace, default `.blood.toml`, and `.gitignore` entry.
+    #[command(after_help = "Examples:\n  blood init\n  blood init --name refactor-auth")]
+    Init {
+        /// Optional human-readable name for the initial session.
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Execute a command under the local MITM proxy, AST policy guard, circuit breakers,
+    /// and causal step/snapshot flight recorder.
+    #[command(
+        after_help = "Examples:\n  blood run -- cargo test\n  blood run --vcr-record --secret-env OPENAI_API_KEY@api.openai.com -- python agent.py\n  blood run --max-repeats 3 --max-steps 50 --piped -- bash -c 'echo ok'"
+    )]
+    Run {
+        /// Phantom Secret Vault binding in `NAME=VALUE@HOST[,HOST2...]` format.
+        #[arg(long = "secret", value_name = "NAME=VALUE@HOST")]
+        secrets: Vec<String>,
+
+        /// Phantom Secret Vault binding reading `NAME` from parent env and scrubbing it from child env (`NAME@HOST[,HOST2...]`).
+        #[arg(long = "secret-env", value_name = "NAME@HOST")]
+        secret_envs: Vec<String>,
+
+        /// Record HTTP/LLM exchanges into VCR cassette artifacts in `.blood/`.
+        #[arg(long)]
+        vcr_record: bool,
+
+        /// Maximum allowed steps before circuit breaker trips (overrides `.blood.toml`).
+        #[arg(long)]
+        max_steps: Option<u64>,
+
+        /// Maximum allowed cumulative USD cost before circuit breaker trips (overrides `.blood.toml`).
+        #[arg(long)]
+        max_cost: Option<f64>,
+
+        /// Maximum consecutive identical commands before thrash-loop breaker trips (overrides `.blood.toml`).
+        #[arg(long)]
+        max_repeats: Option<usize>,
+
+        /// Command execution timeout in seconds (overrides `.blood.toml`, defaults to 60).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+
+        /// Run with piped stdio instead of allocating a PTY.
+        #[arg(long)]
+        piped: bool,
+
+        /// Skip starting the local MITM proxy (no TLS interception or HTTP VCR).
+        #[arg(long)]
+        no_proxy: bool,
+
+        /// Disable PATH command shims for policy-checking nested child commands.
+        #[arg(long)]
+        no_shims: bool,
+
+        /// Command and arguments to execute (after `--`).
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Replay a command offline against recorded VCR cassettes in strict hermetic mode.
+    #[command(
+        after_help = "Examples:\n  blood replay latest -- python agent.py\n  blood replay step_01abc --piped -- curl -s https://api.example.com/v1"
+    )]
+    Replay {
+        /// Target step ID, session ID, or `latest` to load VCR cassettes from.
+        target: String,
+
+        /// Command execution timeout in seconds (overrides `.blood.toml`, defaults to 60).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+
+        /// Run with piped stdio instead of allocating a PTY.
+        #[arg(long)]
+        piped: bool,
+
+        /// Command and arguments to execute against the replaying proxy (after `--`).
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Proxy MCP (Model Context Protocol) JSON-RPC 2.0 servers over stdio or Streamable-HTTP.
+    #[command(
+        after_help = "Examples:\n  blood mcp stdio --vcr-record -- npx @modelcontextprotocol/server-filesystem .\n  blood mcp http --upstream https://mcp.example.com/mcp --listen 127.0.0.1:8787"
+    )]
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommand,
+    },
+
+    /// Capture a working-tree checkpoint snapshot as a new causal step.
+    Checkpoint {
+        /// Summary message describing the checkpoint.
+        #[arg(short, long, default_value = "Manual checkpoint")]
+        message: String,
+    },
+
+    /// Show causal step history for a branch.
+    Log {
+        /// Branch name to inspect (defaults to active branch).
+        #[arg(long)]
+        branch: Option<String>,
+
+        /// Maximum number of steps to return.
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+
+    /// Show detailed metadata and file changes for a specific step.
+    Show {
+        /// Target step identifier.
+        step_id: String,
+    },
+
+    /// Show active session, branch, HEAD step, and dirty working-tree changes.
+    Status,
+
+    /// Rewind the working tree to a target causal step.
+    #[command(
+        after_help = "Examples:\n  blood rewind step_01abc\n  blood rewind step_01abc --stash\n  blood rewind step_01abc --force"
+    )]
+    Rewind {
+        /// Target step identifier to restore.
+        step_id: String,
+
+        /// Snapshot uncommitted dirty working-tree changes before rewinding.
+        #[arg(long, conflicts_with = "force")]
+        stash: bool,
+
+        /// Overwrite conflicting uncommitted working-tree changes without stashing.
+        #[arg(long, conflicts_with = "stash")]
+        force: bool,
+    },
+
+    /// Create a new Copy-on-Write logical branch in O(1).
+    Fork {
+        /// Name of the new branch.
+        branch_name: String,
+
+        /// Base step identifier (defaults to active branch HEAD).
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Keep the current active branch instead of switching to the new branch.
+        #[arg(long)]
+        no_switch: bool,
+    },
+
+    /// Show per-line causal attribution (`similar`-backed provenance) for a file.
+    Blame {
+        /// Relative path to the tracked file.
+        path: String,
+
+        /// Step identifier at which to resolve blame (defaults to active branch HEAD).
+        #[arg(long)]
+        step: Option<String>,
+    },
+
+    /// Run 4-language diff-scoped anti-reward-hacking verification, or verify a `blood.proof.v1` file.
+    #[command(
+        after_help = "Examples:\n  blood verify\n  blood verify --base step_01abc --strict\n  blood verify --proof proof.json"
+    )]
+    Verify {
+        /// Base step identifier (defaults to active branch base or first step).
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Head step identifier (defaults to active branch HEAD).
+        #[arg(long)]
+        head: Option<String>,
+
+        /// Fail verification on Medium findings in addition to High findings.
+        #[arg(long)]
+        strict: bool,
+
+        /// Verify an exported `blood.proof.v1` JSON file's schema and BLAKE3 attestation hash.
+        #[arg(long, value_name = "PATH")]
+        proof: Option<PathBuf>,
+    },
+
+    /// Export a `blood.proof.v1` PR Proof Bundle (canonical JSON or Markdown) with BLAKE3 attestation.
+    #[command(
+        after_help = "Examples:\n  blood export --format markdown\n  blood export --format json --output proof.json --strict\n  blood --json export --format json --output proof.json --save-artifact"
+    )]
+    Export {
+        /// Base step identifier (defaults to active branch base or first step).
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Head step identifier (defaults to active branch HEAD).
+        #[arg(long)]
+        head: Option<String>,
+
+        /// Output format (`json` or `markdown`).
+        #[arg(long, value_enum, default_value_t = ExportFormat::Markdown)]
+        format: ExportFormat,
+
+        /// Optional file path to write the exported proof bundle to.
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// Fail verification in the proof bundle on Medium findings as well as High (exits 1 if failed).
+        #[arg(long)]
+        strict: bool,
+
+        /// Also persist the proof bundle as a `proof_bundle` artifact in `.blood/`.
+        #[arg(long)]
+        save_artifact: bool,
+    },
+
+    /// Garbage-collect unreachable blobs in `.blood/objects/`.
+    Gc {
+        /// Report unreachable blobs without deleting them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Run integrity diagnostics on SQLite, CAS blobs, config, MCP, and Linux isolation tiers.
+    Doctor,
+
+    /// Internal PATH command shim entrypoint for policy-checking nested child commands.
+    #[command(name = "__shim", hide = true)]
+    InternalShim {
+        /// Target program name (e.g. `bash`, `rm`, `git`).
+        program: String,
+
+        /// Arguments passed to the target program.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}

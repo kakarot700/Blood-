@@ -1,0 +1,36 @@
+[package]
+name = "blood-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "MCP JSON-RPC 2.0 protocol, policy enforcement, recording, stdio proxy, and Streamable-HTTP proxy for blood"
+
+[lints]
+workspace = true
+
+[dependencies]
+blood-core.workspace = true
+blood-store.workspace = true
+blood-proxy.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+tempfile.workspace = true

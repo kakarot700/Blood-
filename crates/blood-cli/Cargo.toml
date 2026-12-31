@@ -1,0 +1,38 @@
+[package]
+name = "blood-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI binary for blood: Causal Agent Flight Recorder, Per-Step Time-Travel, MITM/MCP Proxy, and Verification Kernel"
+
+[[bin]]
+name = "blood"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blood-core.workspace = true
+blood-exec.workspace = true
+blood-mcp.workspace = true
+blood-proxy.workspace = true
+blood-store.workspace = true
+blood-verify.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+hyper.workspace = true
