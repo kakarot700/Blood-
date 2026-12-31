@@ -174,6 +174,34 @@ pub fn load_blood_toml(root: &Path) -> Result<Option<BloodTomlFile>> {
     Ok(Some(parsed))
 }
 
+/// Loads `.blood.toml` from `root` (if present) and merges its `[workspace]` and `[policy]`
+/// settings over [`BloodConfig::default()`] for use during `blood init`.
+pub fn load_initial_blood_config(root: &Path) -> Result<BloodConfig> {
+    let mut merged = BloodConfig::default();
+    if let Some(cfg) = load_blood_toml(root)? {
+        if let Some(patterns) = cfg.workspace.ignore_patterns {
+            merged.ignore_patterns = patterns;
+        }
+        if let Some(max_blob) = cfg.workspace.max_blob_bytes {
+            merged.max_blob_bytes = max_blob;
+        }
+        if let Some(level) = cfg.workspace.zstd_level {
+            merged.compression_level = level;
+        }
+        if !cfg.policy.rules.is_empty() {
+            for rule in cfg.policy.rules {
+                let converted: PolicyRule = rule.into();
+                if let Some(existing) = merged.policies.iter_mut().find(|r| r.id == converted.id) {
+                    *existing = converted;
+                } else {
+                    merged.policies.push(converted);
+                }
+            }
+        }
+    }
+    Ok(merged)
+}
+
 /// Loads `.blood.toml`, merges it over `store.config()` (`.blood/config.json`), applies the
 /// merged `[workspace]` and `[policy]` settings to `store`, and returns [`EffectiveConfig`].
 pub fn load_and_apply_config(root: &Path, store: &mut BloodStore) -> Result<EffectiveConfig> {

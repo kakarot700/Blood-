@@ -145,13 +145,10 @@ pub fn resolve_step_range(
         }
         None => {
             if let Some(b) = branch.base_step_id {
-                if b == head_id { None } else { Some(b) }
+                Some(b)
             } else {
                 let history = store.log(Some(&branch.name), None)?;
-                history
-                    .last()
-                    .map(|s| s.id.clone())
-                    .filter(|earliest| earliest != &head_id)
+                history.last().map(|s| s.id.clone())
             }
         }
     };

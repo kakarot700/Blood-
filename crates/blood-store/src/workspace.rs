@@ -123,6 +123,16 @@ impl BloodStore {
     /// Initializes a new `.blood/` workspace at `root`, creates the default session and `main`
     /// branch, and records an initial checkpoint snapshot.
     pub fn init(root: &Path, session_name: Option<&str>) -> Result<Self> {
+        Self::init_with_config(root, session_name, BloodConfig::default())
+    }
+
+    /// Initializes a new `.blood/` workspace at `root` using an explicit [`BloodConfig`]
+    /// (for example pre-merged from `.blood.toml`).
+    pub fn init_with_config(
+        root: &Path,
+        session_name: Option<&str>,
+        config: BloodConfig,
+    ) -> Result<Self> {
         let blood_dir = root.join(BLOOD_DIR);
         let db_path = blood_dir.join(DB_FILE);
         if db_path.exists() {
@@ -131,11 +141,10 @@ impl BloodStore {
 
         fs::create_dir_all(blood_dir.join(OBJECTS_DIR))?;
 
-        let config = BloodConfig::default();
         let config_json = serde_json::to_string_pretty(&config)?;
         fs::write(blood_dir.join(CONFIG_FILE), config_json)?;
 
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|e| BloodError::Storage(format!("failed to open SQLite database: {e}")))?;
         run_migrations(&conn)?;
 
@@ -151,25 +160,37 @@ impl BloodStore {
         let session_id = SessionId::generate();
         let branch_id = BranchId::generate();
 
-        conn.execute(
-            "INSERT INTO sessions (id, name, created_at_ms, updated_at_ms, active_branch, metadata_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-            params![
-                session_id.as_str(),
-                session_name,
-                ts,
-                ts,
-                branch_id.as_str(),
-            ],
-        )
-        .map_err(|e| BloodError::Storage(format!("failed to insert initial session: {e}")))?;
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    BloodError::Storage(format!("failed to begin init transaction: {e}"))
+                })?;
 
-        conn.execute(
-            "INSERT INTO branches (id, session_id, name, head_step_id, base_step_id, created_at_ms)
-             VALUES (?1, ?2, ?3, NULL, NULL, ?4)",
-            params![branch_id.as_str(), session_id.as_str(), "main", ts],
-        )
-        .map_err(|e| BloodError::Storage(format!("failed to insert main branch: {e}")))?;
+            tx.execute(
+                "INSERT INTO sessions (id, name, created_at_ms, updated_at_ms, active_branch, metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![
+                    session_id.as_str(),
+                    session_name,
+                    ts,
+                    ts,
+                    branch_id.as_str(),
+                ],
+            )
+            .map_err(|e| BloodError::Storage(format!("failed to insert initial session: {e}")))?;
+
+            tx.execute(
+                "INSERT INTO branches (id, session_id, name, head_step_id, base_step_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, NULL, NULL, ?4)",
+                params![branch_id.as_str(), session_id.as_str(), "main", ts],
+            )
+            .map_err(|e| BloodError::Storage(format!("failed to insert main branch: {e}")))?;
+
+            tx.commit().map_err(|e| {
+                BloodError::Storage(format!("failed to commit init transaction: {e}"))
+            })?;
+        }
 
         let mut store = Self {
             root: root.to_path_buf(),
@@ -366,6 +387,28 @@ impl BloodStore {
         kind: StepKind,
         dirty_paths: Option<&[PathBuf]>,
     ) -> Result<(Step, Vec<FileChange>)> {
+        self.snapshot_working_tree_inner(summary, kind, dirty_paths, false)?
+            .ok_or_else(|| BloodError::Storage("unexpected empty snapshot result".to_owned()))
+    }
+
+    /// Captures a working-tree snapshot into CAS only if at least one file changed relative to
+    /// the active branch HEAD; returns `Ok(None)` without inserting a no-op step otherwise.
+    pub fn snapshot_working_tree_if_changed(
+        &mut self,
+        summary: &str,
+        kind: StepKind,
+        dirty_paths: Option<&[PathBuf]>,
+    ) -> Result<Option<(Step, Vec<FileChange>)>> {
+        self.snapshot_working_tree_inner(summary, kind, dirty_paths, true)
+    }
+
+    fn snapshot_working_tree_inner(
+        &mut self,
+        summary: &str,
+        kind: StepKind,
+        dirty_paths: Option<&[PathBuf]>,
+        skip_if_empty: bool,
+    ) -> Result<Option<(Step, Vec<FileChange>)>> {
         let pre_branch = self.active_branch()?;
         let prev_manifest = match &pre_branch.head_step_id {
             Some(head_id) => self.load_manifest_for_step(head_id)?,
@@ -380,22 +423,40 @@ impl BloodStore {
             &self.config,
         )?;
 
+        if skip_if_empty && snap.changes.is_empty() {
+            return Ok(None);
+        }
+
         let step_id = StepId::generate();
         let ts = now_ms();
 
-        // Pre-compute line provenance for added/modified UTF-8 files before opening the write tx.
+        // Pre-compute line provenance for eligible added/modified UTF-8 files before opening the write tx.
         let mut provenance_batch: Vec<(String, Vec<crate::blame::LineOrigin>)> = Vec::new();
         for change in &snap.changes {
             if change.kind == FileChangeKind::Deleted {
                 continue;
             }
+            if should_skip_line_provenance_path(&change.path) {
+                continue;
+            }
             let Some(new_hash) = &change.new_hash else {
                 continue;
             };
+            if change.size > MAX_LINE_PROVENANCE_BYTES as u64 {
+                continue;
+            }
             let new_bytes = self.cas.get_bytes(new_hash)?;
+            if new_bytes.len() > MAX_LINE_PROVENANCE_BYTES {
+                continue;
+            }
             let Ok(new_text) = std::str::from_utf8(&new_bytes) else {
                 continue;
             };
+            if new_text.lines().take(MAX_LINE_PROVENANCE_LINES + 1).count()
+                > MAX_LINE_PROVENANCE_LINES
+            {
+                continue;
+            }
 
             let prev_text_owned = match &change.old_hash {
                 Some(old_hash) => {
@@ -446,59 +507,77 @@ impl BloodStore {
 
         insert_step_tx(&tx, &step)?;
 
-        for change in &snap.changes {
-            let (blob_hash, mode, executable) = match change.kind {
-                FileChangeKind::Added | FileChangeKind::Modified => {
-                    if let Some(entry) = snap.manifest.entries.get(&change.path) {
-                        (entry.blob_hash.as_str(), entry.mode, entry.executable)
-                    } else {
-                        continue;
-                    }
-                }
-                FileChangeKind::Deleted => {
-                    let hash = change
-                        .old_hash
-                        .as_ref()
-                        .map(BlobHash::as_str)
-                        .unwrap_or_default();
-                    (hash, 0o644, false)
-                }
-            };
+        {
+            let mut fs_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO file_snapshots
+                     (step_id, path, blob_hash, size, mode, executable, change_kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| {
+                    BloodError::Storage(format!("failed to prepare file_snapshot insert: {e}"))
+                })?;
 
-            tx.execute(
-                "INSERT INTO file_snapshots
-                 (step_id, path, blob_hash, size, mode, executable, change_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    step.id.as_str(),
-                    &change.path,
-                    blob_hash,
-                    i64::try_from(change.size).unwrap_or(i64::MAX),
-                    i64::from(mode),
-                    i64::from(executable),
-                    change.kind.as_str(),
-                ],
-            )
-            .map_err(|e| BloodError::Storage(format!("failed to insert file_snapshot: {e}")))?;
+            for change in &snap.changes {
+                let (blob_hash, mode, executable) = match change.kind {
+                    FileChangeKind::Added | FileChangeKind::Modified => {
+                        if let Some(entry) = snap.manifest.entries.get(&change.path) {
+                            (entry.blob_hash.as_str(), entry.mode, entry.executable)
+                        } else {
+                            continue;
+                        }
+                    }
+                    FileChangeKind::Deleted => {
+                        let hash = change
+                            .old_hash
+                            .as_ref()
+                            .map(BlobHash::as_str)
+                            .unwrap_or_default();
+                        (hash, 0o644, false)
+                    }
+                };
+
+                fs_stmt
+                    .execute(params![
+                        step.id.as_str(),
+                        &change.path,
+                        blob_hash,
+                        i64::try_from(change.size).unwrap_or(i64::MAX),
+                        i64::from(mode),
+                        i64::from(executable),
+                        change.kind.as_str(),
+                    ])
+                    .map_err(|e| {
+                        BloodError::Storage(format!("failed to insert file_snapshot: {e}"))
+                    })?;
+            }
         }
 
-        for (path, origins) in &provenance_batch {
-            for origin in origins {
-                tx.execute(
+        {
+            let mut lp_stmt = tx
+                .prepare_cached(
                     "INSERT INTO line_provenance
                      (step_id, path, line_number, origin_step_id, content_preview)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        step.id.as_str(),
-                        path,
-                        i64::from(origin.line_number),
-                        origin.origin_step_id.as_str(),
-                        &origin.content_preview,
-                    ],
                 )
                 .map_err(|e| {
-                    BloodError::Storage(format!("failed to insert line_provenance: {e}"))
+                    BloodError::Storage(format!("failed to prepare line_provenance insert: {e}"))
                 })?;
+
+            for (path, origins) in &provenance_batch {
+                for origin in origins {
+                    lp_stmt
+                        .execute(params![
+                            step.id.as_str(),
+                            path,
+                            i64::from(origin.line_number),
+                            origin.origin_step_id.as_str(),
+                            &origin.content_preview,
+                        ])
+                        .map_err(|e| {
+                            BloodError::Storage(format!("failed to insert line_provenance: {e}"))
+                        })?;
+                }
             }
         }
 
@@ -506,7 +585,7 @@ impl BloodStore {
         tx.commit()
             .map_err(|e| BloodError::Storage(e.to_string()))?;
 
-        Ok((step, snap.changes))
+        Ok(Some((step, snap.changes)))
     }
 
     /// Computes read-only workspace status including uncommitted working-tree changes.
@@ -657,21 +736,7 @@ impl BloodStore {
             });
         };
         let target_manifest = self.cas.get_manifest(&target_tree_hash)?;
-
-        // Re-validate every manifest key against path traversal and pre-verify every target blob
-        // before mutating a single byte of the working tree.
-        let mut verified_blobs: HashMap<String, Vec<u8>> =
-            HashMap::with_capacity(target_manifest.entries.len());
-        for (rel_path, target_entry) in &target_manifest.entries {
-            let norm = normalize_rel_path(Path::new(rel_path))?;
-            if norm != *rel_path {
-                return Err(BloodError::InvalidPath(format!(
-                    "non-canonical path in manifest: '{rel_path}'"
-                )));
-            }
-            let bytes = self.cas.get_bytes(&target_entry.blob_hash)?;
-            verified_blobs.insert(rel_path.clone(), bytes);
-        }
+        validate_manifest_paths(&target_manifest, "manifest")?;
 
         let active_branch = self.active_branch()?;
         let head_manifest = match &active_branch.head_step_id {
@@ -679,16 +744,11 @@ impl BloodStore {
             None => None,
         };
         if let Some(head_m) = &head_manifest {
-            for rel_path in head_m.entries.keys() {
-                let norm = normalize_rel_path(Path::new(rel_path))?;
-                if norm != *rel_path {
-                    return Err(BloodError::InvalidPath(format!(
-                        "non-canonical path in HEAD manifest: '{rel_path}'"
-                    )));
-                }
-            }
+            validate_manifest_paths(head_m, "HEAD manifest")?;
         }
 
+        // Compute working manifest and conflicts FIRST so we never decompress unchanged blobs
+        // into RAM on large monorepos.
         let working_manifest = self.scan_working_manifest_readonly()?;
         let conflicting_paths =
             compute_rewind_conflicts(head_manifest.as_ref(), &working_manifest, &target_manifest);
@@ -713,6 +773,10 @@ impl BloodStore {
                 RewindMode::Force => {}
             }
         }
+
+        // Only pre-verify and load the subset of target blobs that actually need writing.
+        let verified_blobs =
+            load_blobs_needing_write(&self.root, &self.cas, &working_manifest, &target_manifest)?;
 
         let (restored_files, removed_files) = sync_working_tree_to_manifest(
             &self.root,
@@ -801,20 +865,14 @@ impl BloodStore {
                 && let Some(target_tree_hash) = target_tree
             {
                 let target_manifest = self.cas.get_manifest(&target_tree_hash)?;
-                let mut verified_blobs = HashMap::with_capacity(target_manifest.entries.len());
-                for (rel_path, entry) in &target_manifest.entries {
-                    let norm = normalize_rel_path(Path::new(rel_path))?;
-                    if norm != *rel_path {
-                        return Err(BloodError::InvalidPath(format!(
-                            "non-canonical path in manifest: '{rel_path}'"
-                        )));
-                    }
-                    verified_blobs.insert(rel_path.clone(), self.cas.get_bytes(&entry.blob_hash)?);
-                }
+                validate_manifest_paths(&target_manifest, "manifest")?;
                 let head_manifest = match &current_head {
                     Some(h) => self.load_manifest_for_step(h)?,
                     None => None,
                 };
+                if let Some(head_m) = &head_manifest {
+                    validate_manifest_paths(head_m, "HEAD manifest")?;
+                }
                 let working_manifest = self.scan_working_manifest_readonly()?;
                 let conflicts = compute_rewind_conflicts(
                     head_manifest.as_ref(),
@@ -827,6 +885,12 @@ impl BloodStore {
                         conflicting_paths: conflicts,
                     });
                 }
+                let verified_blobs = load_blobs_needing_write(
+                    &self.root,
+                    &self.cas,
+                    &working_manifest,
+                    &target_manifest,
+                )?;
                 let _ = sync_working_tree_to_manifest(
                     &self.root,
                     head_manifest.as_ref(),
@@ -1282,7 +1346,9 @@ impl BloodStore {
             })
     }
 
-    fn resolve_tree_blob_for_step(&self, step_id: &StepId) -> Result<Option<BlobHash>> {
+    /// Resolves the tree manifest [`BlobHash`] associated with `step_id`, walking ancestor steps
+    /// if `step_id` itself is a non-snapshot step (e.g., `VerifyResult` or `LlmResponse`).
+    pub fn resolve_tree_blob_for_step(&self, step_id: &StepId) -> Result<Option<BlobHash>> {
         let mut visited = HashSet::new();
         let mut current = Some(step_id.clone());
         while let Some(id) = current {
@@ -1396,18 +1462,38 @@ impl BloodStore {
         for rel_path in paths {
             let norm = normalize_rel_path(&rel_path)?;
             let full = self.root.join(&norm);
-            let meta = fs::symlink_metadata(&full)?;
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(BloodError::Io(e)),
+            };
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 continue;
             }
             let size = meta.len();
             if usize::try_from(size).unwrap_or(usize::MAX) > self.config.max_blob_bytes {
-                return Err(BloodError::Storage(format!(
-                    "file '{norm}' ({size} bytes) exceeds max_blob_bytes ({})",
-                    self.config.max_blob_bytes
-                )));
+                // Skip oversized files consistently with `capture_snapshot`.
+                continue;
             }
-            let mut file = File::open(&full)?;
+            let mut file = match File::open(&full) {
+                Ok(f) => f,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(BloodError::Io(e)),
+            };
             let mut hasher = blake3::Hasher::new();
             hasher.update_reader(&mut file)?;
             let blob_hash = BlobHash::parse(hasher.finalize().to_hex().to_string())?;
@@ -1535,6 +1621,103 @@ fn collect_reachable_blobs_conn(conn: &Connection, cas: &CasStore) -> Result<Has
     Ok(reachable)
 }
 
+const MAX_LINE_PROVENANCE_BYTES: usize = 1024 * 1024;
+const MAX_LINE_PROVENANCE_LINES: usize = 20_000;
+
+fn should_skip_line_provenance_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".min.js") || lower.ends_with(".min.css") {
+        return true;
+    }
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    matches!(
+        file_name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "poetry.lock"
+            | "go.sum"
+    )
+}
+
+fn validate_manifest_paths(manifest: &TreeManifest, label: &str) -> Result<()> {
+    for rel_path in manifest.entries.keys() {
+        let norm = normalize_rel_path(Path::new(rel_path))?;
+        if norm != *rel_path {
+            return Err(BloodError::InvalidPath(format!(
+                "non-canonical path in {label}: '{rel_path}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn entry_needs_write(
+    root: &Path,
+    rel_path: &str,
+    working_manifest: &TreeManifest,
+    target_entry: &FileEntry,
+) -> bool {
+    let dest = root.join(rel_path);
+    let dest_meta = fs::symlink_metadata(&dest).ok();
+    let dest_is_symlink_or_dir = dest_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink() || m.file_type().is_dir());
+
+    dest_is_symlink_or_dir
+        || match working_manifest.entries.get(rel_path) {
+            Some(work_entry) => {
+                work_entry.blob_hash != target_entry.blob_hash
+                    || work_entry.mode != target_entry.mode
+                    || work_entry.executable != target_entry.executable
+            }
+            None => true,
+        }
+}
+
+/// Pre-verifies and loads into memory ONLY the subset of `target_manifest` entries that
+/// actually need writing, avoiding OOM on large monorepos.
+fn load_blobs_needing_write(
+    root: &Path,
+    cas: &CasStore,
+    working_manifest: &TreeManifest,
+    target_manifest: &TreeManifest,
+) -> Result<HashMap<String, Vec<u8>>> {
+    let mut verified_blobs = HashMap::new();
+    for (rel_path, target_entry) in &target_manifest.entries {
+        if entry_needs_write(root, rel_path, working_manifest, target_entry) {
+            let bytes = cas.get_bytes(&target_entry.blob_hash)?;
+            verified_blobs.insert(rel_path.clone(), bytes);
+        }
+    }
+    Ok(verified_blobs)
+}
+
+fn has_ancestor_file_in_manifest(path: &str, manifest: &TreeManifest) -> bool {
+    let mut pos = 0;
+    while let Some(idx) = path[pos..].find('/') {
+        let prefix = &path[..pos + idx];
+        if manifest.entries.contains_key(prefix) {
+            return true;
+        }
+        pos += idx + 1;
+    }
+    false
+}
+
+fn is_ancestor_dir_in_manifest(path: &str, manifest: &TreeManifest) -> bool {
+    let prefix = format!("{path}/");
+    manifest
+        .entries
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&prefix))
+}
+
 fn compute_rewind_conflicts(
     head_manifest: Option<&TreeManifest>,
     working_manifest: &TreeManifest,
@@ -1543,18 +1726,22 @@ fn compute_rewind_conflicts(
     let dirty_changes = compute_tree_changes(head_manifest, working_manifest);
     let mut conflicting_paths = Vec::new();
     for change in &dirty_changes {
-        let work_hash = working_manifest
+        let work_state = working_manifest
             .entries
             .get(&change.path)
-            .map(|e| &e.blob_hash);
-        let target_hash = target_manifest
+            .map(|e| (&e.blob_hash, e.mode));
+        let target_state = target_manifest
             .entries
             .get(&change.path)
-            .map(|e| &e.blob_hash);
+            .map(|e| (&e.blob_hash, e.mode));
 
         let conflicts = match change.kind {
-            FileChangeKind::Modified | FileChangeKind::Deleted => work_hash != target_hash,
-            FileChangeKind::Added => target_hash.is_some() && work_hash != target_hash,
+            FileChangeKind::Modified | FileChangeKind::Deleted => work_state != target_state,
+            FileChangeKind::Added => {
+                (target_state.is_some() && work_state != target_state)
+                    || has_ancestor_file_in_manifest(&change.path, target_manifest)
+                    || is_ancestor_dir_in_manifest(&change.path, target_manifest)
+            }
         };
         if conflicts {
             conflicting_paths.push(change.path.clone());
@@ -1642,25 +1829,11 @@ fn sync_working_tree_to_manifest(
         }
     }
 
-    // 2. Write target manifest entries, handling symlink targets and dir->file swaps safely.
+    // 2. Write target manifest entries, handling symlink targets, read-only files, and dir->file swaps safely.
     let mut restored_files = 0_usize;
     for (rel_path, target_entry) in &target_manifest.entries {
-        let dest = root.join(rel_path);
-        let dest_meta = fs::symlink_metadata(&dest).ok();
-        let dest_is_symlink_or_dir = dest_meta
-            .as_ref()
-            .is_some_and(|m| m.file_type().is_symlink() || m.file_type().is_dir());
-
-        let needs_write = dest_is_symlink_or_dir
-            || match working_manifest.entries.get(rel_path) {
-                Some(work_entry) => {
-                    work_entry.blob_hash != target_entry.blob_hash
-                        || work_entry.executable != target_entry.executable
-                }
-                None => true,
-            };
-
-        if needs_write {
+        if entry_needs_write(root, rel_path, working_manifest, target_entry) {
+            let dest = root.join(rel_path);
             ensure_safe_parent_dirs(root, rel_path)?;
             if let Ok(meta) = fs::symlink_metadata(&dest) {
                 let ft = meta.file_type();
@@ -1668,6 +1841,10 @@ fn sync_working_tree_to_manifest(
                     fs::remove_file(&dest)?;
                 } else if ft.is_dir() {
                     fs::remove_dir_all(&dest)?;
+                } else if ft.is_file() && meta.permissions().readonly() {
+                    // Remove read-only (e.g. `0o444`) files before overwriting so rewinding over
+                    // read-only fixtures/Go module caches does not fail with `PermissionDenied`.
+                    fs::remove_file(&dest)?;
                 }
             }
             let bytes = verified_blobs

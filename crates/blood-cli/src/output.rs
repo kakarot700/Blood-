@@ -100,6 +100,11 @@ pub fn format_verify(res: &VerifyOutput) -> String {
         res.report.hunks_analyzed,
         res.report.findings.len()
     );
+    if res.dirty_working_tree {
+        out.push_str(
+            "Warning: working tree has uncommitted edits not yet snapshotted (run `blood checkpoint` to include them).\n",
+        );
+    }
     for f in &res.report.findings {
         out.push_str(&format!(
             "  [{:6}] {}  {}:{}-{}  {}\n",

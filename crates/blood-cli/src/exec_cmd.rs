@@ -419,7 +419,9 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
     let store_arc = Arc::new(Mutex::new(store));
     let breaker_arc = Arc::new(Mutex::new(breaker));
     let breaker_tripped_err: Arc<Mutex<Option<ExecError>>> = Arc::new(Mutex::new(None));
-    let dirty_tracker = DirtyTracker::watch(root).ok().map(Arc::new);
+    let dirty_tracker = DirtyTracker::watch_with_config(root, &effective.blood_config)
+        .ok()
+        .map(Arc::new);
 
     // Optionally start local MITM proxy with live store recording, per-turn snapshots & cost breakers.
     let cassette_arc = Arc::new(Mutex::new(VcrCassette::new()));
@@ -453,7 +455,7 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
                         && let Ok(mut st) = cb_store.lock()
                     {
                         let model_label = summary.model.as_deref().unwrap_or("llm");
-                        let _ = st.snapshot_working_tree(
+                        let _ = st.snapshot_working_tree_if_changed(
                             &format!("Per-turn snapshot ({model_label})"),
                             StepKind::FsSnapshot,
                             Some(paths.as_slice()),
@@ -932,19 +934,20 @@ fn capture_post_run_snapshot(
     let dirty_paths = dirty_tracker.map(DirtyTracker::take_dirty);
     if let Some(ref paths) = dirty_paths
         && !paths.is_empty()
+        && let Some((snap_step, changes)) = store.snapshot_working_tree_if_changed(
+            summary,
+            StepKind::FsSnapshot,
+            Some(paths.as_slice()),
+        )?
     {
-        let (snap_step, changes) =
-            store.snapshot_working_tree(summary, StepKind::FsSnapshot, Some(paths.as_slice()))?;
-        if !changes.is_empty() {
-            return Ok((Some(snap_step.id.to_string()), changes.len()));
-        }
+        return Ok((Some(snap_step.id.to_string()), changes.len()));
     }
 
-    // Fallback to full scan if watcher was unavailable or missed fast writes.
-    let status_after = store.status()?;
-    if !status_after.dirty_changes.is_empty() {
-        let (snap_step, changes) =
-            store.snapshot_working_tree(summary, StepKind::FsSnapshot, None)?;
+    // Single full-scan fallback if watcher was unavailable or missed fast writes.
+    // `snapshot_working_tree_if_changed` avoids inserting a no-op FsSnapshot step when unchanged.
+    if let Some((snap_step, changes)) =
+        store.snapshot_working_tree_if_changed(summary, StepKind::FsSnapshot, None)?
+    {
         return Ok((Some(snap_step.id.to_string()), changes.len()));
     }
 

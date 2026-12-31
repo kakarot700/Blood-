@@ -105,8 +105,22 @@ pub fn configure_connection(conn: &Connection) -> Result<()> {
 
 /// Runs all pending schema migrations idempotently inside a `BEGIN IMMEDIATE` transaction
 /// so concurrent processes opening the database never race on DDL/version writes.
+///
+/// Fast-paths without acquiring a write lock when the database is already at [`SCHEMA_VERSION`].
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     configure_connection(conn)?;
+
+    // Fast read-only version check before acquiring a write lock via `BEGIN IMMEDIATE`.
+    let fast_version: Option<i64> = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    if fast_version.is_some_and(|v| v >= SCHEMA_VERSION) {
+        return Ok(());
+    }
 
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| BloodError::Storage(format!("failed to begin migration transaction: {e}")))?;

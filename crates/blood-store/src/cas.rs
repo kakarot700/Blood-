@@ -28,6 +28,20 @@ fn hash_manifest_bytes(json_bytes: &[u8]) -> BlobHash {
     BlobHash::parse(hex).unwrap_or_else(|_| BlobHash::hash_bytes(json_bytes))
 }
 
+/// Returns `true` if `data` begins with a known already-compressed format header
+/// (PNG, JPEG, ZIP/JAR, GZIP, ZSTD, PDF, WOFF2) where zstd re-compression wastes CPU.
+fn is_already_compressed(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"\xff\xd8\xff")
+        || data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+        || data.starts_with(b"\x1f\x8b")
+        || data.starts_with(b"\x28\xb5\x2f\xfd")
+        || data.starts_with(b"%PDF-")
+        || data.starts_with(b"wOF2")
+}
+
 /// 1-byte framing header stored as the first byte of every CAS object file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -122,8 +136,9 @@ impl CasStore {
         self.object_path(hash).is_file()
     }
 
-    /// Stores raw bytes, compressing with zstd (`0x01`) when above threshold and smaller,
-    /// or storing raw (`0x00`) otherwise. Returns the BLAKE3 hash and whether a new blob was written.
+    /// Stores raw bytes, compressing with zstd (`0x01`) when above threshold, not already
+    /// compressed, and smaller, or storing raw (`0x00`) otherwise. Returns the BLAKE3 hash and
+    /// whether a new blob was written.
     pub fn put_bytes(&self, data: &[u8]) -> Result<(BlobHash, bool)> {
         let hash = BlobHash::hash_bytes(data);
         let path = self.object_path(&hash);
@@ -131,20 +146,16 @@ impl CasStore {
             return Ok((hash, false));
         }
 
-        let (frame, payload): (BlobFrame, Vec<u8>) =
-            if data.len() >= self.compression_threshold_bytes {
-                let compressed = zstd::stream::encode_all(data, self.compression_level)
-                    .map_err(|e| BloodError::Storage(format!("zstd compress failed: {e}")))?;
-                if compressed.len() < data.len() {
-                    (BlobFrame::Zstd, compressed)
-                } else {
-                    (BlobFrame::Raw, data.to_vec())
-                }
-            } else {
-                (BlobFrame::Raw, data.to_vec())
-            };
+        if data.len() >= self.compression_threshold_bytes && !is_already_compressed(data) {
+            let compressed = zstd::stream::encode_all(data, self.compression_level)
+                .map_err(|e| BloodError::Storage(format!("zstd compress failed: {e}")))?;
+            if compressed.len() < data.len() {
+                self.write_framed_atomic(&hash, BlobFrame::Zstd, &compressed)?;
+                return Ok((hash, true));
+            }
+        }
 
-        self.write_framed_atomic(&hash, frame, &payload)?;
+        self.write_framed_atomic(&hash, BlobFrame::Raw, data)?;
         Ok((hash, true))
     }
 

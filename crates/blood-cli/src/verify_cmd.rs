@@ -43,6 +43,7 @@ pub struct VerifyOutput {
     pub base_step_id: Option<String>,
     pub head_step_id: String,
     pub step_id: String,
+    pub dirty_working_tree: bool,
     pub report: VerifyReport,
 }
 
@@ -72,6 +73,8 @@ pub fn execute_verify(
     let (resolved_base, resolved_head) =
         resolve_step_range(&store, base_id.as_ref(), head_id.as_ref())?;
 
+    let dirty_working_tree = !store.status()?.dirty_changes.is_empty();
+
     let analyzer = Analyzer::new();
     let report =
         analyzer.analyze_store_range(&store, resolved_base.as_ref(), &resolved_head, strict)?;
@@ -90,6 +93,7 @@ pub fn execute_verify(
         "files_analyzed": report.files_analyzed,
         "base_step_id": resolved_base.as_ref().map(StepId::as_str),
         "head_step_id": resolved_head.as_str(),
+        "dirty_working_tree": dirty_working_tree,
     })
     .to_string();
 
@@ -104,6 +108,7 @@ pub fn execute_verify(
         base_step_id: resolved_base.map(|s| s.to_string()),
         head_step_id: resolved_head.to_string(),
         step_id: step.id.to_string(),
+        dirty_working_tree,
         report,
     })
 }

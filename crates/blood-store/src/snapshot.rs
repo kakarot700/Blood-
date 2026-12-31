@@ -7,10 +7,10 @@ use blood_core::{
 };
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::overrides::{Override, OverrideBuilder};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +21,8 @@ pub struct SnapshotResult {
     pub manifest: TreeManifest,
     pub changes: Vec<FileChange>,
     pub blobs_written: usize,
+    /// Files skipped because they exceeded `config.max_blob_bytes`: `(relative_path, size_bytes)`.
+    pub skipped_files: Vec<(String, u64)>,
 }
 
 /// Real-time dirty-path tracker backed by `notify::RecommendedWatcher`.
@@ -30,8 +32,15 @@ pub struct DirtyTracker {
 }
 
 impl DirtyTracker {
-    /// Starts watching `root` recursively for filesystem modifications.
+    /// Starts watching `root` selectively for filesystem modifications, skipping ignored
+    /// directories (`.git/`, `.blood/`, `node_modules/`, `target/`, and `.gitignore` matches)
+    /// so monorepos do not exhaust OS `inotify` watch limits.
     pub fn watch(root: &Path) -> Result<Self> {
+        Self::watch_with_config(root, &BloodConfig::default())
+    }
+
+    /// Starts watching `root` selectively using `config.ignore_patterns` in addition to `.gitignore`.
+    pub fn watch_with_config(root: &Path, config: &BloodConfig) -> Result<Self> {
         let canonical_root = fs::canonicalize(root)?;
         let dirty = Arc::new(Mutex::new(HashSet::new()));
         let dirty_clone = Arc::clone(&dirty);
@@ -56,9 +65,43 @@ impl DirtyTracker {
         })
         .map_err(|e| BloodError::Storage(format!("failed to initialize file watcher: {e}")))?;
 
+        // Always watch the workspace root itself first.
         watcher
-            .watch(&canonical_root, RecursiveMode::Recursive)
+            .watch(&canonical_root, RecursiveMode::NonRecursive)
             .map_err(|e| BloodError::Storage(format!("failed to watch workspace: {e}")))?;
+
+        // Register non-recursive watches selectively on non-ignored subdirectories.
+        let config_ignore = build_config_gitignore(&canonical_root, config)?;
+        let mut builder = WalkBuilder::new(&canonical_root);
+        builder
+            .hidden(false)
+            .follow_links(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if matches!(name.as_ref(), ".blood" | ".git" | "node_modules" | "target") {
+                    return false;
+                }
+                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                !config_ignore
+                    .matched_path_or_any_parents(entry.path(), is_dir)
+                    .is_ignore()
+            });
+
+        for entry in builder.build().flatten() {
+            if entry.depth() == 0 {
+                continue;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let _ = watcher.watch(entry.path(), RecursiveMode::NonRecursive);
+            }
+        }
 
         Ok(Self {
             _watcher: watcher,
@@ -123,40 +166,114 @@ pub fn normalize_rel_path(rel: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn build_ignore_overrides(root: &Path, config: &BloodConfig) -> Result<Override> {
-    let mut ov = OverrideBuilder::new(root);
-    // Always exclude .blood and .git.
-    let _ = ov.add("!.blood");
-    let _ = ov.add("!.blood/**");
-    let _ = ov.add("!.git");
-    let _ = ov.add("!.git/**");
+/// Compiles `config.ignore_patterns` using `GitignoreBuilder` so `!negation` patterns follow
+/// standard `.gitignore` semantics instead of switching `Override` into whitelist mode.
+fn build_config_gitignore(root: &Path, config: &BloodConfig) -> Result<Gitignore> {
+    let mut builder = GitignoreBuilder::new(root);
     for pat in &config.ignore_patterns {
         let trimmed = pat.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let negated = if let Some(stripped) = trimmed.strip_prefix('!') {
-            stripped.to_owned()
-        } else {
-            format!("!{trimmed}")
-        };
-        ov.add(&negated)
+        builder
+            .add_line(None, trimmed)
             .map_err(|e| BloodError::Storage(format!("invalid ignore pattern '{trimmed}': {e}")))?;
-        // If pattern is a plain directory/name without glob/slash, also ignore descendants.
-        if !trimmed.contains('/') && !trimmed.contains('*') && !trimmed.starts_with('!') {
-            let _ = ov.add(&format!("!{trimmed}/**"));
-        }
     }
-    ov.build()
-        .map_err(|e| BloodError::Storage(format!("failed to build ignore overrides: {e}")))
+    builder
+        .build()
+        .map_err(|e| BloodError::Storage(format!("failed to build ignore matcher: {e}")))
 }
 
-fn build_root_gitignore(root: &Path) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(root);
-    let gitignore_path = root.join(".gitignore");
-    if gitignore_path.is_file() {
-        let _ = builder.add(gitignore_path);
+/// Resolves the `.git` directory for `root`, including worktrees and submodules where `.git`
+/// is a regular file containing `gitdir: <path>`. Returns all candidate `info/exclude` files
+/// (worktree gitdir and shared `commondir` if present).
+fn resolve_git_exclude_files(root: &Path) -> Vec<PathBuf> {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        Some(dot_git)
+    } else if dot_git.is_file() {
+        fs::read_to_string(&dot_git).ok().and_then(|content| {
+            content.lines().find_map(|line| {
+                let raw = line.trim().strip_prefix("gitdir:")?.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let p = PathBuf::from(raw);
+                Some(if p.is_relative() { root.join(p) } else { p })
+            })
+        })
+    } else {
+        None
+    };
+
+    let Some(git_dir) = git_dir else {
+        return Vec::new();
+    };
+
+    let mut excludes = Vec::new();
+    // If this is a linked worktree, `commondir` points to the main `.git` directory
+    // containing the shared `info/exclude`.
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file()
+        && let Ok(raw_common) = fs::read_to_string(&commondir_file)
+    {
+        let trimmed = raw_common.trim();
+        if !trimmed.is_empty() {
+            let common_path = PathBuf::from(trimmed);
+            let resolved_common = if common_path.is_relative() {
+                git_dir.join(common_path)
+            } else {
+                common_path
+            };
+            let common_exclude = resolved_common.join("info").join("exclude");
+            if common_exclude.is_file() {
+                excludes.push(common_exclude);
+            }
+        }
     }
+
+    let direct_exclude = git_dir.join("info").join("exclude");
+    if direct_exclude.is_file() && !excludes.contains(&direct_exclude) {
+        excludes.push(direct_exclude);
+    }
+
+    excludes
+}
+
+/// Builds an ancestor-chain [`Gitignore`] matcher for `rel_path` under `root`, loading:
+/// 1. `.git/info/exclude` (including worktree/submodule `gitdir:` + `commondir`)
+/// 2. Every `.gitignore` file along the ancestor chain from `root` down to `rel_path.parent()`.
+fn build_ancestor_gitignore(root: &Path, rel_path: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(root);
+
+    // 1. Load `.git/info/exclude` rules rooted at `root`.
+    for exclude_file in resolve_git_exclude_files(root) {
+        if let Ok(content) = fs::read_to_string(&exclude_file) {
+            for line in content.lines() {
+                let _ = builder.add_line(None, line);
+            }
+        }
+    }
+
+    // 2. Walk ancestors from `root` down to `rel_path.parent()` so deeper `.gitignore`
+    // files take precedence over shallower ones.
+    let mut current = root.to_path_buf();
+    let root_gi = current.join(".gitignore");
+    if root_gi.is_file() {
+        let _ = builder.add(root_gi);
+    }
+    if let Some(parent) = rel_path.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(part) = comp {
+                current.push(part);
+                let gi = current.join(".gitignore");
+                if gi.is_file() {
+                    let _ = builder.add(gi);
+                }
+            }
+        }
+    }
+
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
@@ -164,29 +281,37 @@ fn is_path_ignored(
     root: &Path,
     rel_path: &Path,
     is_dir: bool,
-    overrides: &Override,
-    gitignore: &Gitignore,
+    config_ignore: &Gitignore,
+    global_gitignore: &Gitignore,
 ) -> bool {
     if is_internal_excluded(rel_path) {
         return true;
     }
-    if overrides.matched(rel_path, is_dir).is_ignore() {
-        return true;
-    }
     let full = root.join(rel_path);
-    gitignore
-        .matched_path_or_any_parents(&full, is_dir)
-        .is_ignore()
+    match config_ignore.matched_path_or_any_parents(&full, is_dir) {
+        ignore::Match::Ignore(_) => return true,
+        ignore::Match::Whitelist(_) => return false,
+        ignore::Match::None => {}
+    }
+
+    let ancestor_gi = build_ancestor_gitignore(root, rel_path);
+    match ancestor_gi.matched_path_or_any_parents(&full, is_dir) {
+        ignore::Match::Ignore(_) => true,
+        ignore::Match::Whitelist(_) => false,
+        ignore::Match::None => global_gitignore
+            .matched_path_or_any_parents(&full, is_dir)
+            .is_ignore(),
+    }
 }
 
-/// Walks `root` respecting `.gitignore`, `config.ignore_patterns` (including globs via
-/// `OverrideBuilder`), and always excluding `.blood/`, `.git/`, and symlinks.
+/// Walks `root` respecting `.gitignore`, `config.ignore_patterns` (via `GitignoreBuilder`),
+/// and always excluding `.blood/`, `.git/`, and symlinks.
 pub fn scan_workspace(root: &Path, config: &BloodConfig) -> Result<Vec<PathBuf>> {
     scan_subtree(root, root, config)
 }
 
 fn scan_subtree(root: &Path, target: &Path, config: &BloodConfig) -> Result<Vec<PathBuf>> {
-    let overrides = build_ignore_overrides(root, config)?;
+    let config_ignore = build_config_gitignore(root, config)?;
     let mut builder = WalkBuilder::new(target);
     builder
         .hidden(false)
@@ -195,15 +320,27 @@ fn scan_subtree(root: &Path, target: &Path, config: &BloodConfig) -> Result<Vec<
         .git_global(true)
         .git_exclude(true)
         .require_git(false)
-        .overrides(overrides)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
             let name = entry.file_name().to_string_lossy();
-            name != ".blood" && name != ".git"
+            if name == ".blood" || name == ".git" {
+                return false;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            !config_ignore
+                .matched_path_or_any_parents(entry.path(), is_dir)
+                .is_ignore()
         });
 
     let mut files = Vec::new();
     for entry in builder.build() {
-        let entry = entry.map_err(|e| BloodError::Storage(format!("walk error: {e}")))?;
+        // Gracefully skip unreadable entries (e.g. `chmod 000` dirs/files) instead of
+        // aborting the entire workspace scan.
+        let Ok(entry) = entry else {
+            continue;
+        };
         let Some(ft) = entry.file_type() else {
             continue;
         };
@@ -253,6 +390,7 @@ pub fn compute_tree_changes(prev: Option<&TreeManifest>, next: &TreeManifest) ->
             }),
             Some(prev_entry)
                 if prev_entry.blob_hash != next_entry.blob_hash
+                    || prev_entry.mode != next_entry.mode
                     || prev_entry.executable != next_entry.executable =>
             {
                 changes.push(FileChange {
@@ -283,6 +421,12 @@ pub fn compute_tree_changes(prev: Option<&TreeManifest>, next: &TreeManifest) ->
     changes
 }
 
+enum HashFileOutcome {
+    Stored(FileEntry, bool),
+    SkippedOversized(u64),
+    SkippedUnreadable,
+}
+
 /// Captures a workspace snapshot, hashing only dirty paths when provided alongside a previous
 /// manifest, or scanning the full workspace otherwise.
 pub fn capture_snapshot(
@@ -293,11 +437,12 @@ pub fn capture_snapshot(
     config: &BloodConfig,
 ) -> Result<SnapshotResult> {
     let mut blobs_written = 0_usize;
+    let mut skipped_files: Vec<(String, u64)> = Vec::new();
 
     let manifest = match (previous_manifest, dirty_paths) {
         (Some(prev), Some(dirty)) => {
-            let overrides = build_ignore_overrides(root, config)?;
-            let gitignore = build_root_gitignore(root);
+            let config_ignore = build_config_gitignore(root, config)?;
+            let (global_gitignore, _) = Gitignore::global();
             let mut entries = prev.entries.clone();
             for rel_path in dirty {
                 if is_internal_excluded(rel_path) {
@@ -318,42 +463,62 @@ pub fn capture_snapshot(
                         if ft.is_dir() {
                             let dir_prefix = format!("{norm}/");
                             entries.retain(|k, _| !k.starts_with(&dir_prefix) && k != &norm);
-                            if is_path_ignored(root, Path::new(&norm), true, &overrides, &gitignore)
-                            {
+                            if is_path_ignored(
+                                root,
+                                Path::new(&norm),
+                                true,
+                                &config_ignore,
+                                &global_gitignore,
+                            ) {
                                 continue;
                             }
                             let sub_files = scan_subtree(root, &full_path, config)?;
                             for sub_rel in sub_files {
                                 let sub_norm = normalize_rel_path(&sub_rel)?;
                                 let sub_full = root.join(&sub_norm);
-                                let (entry, wrote) =
-                                    hash_and_store_file(&sub_full, &sub_norm, cas, config)?;
-                                if wrote {
-                                    blobs_written += 1;
+                                match hash_and_store_file(&sub_full, &sub_norm, cas, config)? {
+                                    HashFileOutcome::Stored(entry, wrote) => {
+                                        if wrote {
+                                            blobs_written += 1;
+                                        }
+                                        entries.insert(sub_norm, entry);
+                                    }
+                                    HashFileOutcome::SkippedOversized(size) => {
+                                        entries.remove(&sub_norm);
+                                        skipped_files.push((sub_norm, size));
+                                    }
+                                    HashFileOutcome::SkippedUnreadable => {}
                                 }
-                                entries.insert(sub_norm, entry);
                             }
                         } else if ft.is_file() {
                             if is_path_ignored(
                                 root,
                                 Path::new(&norm),
                                 false,
-                                &overrides,
-                                &gitignore,
+                                &config_ignore,
+                                &global_gitignore,
                             ) {
                                 entries.remove(&norm);
                                 continue;
                             }
-                            let (entry, wrote) =
-                                hash_and_store_file(&full_path, &norm, cas, config)?;
-                            if wrote {
-                                blobs_written += 1;
+                            match hash_and_store_file(&full_path, &norm, cas, config)? {
+                                HashFileOutcome::Stored(entry, wrote) => {
+                                    if wrote {
+                                        blobs_written += 1;
+                                    }
+                                    entries.insert(norm, entry);
+                                }
+                                HashFileOutcome::SkippedOversized(size) => {
+                                    entries.remove(&norm);
+                                    skipped_files.push((norm, size));
+                                }
+                                HashFileOutcome::SkippedUnreadable => {}
                             }
-                            entries.insert(norm, entry);
                         } else {
                             entries.remove(&norm);
                         }
                     }
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
                     Err(_) => {
                         // Path no longer exists: remove exact file or any descendants if it was a dir.
                         let dir_prefix = format!("{norm}/");
@@ -372,11 +537,18 @@ pub fn capture_snapshot(
             for rel_path in paths {
                 let norm = normalize_rel_path(&rel_path)?;
                 let full_path = root.join(&norm);
-                let (entry, wrote) = hash_and_store_file(&full_path, &norm, cas, config)?;
-                if wrote {
-                    blobs_written += 1;
+                match hash_and_store_file(&full_path, &norm, cas, config)? {
+                    HashFileOutcome::Stored(entry, wrote) => {
+                        if wrote {
+                            blobs_written += 1;
+                        }
+                        entries.insert(norm, entry);
+                    }
+                    HashFileOutcome::SkippedOversized(size) => {
+                        skipped_files.push((norm, size));
+                    }
+                    HashFileOutcome::SkippedUnreadable => {}
                 }
-                entries.insert(norm, entry);
             }
             TreeManifest {
                 version: TreeManifest::CURRENT_VERSION,
@@ -396,6 +568,7 @@ pub fn capture_snapshot(
         manifest,
         changes,
         blobs_written,
+        skipped_files,
     })
 }
 
@@ -404,8 +577,14 @@ fn hash_and_store_file(
     norm_path: &str,
     cas: &CasStore,
     config: &BloodConfig,
-) -> Result<(FileEntry, bool)> {
-    let meta = fs::symlink_metadata(full_path)?;
+) -> Result<HashFileOutcome> {
+    let meta = match fs::symlink_metadata(full_path) {
+        Ok(m) => m,
+        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+            return Ok(HashFileOutcome::SkippedUnreadable);
+        }
+        Err(e) => return Err(BloodError::Io(e)),
+    };
     if meta.file_type().is_symlink() {
         return Err(BloodError::InvalidPath(format!(
             "refusing to archive symlink '{norm_path}'"
@@ -413,15 +592,18 @@ fn hash_and_store_file(
     }
     let size = meta.len();
     if usize::try_from(size).unwrap_or(usize::MAX) > config.max_blob_bytes {
-        return Err(BloodError::Storage(format!(
-            "file '{norm_path}' ({size} bytes) exceeds max_blob_bytes ({})",
-            config.max_blob_bytes
-        )));
+        return Ok(HashFileOutcome::SkippedOversized(size));
     }
-    let bytes = fs::read(full_path)?;
+    let bytes = match fs::read(full_path) {
+        Ok(b) => b,
+        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+            return Ok(HashFileOutcome::SkippedUnreadable);
+        }
+        Err(e) => return Err(BloodError::Io(e)),
+    };
     let (blob_hash, wrote) = cas.put_bytes(&bytes)?;
     let (mode, executable) = file_mode_and_exec(&meta);
-    Ok((
+    Ok(HashFileOutcome::Stored(
         FileEntry {
             path: norm_path.to_owned(),
             blob_hash,

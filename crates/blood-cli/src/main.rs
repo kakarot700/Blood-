@@ -153,15 +153,25 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
     }
 }
 
-fn resolve_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
-    match dir {
-        Some(path) => Ok(path),
-        None => Ok(std::env::current_dir()?),
+fn resolve_dir(dir: Option<PathBuf>, is_init: bool) -> Result<PathBuf> {
+    if let Some(path) = dir {
+        return Ok(path);
     }
+    let cwd = std::env::current_dir()?;
+    if is_init {
+        return Ok(cwd);
+    }
+    for ancestor in cwd.ancestors() {
+        if ancestor.join(".blood").join("blood.db").is_file() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    Ok(cwd)
 }
 
 fn run(cli: Cli) -> Result<i32> {
-    let root = resolve_dir(cli.dir)?;
+    let is_init = matches!(cli.command, Command::Init { .. });
+    let root = resolve_dir(cli.dir, is_init)?;
     let json = cli.json;
 
     match cli.command {
@@ -171,7 +181,8 @@ fn run(cli: Cli) -> Result<i32> {
                 let _ = write_default_blood_toml_if_missing(&root)?;
                 let _ = ensure_gitignore_has_blood(&root)?;
             }
-            let store = BloodStore::init(&root, name.as_deref())?;
+            let init_cfg = config::load_initial_blood_config(&root)?;
+            let store = BloodStore::init_with_config(&root, name.as_deref(), init_cfg)?;
             let status = store.status()?;
             output::emit(json, &status, output::format_init)?;
             Ok(ExitCode::OK)
@@ -310,6 +321,7 @@ fn run(cli: Cli) -> Result<i32> {
             force,
         } => {
             let mut store = BloodStore::open(&root)?;
+            let _ = config::load_and_apply_config(&root, &mut store)?;
             let id = StepId::new(step_id)?;
             let mode = if stash {
                 RewindMode::Stash
@@ -328,6 +340,7 @@ fn run(cli: Cli) -> Result<i32> {
             no_switch,
         } => {
             let mut store = BloodStore::open(&root)?;
+            let _ = config::load_and_apply_config(&root, &mut store)?;
             let from_id = from.map(StepId::new).transpose()?;
             let switched = !no_switch;
             let branch = store.fork(&branch_name, from_id.as_ref(), switched)?;
@@ -411,14 +424,18 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Command::Gc { dry_run } => {
-            let store = BloodStore::open(&root)?;
+            let mut store = BloodStore::open(&root)?;
+            let _ = config::load_and_apply_config(&root, &mut store)?;
             let report = store.gc(dry_run)?;
             output::emit(json, &report, output::format_gc)?;
             Ok(ExitCode::OK)
         }
         Command::Doctor => {
             let (workspace_initialized, mut report) = match BloodStore::open(&root) {
-                Ok(store) => (true, store.doctor()?),
+                Ok(mut store) => {
+                    let _ = config::load_and_apply_config(&root, &mut store)?;
+                    (true, store.doctor()?)
+                }
                 Err(BloodError::NotInitialized(_)) => (
                     false,
                     DoctorReport {

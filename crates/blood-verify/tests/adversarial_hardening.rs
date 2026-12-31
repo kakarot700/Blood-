@@ -271,14 +271,18 @@ fn single_step_branch_and_proof_bundle_hardening() -> Result<()> {
 
     let mut store = BloodStore::init(root, Some("single-step"))?;
 
-    // Single-step branch: resolve_step_range must yield base = None (diff against empty tree).
+    // Single-step branch: resolve_step_range must yield base == Some(head) (no empty-tree diff).
     let (base_single, head_single) = resolve_step_range(&store, None, None)?;
-    assert!(
-        base_single.is_none(),
-        "single-step branch must resolve base=None, got {base_single:?}"
+    assert_eq!(
+        base_single.as_ref(),
+        Some(&head_single),
+        "single-step branch must resolve base=Some(head), got {base_single:?}"
     );
     let single_diffs = collect_step_diffs(&store, base_single.as_ref(), &head_single)?;
-    assert_eq!(single_diffs.len(), 1);
+    assert!(
+        single_diffs.is_empty(),
+        "single-step branch must report 0 changed files, got {single_diffs:?}"
+    );
 
     // Add a second step on main, and fork a sibling branch to test non-ancestor rejection.
     let (step2, _) = {

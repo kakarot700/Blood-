@@ -87,15 +87,13 @@ impl ProofBundle {
 
         let base_manifest_hash = match base_step {
             Some(id) => store
-                .get_step(id)?
-                .tree_blob
+                .resolve_tree_blob_for_step(id)?
                 .as_ref()
                 .map(ToString::to_string),
             None => None,
         };
         let head_manifest_hash = store
-            .get_step(head_step)?
-            .tree_blob
+            .resolve_tree_blob_for_step(head_step)?
             .as_ref()
             .map(ToString::to_string);
 
