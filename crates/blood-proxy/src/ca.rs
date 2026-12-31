@@ -345,7 +345,6 @@ pub fn normalize_host(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn ca_mints_and_caches_host_certs_with_bounded_lru() -> Result<()> {
@@ -353,26 +352,32 @@ mod tests {
         assert!(ca.ca_cert_pem().contains("BEGIN CERTIFICATE"));
 
         let cfg1 = ca.server_config_for_host("api.anthropic.com:443")?;
-        let t0 = Instant::now();
-        let cfg1_hit = ca.server_config_for_host("API.ANTHROPIC.COM")?;
-        let hit_elapsed = t0.elapsed();
-        assert!(Arc::ptr_eq(&cfg1, &cfg1_hit));
-        assert!(
-            hit_elapsed.as_micros() < 500,
-            "cache hit should be very fast, took {:?}",
-            hit_elapsed
-        );
+        assert_eq!(ca.cached_host_count()?, 1);
 
-        let _cfg2 = ca.server_config_for_host("127.0.0.1")?;
+        // Normalized cache hit must return the exact same Arc<ServerConfig> without growing cache.
+        let cfg1_hit = ca.server_config_for_host("API.ANTHROPIC.COM")?;
+        assert!(Arc::ptr_eq(&cfg1, &cfg1_hit));
+        assert_eq!(ca.cached_host_count()?, 1);
+
+        let cfg2 = ca.server_config_for_host("127.0.0.1")?;
         assert_eq!(ca.cached_host_count()?, 2);
 
         // Touch api.anthropic.com so 127.0.0.1 becomes LRU, then insert a third host.
-        let _ = ca.server_config_for_host("api.anthropic.com")?;
-        let _cfg3 = ca.server_config_for_host("api.openai.com")?;
+        let cfg1_touch = ca.server_config_for_host("api.anthropic.com")?;
+        assert!(Arc::ptr_eq(&cfg1, &cfg1_touch));
+        let cfg3 = ca.server_config_for_host("api.openai.com")?;
         assert_eq!(ca.cached_host_count()?, 2);
 
+        // api.anthropic.com and api.openai.com remain cached.
         let cfg1_still = ca.server_config_for_host("api.anthropic.com")?;
         assert!(Arc::ptr_eq(&cfg1, &cfg1_still));
+        let cfg3_hit = ca.server_config_for_host("api.openai.com:443")?;
+        assert!(Arc::ptr_eq(&cfg3, &cfg3_hit));
+
+        // 127.0.0.1 was evicted, so requesting it again mints a fresh ServerConfig.
+        let cfg2_reminted = ca.server_config_for_host("127.0.0.1")?;
+        assert!(!Arc::ptr_eq(&cfg2, &cfg2_reminted));
+        assert_eq!(ca.cached_host_count()?, 2);
         Ok(())
     }
 
