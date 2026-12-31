@@ -3201,6 +3201,80 @@ fn is_ci_or_test_config_path(path: &str) -> bool {
     )
 }
 
+/// Returns the `[start, end)` line range of the workflow step enclosing
+/// `idx` (0-based). The enclosing step is the nearest preceding `- ` list item
+/// at a shallower indent; the range ends at the next list item at the same
+/// indent or the first dedent below it. When no step item encloses the line
+/// (e.g. a job-level `run:` block outside `steps:`), falls back to the
+/// enclosing `run:` block, and finally to the whole file.
+fn workflow_step_range(lines: &[&str], idx: usize) -> (usize, usize) {
+    fn indent_of(line: &str) -> usize {
+        line.len() - line.trim_start_matches([' ', '\t']).len()
+    }
+    fn is_list_item(trimmed: &str) -> bool {
+        trimmed == "-" || trimmed.starts_with("- ")
+    }
+    if idx >= lines.len() {
+        return (0, lines.len());
+    }
+    let cur_indent = indent_of(lines[idx]);
+
+    // Enclosing `- ` step item at a shallower indent.
+    let mut step_start: Option<(usize, usize)> = None;
+    for i in (0..=idx).rev() {
+        let trimmed = lines[i].trim();
+        if is_list_item(trimmed) {
+            let dash_indent = indent_of(lines[i]);
+            if dash_indent < cur_indent {
+                step_start = Some((i, dash_indent));
+                break;
+            }
+        }
+    }
+    if let Some((start, dash_indent)) = step_start {
+        let mut end = lines.len();
+        for (j, line) in lines.iter().enumerate().skip(idx + 1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ind = indent_of(line);
+            if ind < dash_indent || (ind == dash_indent && is_list_item(trimmed)) {
+                end = j;
+                break;
+            }
+        }
+        return (start, end);
+    }
+
+    // Fallback: enclosing `run:` block scalar at a shallower indent.
+    for i in (0..=idx).rev() {
+        let trimmed = lines[i].trim();
+        let key_part = trimmed
+            .strip_prefix("- ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if key_part.starts_with("run:") {
+            let run_indent = indent_of(lines[i]);
+            if run_indent < cur_indent {
+                let mut end = lines.len();
+                for (j, line) in lines.iter().enumerate().skip(idx + 1) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if indent_of(line) <= run_indent {
+                        end = j;
+                        break;
+                    }
+                }
+                return (i, end);
+            }
+        }
+    }
+
+    (0, lines.len())
+}
+
 fn analyze_ci_config_file(
     file_path: &str,
     base: Option<&str>,
@@ -3261,12 +3335,21 @@ fn analyze_ci_config_file(
         }
 
         // Flag `|| true`, `|| echo ...`, `set +e`, or `exit 0` masking test commands in workflows, Makefile, package.json, pyproject.toml.
-        let standalone_set_plus_e = is_workflow
+        // A standalone `set +e` only suppresses a failure when a test invocation
+        // runs in the SAME workflow step: `set +e` in a build step must not be
+        // blamed for `cargo test` in a later step, so scope the count to the
+        // enclosing step instead of the whole file.
+        let set_plus_e_line = is_workflow
             && (lower == "set +e"
                 || lower.starts_with("set +e ")
                 || lower.starts_with("set +e;")
-                || lower.contains("set +o errexit"))
-            && count_ci_test_invocations(file_path, content) > 0;
+                || lower.contains("set +o errexit"));
+        let standalone_set_plus_e = set_plus_e_line && {
+            let all_lines: Vec<&str> = content.lines().collect();
+            let (start, end) = workflow_step_range(&all_lines, idx);
+            let step_slice = all_lines[start..end].join("\n");
+            count_ci_test_invocations(file_path, &step_slice) > 0
+        };
         if has_suppressed_test_command(&lower) || standalone_set_plus_e {
             findings.push(Finding {
                 rule_id: "ci.suppressed_test_failure".to_owned(),

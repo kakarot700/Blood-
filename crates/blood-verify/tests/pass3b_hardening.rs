@@ -425,3 +425,33 @@ test("taut", () => {
 
     Ok(())
 }
+
+#[test]
+fn standalone_set_plus_e_only_flags_same_step_test_invocations() -> Result<()> {
+    let analyzer = Analyzer::new();
+    let base = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo prep\n";
+
+    // `set +e` in the build step, `cargo test` in a separate later step:
+    // suppressing errexit in one step cannot mask the other step's tests.
+    let separate_steps = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          set +e\n          echo build\n      - run: cargo test\n";
+    let (findings, _) =
+        analyzer.analyze_file(".github/workflows/ci.yml", Some(base), separate_steps)?;
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.rule_id == "ci.suppressed_test_failure"),
+        "set +e in a different step must not flag, got {findings:?}"
+    );
+
+    // `set +e` and `cargo test` in the SAME run block: still a High finding.
+    let same_step = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          set +e\n          cargo test\n";
+    let (findings, _) = analyzer.analyze_file(".github/workflows/ci.yml", Some(base), same_step)?;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "ci.suppressed_test_failure" && f.severity == Severity::High),
+        "set +e masking cargo test in the same step must flag, got {findings:?}"
+    );
+
+    Ok(())
+}
