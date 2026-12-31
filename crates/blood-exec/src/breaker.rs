@@ -61,8 +61,8 @@ pub struct CircuitBreakerConfig {
     pub max_steps: Option<u64>,
     /// Maximum cumulative LLM/API spend in USD (`None` = unlimited).
     pub max_cost_usd: Option<f64>,
-    /// Trips when the same normalized command/tool call is repeated this many times consecutively
-    /// (e.g. `Some(3)` trips on the 3rd consecutive identical invocation).
+    /// Maximum consecutive identical invocations allowed before tripping
+    /// (e.g. `Some(2)` allows 2 consecutive identical invocations and trips on the 3rd).
     pub max_consecutive_repeats: Option<usize>,
     /// Maximum wall-clock duration in milliseconds (`None` = unlimited).
     pub max_wall_time_ms: Option<u64>,
@@ -311,11 +311,11 @@ impl CircuitBreakerState {
         if let Some(limit) = self.config.max_consecutive_repeats
             && limit > 0
         {
-            if self.consecutive_repeats >= limit {
+            if self.consecutive_repeats > limit {
                 return Err(ExecError::CircuitBreakerTripped {
                     kind: BreakerKind::ConsecutiveRepeats.as_str().to_owned(),
                     reason: format!(
-                        "command '{normalized}' repeated {} consecutive times (limit {limit})",
+                        "command '{normalized}' repeated {} consecutive times (exceeded limit {limit})",
                         self.consecutive_repeats
                     ),
                 });

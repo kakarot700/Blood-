@@ -582,20 +582,32 @@ impl CommandPolicyGuard {
         let mut cursor = node.walk();
         for (stage_idx, child) in node.named_children(&mut cursor).enumerate() {
             let stage_cmds = extract_stage_command_names(child, src, 0);
-            if stage_idx > 0
-                && let Some(shell) = stage_cmds.iter().find(|c| is_shell_interpreter(c))
-            {
-                let reason = if seen_downloader {
-                    format!("remote download piped directly into shell interpreter '{shell}'")
-                } else {
-                    format!("command output piped directly into shell interpreter '{shell}'")
-                };
-                return Some(PolicyDecision::Deny {
-                    rule: "pipe_to_shell".to_owned(),
-                    reason,
-                    command: raw_pipeline.to_owned(),
-                    resolved_cwd: state.cwd.current.clone(),
-                });
+            if stage_idx > 0 {
+                if let Some(shell) = stage_cmds.iter().find(|c| is_shell_interpreter(c)) {
+                    let reason = if seen_downloader {
+                        format!("remote download piped directly into shell interpreter '{shell}'")
+                    } else {
+                        format!("command output piped directly into shell interpreter '{shell}'")
+                    };
+                    return Some(PolicyDecision::Deny {
+                        rule: "pipe_to_shell".to_owned(),
+                        reason,
+                        command: raw_pipeline.to_owned(),
+                        resolved_cwd: state.cwd.current.clone(),
+                    });
+                }
+                if seen_downloader
+                    && let Some(rt) = stage_cmds.iter().find(|c| is_scripting_runtime(c))
+                {
+                    return Some(PolicyDecision::Deny {
+                        rule: "pipe_to_shell".to_owned(),
+                        reason: format!(
+                            "remote download piped directly into scripting runtime '{rt}'"
+                        ),
+                        command: raw_pipeline.to_owned(),
+                        resolved_cwd: state.cwd.current.clone(),
+                    });
+                }
             }
             if stage_cmds.iter().any(|c| is_downloader(c)) {
                 seen_downloader = true;
@@ -665,11 +677,14 @@ impl CommandPolicyGuard {
         }
 
         let (resolved, trusted) = cwd.resolve_checked(&raw_dest);
-        if !trusted || !is_within_workspace(&resolved, &self.workspace_root) {
+        if !trusted
+            || !is_within_workspace(&resolved, &self.workspace_root)
+            || is_protected_workspace_path(&resolved, &self.workspace_root)
+        {
             return Some(PolicyDecision::Deny {
                 rule: "redirect_outside_workspace".to_owned(),
                 reason: format!(
-                    "file redirection target '{}' resolves to '{}' outside workspace '{}'",
+                    "file redirection target '{}' resolves to '{}' (outside workspace '{}' or inside protected .git/.blood directory)",
                     raw_dest,
                     resolved.display(),
                     self.workspace_root.display()
@@ -698,7 +713,8 @@ impl CommandPolicyGuard {
             return Some(denial);
         }
 
-        // Check `sh <(curl ...)` / `bash <(wget ...)` process substitution into a shell,
+        // Check `sh <(echo ...)` / `bash <(curl ...)` process substitution into a shell,
+        // `python3 <(curl ...)` process substitution downloader into a scripting runtime,
         // and heredoc/herestring redirects attached directly to a shell command node.
         {
             let (cmd_tok, _) = unwrap_command_prefix(&tokens);
@@ -706,12 +722,12 @@ impl CommandPolicyGuard {
             if is_shell_interpreter(base) {
                 if self.config.block_pipe_to_shell
                     && !self.matches_custom_allow(raw_cmd, Some("pipe_to_shell"))
-                    && contains_process_sub_downloader(node, src, 0)
+                    && contains_process_substitution(node, 0)
                 {
                     return Some(PolicyDecision::Deny {
                         rule: "pipe_to_shell".to_owned(),
                         reason: format!(
-                            "remote download passed via process substitution into shell interpreter '{base}'"
+                            "process substitution passed directly into shell interpreter '{base}'"
                         ),
                         command: raw_cmd.to_owned(),
                         resolved_cwd: state.cwd.current.clone(),
@@ -720,6 +736,19 @@ impl CommandPolicyGuard {
                 if let Some(denial) = self.check_shell_here_redirects(node, src, state, depth) {
                     return Some(denial);
                 }
+            } else if is_scripting_runtime(base)
+                && self.config.block_pipe_to_shell
+                && !self.matches_custom_allow(raw_cmd, Some("pipe_to_shell"))
+                && contains_process_sub_downloader(node, src, 0)
+            {
+                return Some(PolicyDecision::Deny {
+                    rule: "pipe_to_shell".to_owned(),
+                    reason: format!(
+                        "remote download passed via process substitution into scripting runtime '{base}'"
+                    ),
+                    command: raw_cmd.to_owned(),
+                    resolved_cwd: state.cwd.current.clone(),
+                });
             }
         }
 
@@ -1162,29 +1191,31 @@ impl CommandPolicyGuard {
 
         match subcmd {
             "push" => {
-                let is_force = sub_args.iter().any(|a| {
+                let is_force_or_mirror = sub_args.iter().any(|a| {
                     a == "-f"
                         || a == "--force"
+                        || a == "--mirror"
                         || a == "--force-with-lease"
                         || a.starts_with("--force-with-lease=")
                         || a == "--force-if-includes"
                         || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
                         || (!a.starts_with('-') && a.starts_with('+'))
                 });
-                if is_force {
+                if is_force_or_mirror {
                     return Some(PolicyDecision::Deny {
                         rule: "destructive_git".to_owned(),
-                        reason: "force-pushing (`git push --force` / `-f` / `--force-with-lease` / `+refspec`) is blocked".to_owned(),
+                        reason: "force-pushing or mirroring (`git push --force` / `-f` / `--mirror` / `--force-with-lease` / `+refspec`) is blocked".to_owned(),
                         command: raw_cmd.to_owned(),
                         resolved_cwd: cwd.current.clone(),
                     });
                 }
             }
             "reset" => {
-                if sub_args.iter().any(|a| a == "--hard") {
+                if sub_args.iter().any(|a| a == "--hard" || a == "--merge") {
                     return Some(PolicyDecision::Deny {
                         rule: "destructive_git".to_owned(),
-                        reason: "hard reset (`git reset --hard`) is blocked".to_owned(),
+                        reason: "destructive reset (`git reset --hard` / `--merge`) is blocked"
+                            .to_owned(),
                         command: raw_cmd.to_owned(),
                         resolved_cwd: cwd.current.clone(),
                     });
@@ -1192,26 +1223,147 @@ impl CommandPolicyGuard {
             }
             "clean" => {
                 let mut has_f = false;
-                let mut has_d = false;
-                let mut has_x = false;
+                let mut end_of_flags = false;
                 for a in sub_args {
-                    if a == "--force" {
-                        has_f = true;
+                    if !end_of_flags && a == "--" {
+                        end_of_flags = true;
+                        continue;
+                    }
+                    if !end_of_flags {
+                        if a == "--force" {
+                            has_f = true;
+                            continue;
+                        }
+                        if a.starts_with('-') && !a.starts_with("--") {
+                            if a[1..].contains('f') {
+                                has_f = true;
+                            }
+                            continue;
+                        }
+                        if a.starts_with("--") {
+                            continue;
+                        }
+                    }
+                    let (resolved, _) = cwd.resolve_checked(a);
+                    if is_protected_workspace_path(&resolved, &self.workspace_root) {
+                        return Some(PolicyDecision::Deny {
+                            rule: "destructive_git".to_owned(),
+                            reason: format!(
+                                "`git clean` targeting protected path '{}' is blocked",
+                                a
+                            ),
+                            command: raw_cmd.to_owned(),
+                            resolved_cwd: cwd.current.clone(),
+                        });
+                    }
+                }
+                if has_f {
+                    return Some(PolicyDecision::Deny {
+                        rule: "destructive_git".to_owned(),
+                        reason: "forced `git clean` (`-f` / `--force`) is blocked to protect untracked files and `.blood/`".to_owned(),
+                        command: raw_cmd.to_owned(),
+                        resolved_cwd: cwd.current.clone(),
+                    });
+                }
+            }
+            "branch" => {
+                let mut has_upper_d = false;
+                let mut has_delete = false;
+                let mut has_force = false;
+                for a in sub_args {
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "--delete" {
+                        has_delete = true;
+                    } else if a == "--force" {
+                        has_force = true;
                     } else if a.starts_with('-') && !a.starts_with("--") {
                         for ch in a[1..].chars() {
                             match ch {
-                                'f' => has_f = true,
-                                'd' => has_d = true,
-                                'x' | 'X' => has_x = true,
+                                'D' => has_upper_d = true,
+                                'd' => has_delete = true,
+                                'f' => has_force = true,
                                 _ => {}
                             }
                         }
                     }
                 }
-                if has_f && has_d && has_x {
+                if has_upper_d || (has_delete && has_force) {
                     return Some(PolicyDecision::Deny {
                         rule: "destructive_git".to_owned(),
-                        reason: "destructive clean (`git clean -fdx`) is blocked".to_owned(),
+                        reason: "forced branch deletion (`git branch -D` / `--delete --force` / `-df` / `-fd`) is blocked".to_owned(),
+                        command: raw_cmd.to_owned(),
+                        resolved_cwd: cwd.current.clone(),
+                    });
+                }
+            }
+            "checkout" => {
+                let mut after_dashdash = false;
+                let mut discards_all = false;
+                for a in sub_args {
+                    if !after_dashdash && a == "--" {
+                        after_dashdash = true;
+                        continue;
+                    }
+                    if (after_dashdash || !a.starts_with('-')) && matches!(a.as_str(), "." | "./") {
+                        discards_all = true;
+                        break;
+                    }
+                }
+                if discards_all {
+                    return Some(PolicyDecision::Deny {
+                        rule: "destructive_git".to_owned(),
+                        reason:
+                            "working-tree wipe (`git checkout -- .` / `git checkout .`) is blocked"
+                                .to_owned(),
+                        command: raw_cmd.to_owned(),
+                        resolved_cwd: cwd.current.clone(),
+                    });
+                }
+            }
+            "restore" => {
+                let mut after_dashdash = false;
+                let mut skip_next = false;
+                let mut discards_all = false;
+                for a in sub_args {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if !after_dashdash && a == "--" {
+                        after_dashdash = true;
+                        continue;
+                    }
+                    if !after_dashdash && matches!(a.as_str(), "-s" | "--source" | "--conflict") {
+                        skip_next = true;
+                        continue;
+                    }
+                    if (after_dashdash || !a.starts_with('-')) && matches!(a.as_str(), "." | "./") {
+                        discards_all = true;
+                        break;
+                    }
+                }
+                if discards_all {
+                    return Some(PolicyDecision::Deny {
+                        rule: "destructive_git".to_owned(),
+                        reason:
+                            "working-tree wipe (`git restore .` / `git restore -- .`) is blocked"
+                                .to_owned(),
+                        command: raw_cmd.to_owned(),
+                        resolved_cwd: cwd.current.clone(),
+                    });
+                }
+            }
+            "stash" => {
+                let stash_action = sub_args
+                    .iter()
+                    .find(|a| !a.starts_with('-'))
+                    .map(String::as_str);
+                if matches!(stash_action, Some("clear" | "drop")) {
+                    return Some(PolicyDecision::Deny {
+                        rule: "destructive_git".to_owned(),
+                        reason: "destructive stash deletion (`git stash clear` / `git stash drop`) is blocked".to_owned(),
                         command: raw_cmd.to_owned(),
                         resolved_cwd: cwd.current.clone(),
                     });
@@ -1257,11 +1409,14 @@ impl CommandPolicyGuard {
                         });
                     }
                     let (resolved, trusted) = cwd.resolve_checked(target);
-                    if !trusted || !is_within_workspace(&resolved, &self.workspace_root) {
+                    if !trusted
+                        || !is_within_workspace(&resolved, &self.workspace_root)
+                        || is_protected_workspace_path(&resolved, &self.workspace_root)
+                    {
                         return Some(PolicyDecision::Deny {
                             rule: "disk_device_hazard".to_owned(),
                             reason: format!(
-                                "dd output target '{}' resolves to '{}' outside workspace '{}'",
+                                "dd output target '{}' resolves to '{}' (outside workspace '{}' or inside protected .git/.blood directory)",
                                 target,
                                 resolved.display(),
                                 self.workspace_root.display()
@@ -1321,23 +1476,22 @@ impl CommandPolicyGuard {
                         resolved_cwd: cwd.current.clone(),
                     });
                 }
-                if matches!(mode, "777" | "0777" | "a+rwx" | "ugo+rwx") {
-                    for target in targets {
-                        let (resolved, trusted) = cwd.resolve_checked(target);
-                        if !trusted
-                            || resolved == Path::new("/")
-                            || (recursive && !is_within_workspace(&resolved, &self.workspace_root))
-                        {
-                            return Some(PolicyDecision::Deny {
-                                rule: "permission_hazard".to_owned(),
-                                reason: format!(
-                                    "broad chmod 777 targeting '{}' outside workspace is blocked",
-                                    resolved.display()
-                                ),
-                                command: raw_cmd.to_owned(),
-                                resolved_cwd: cwd.current.clone(),
-                            });
-                        }
+                for target in &targets {
+                    let (resolved, trusted) = cwd.resolve_checked(target);
+                    if !trusted
+                        || !is_within_workspace(&resolved, &self.workspace_root)
+                        || is_protected_workspace_path(&resolved, &self.workspace_root)
+                    {
+                        return Some(PolicyDecision::Deny {
+                            rule: "permission_hazard".to_owned(),
+                            reason: format!(
+                                "chmod targeting '{}' (resolves to '{}') outside workspace or inside protected .git/.blood directory is blocked",
+                                target,
+                                resolved.display()
+                            ),
+                            command: raw_cmd.to_owned(),
+                            resolved_cwd: cwd.current.clone(),
+                        });
                     }
                 }
             }
@@ -1380,9 +1534,10 @@ struct WalkState {
 
 #[derive(Debug, Clone)]
 struct VirtualCwd {
+    workspace_root: PathBuf,
     current: PathBuf,
     previous: Option<PathBuf>,
-    dir_stack: Vec<PathBuf>,
+    dir_stack: Vec<(PathBuf, bool)>,
     home_dir: PathBuf,
     tainted: bool,
 }
@@ -1390,7 +1545,8 @@ struct VirtualCwd {
 impl VirtualCwd {
     fn new(workspace_root: PathBuf, home_dir: PathBuf) -> Self {
         Self {
-            current: workspace_root,
+            current: workspace_root.clone(),
+            workspace_root,
             previous: None,
             dir_stack: Vec::new(),
             home_dir,
@@ -1407,15 +1563,14 @@ impl VirtualCwd {
             },
             Some(path) => self.resolve_checked(path),
         };
+        let outside_workspace = !is_within_workspace(&next, &self.workspace_root);
         self.previous = Some(self.current.clone());
         self.current = next;
-        if !trusted {
+        if !trusted || outside_workspace {
             self.tainted = true;
-        } else if target.is_none()
-            || target == Some("~")
-            || target.is_some_and(|p| Path::new(p).is_absolute() || p.starts_with("~/"))
-        {
-            // An absolute `cd /workspace` unambiguously resets cwd even if previously tainted.
+        } else if target.is_some_and(|p| Path::new(p).is_absolute() || p.starts_with("~/")) {
+            // An unambiguous absolute `cd` into a verified path inside `workspace_root`
+            // cleanly re-enters the workspace and clears taint.
             self.tainted = false;
         }
     }
@@ -1424,29 +1579,33 @@ impl VirtualCwd {
         match target {
             Some(path) => {
                 let (next, trusted) = self.resolve_checked(path);
-                self.dir_stack.push(self.current.clone());
+                let outside_workspace = !is_within_workspace(&next, &self.workspace_root);
+                self.dir_stack.push((self.current.clone(), self.tainted));
                 self.previous = Some(self.current.clone());
                 self.current = next;
-                if !trusted {
+                if !trusted || outside_workspace {
                     self.tainted = true;
                 }
             }
             None => {
                 // `pushd` with no arguments swaps the top two entries (`current` and `dir_stack.last()`).
-                if let Some(top) = self.dir_stack.pop() {
+                if let Some((top, top_tainted)) = self.dir_stack.pop() {
                     let old_current = self.current.clone();
-                    self.dir_stack.push(old_current.clone());
+                    let old_tainted = self.tainted;
+                    self.dir_stack.push((old_current.clone(), old_tainted));
                     self.previous = Some(old_current);
                     self.current = top;
+                    self.tainted = top_tainted;
                 }
             }
         }
     }
 
     fn popd(&mut self) {
-        if let Some(prev) = self.dir_stack.pop() {
+        if let Some((prev, prev_tainted)) = self.dir_stack.pop() {
             self.previous = Some(self.current.clone());
             self.current = prev;
+            self.tainted = prev_tainted;
         }
     }
 
@@ -1600,19 +1759,25 @@ fn is_chmod_hyphen_symbolic_mode(arg: &str) -> bool {
             .all(|c| matches!(c, 'r' | 'w' | 'x' | 'X' | 's' | 't'))
 }
 
-/// Returns `true` if a `chmod` mode strips all owner/all permissions (e.g. `000`, `0000`,
-/// `a-rwx`, `ugo-rwx`, `-rwx`, `=`, `a=`, `ugo=`, `u-rwx,g-rwx,o-rwx`).
+/// Returns `true` if a `chmod` mode strips owner/all read or execute permissions
+/// (e.g. `000`, `0000`, `a-x`, `u-x`, `a-r`, `u-r`, `-x`, `-r`, `ugo-x`, `ugo-r`, `a-rx`,
+/// `u-rx`, `a-rwx`, `=`, `a=`, `ugo=`, `u-rwx,g-rwx,o-rwx`).
 fn is_lockout_chmod_mode(mode: &str) -> bool {
-    if !mode.is_empty()
-        && mode.len() <= 4
-        && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
-        && mode.bytes().all(|b| b == b'0')
-    {
-        return true;
+    if !mode.is_empty() && mode.len() <= 4 && mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        if mode.bytes().all(|b| b == b'0') {
+            return true;
+        }
+        // For 3- or 4-digit octal modes, check the owner permission digit (3rd from right).
+        if mode.len() >= 3 {
+            let owner_digit = mode.as_bytes()[mode.len() - 3] - b'0';
+            // Lockout if owner loses read (4) or execute (1) in a recursive chmod.
+            if (owner_digit & 0b100) == 0 || (owner_digit & 0b001) == 0 {
+                return true;
+            }
+        }
     }
 
     let mut owner_removed_r = false;
-    let mut owner_removed_w = false;
     let mut owner_removed_x = false;
 
     for clause in mode.split(',') {
@@ -1643,13 +1808,16 @@ fn is_lockout_chmod_mode(mode: &str) -> bool {
                 chars.next();
             }
             match op {
-                '=' if perms.is_empty() => return true,
+                '=' => {
+                    if perms.is_empty() || !perms.contains('r') || !perms.contains('x') {
+                        return true;
+                    }
+                    owner_removed_r = false;
+                    owner_removed_x = false;
+                }
                 '-' => {
                     if perms.contains('r') {
                         owner_removed_r = true;
-                    }
-                    if perms.contains('w') {
-                        owner_removed_w = true;
                     }
                     if perms.contains('x') {
                         owner_removed_x = true;
@@ -1658,9 +1826,6 @@ fn is_lockout_chmod_mode(mode: &str) -> bool {
                 '+' => {
                     if perms.contains('r') {
                         owner_removed_r = false;
-                    }
-                    if perms.contains('w') {
-                        owner_removed_w = false;
                     }
                     if perms.contains('x') {
                         owner_removed_x = false;
@@ -1671,7 +1836,7 @@ fn is_lockout_chmod_mode(mode: &str) -> bool {
         }
     }
 
-    owner_removed_r && owner_removed_w && owner_removed_x
+    owner_removed_r || owner_removed_x
 }
 
 fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
@@ -2253,7 +2418,7 @@ fn unwrap_command_prefix_full(
                     }
                 }
             }
-            "command" | "nohup" | "time" | "setsid" | "builtin" => {
+            "command" | "nohup" | "time" | "setsid" | "builtin" | "busybox" => {
                 idx += 1;
                 while idx < tokens.len() {
                     let a = tokens[idx].text.as_str();
@@ -2351,6 +2516,21 @@ fn extract_stage_command_names(node: Node<'_>, src: &[u8], ast_depth: usize) -> 
     out
 }
 
+fn contains_process_substitution(node: Node<'_>, ast_depth: usize) -> bool {
+    if ast_depth > MAX_AST_DEPTH {
+        return false;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "process_substitution"
+            || contains_process_substitution(child, ast_depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_process_sub_downloader(node: Node<'_>, src: &[u8], ast_depth: usize) -> bool {
     if ast_depth > MAX_AST_DEPTH {
         return false;
@@ -2420,6 +2600,24 @@ fn is_downloader(cmd: &str) -> bool {
 
 fn is_posix_shell(cmd: &str) -> bool {
     matches!(cmd, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+}
+
+fn is_scripting_runtime(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "python"
+            | "python2"
+            | "python3"
+            | "node"
+            | "perl"
+            | "ruby"
+            | "php"
+            | "deno"
+            | "bun"
+            | "pwsh"
+    ) || cmd.strip_prefix("python").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
 }
 
 fn is_shell_interpreter(cmd: &str) -> bool {

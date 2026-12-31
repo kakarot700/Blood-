@@ -327,7 +327,7 @@ pub enum Command {
         #[arg(long)]
         max_cost: Option<f64>,
 
-        /// Maximum consecutive identical commands before thrash-loop breaker trips (overrides `.blood.toml`).
+        /// Maximum consecutive identical commands allowed before the thrash-loop breaker trips on the (N+1)th repeat (overrides `.blood.toml`).
         #[arg(long)]
         max_repeats: Option<usize>,
 
@@ -530,8 +530,12 @@ pub enum Command {
         proof: Option<PathBuf>,
 
         /// Require and verify a keyed BLAKE3-256 MAC signature on the proof bundle.
-        #[arg(long, requires = "proof_input")]
+        #[arg(long, requires = "proof_input", conflicts_with = "no_verify_signature")]
         verify_signature: bool,
+
+        /// Skip keyed signature verification even when a local signing key is available.
+        #[arg(long, requires = "proof_input", conflicts_with = "verify_signature")]
+        no_verify_signature: bool,
 
         /// Path to a 32-byte signing key file (or set `BLOOD_SIGNING_KEY`, or defaults to `.blood/signing.key`).
         #[arg(long, value_name = "PATH", requires = "proof_input")]
@@ -697,18 +701,26 @@ pub enum Command {
     },
 
     /// Garbage-collect unreachable blobs in `.blood/objects/`.
-    #[command(after_help = "Examples:\n  blood gc --dry-run\n  blood gc")]
+    #[command(
+        after_help = "Examples:\n  blood gc --dry-run\n  blood gc\n  blood gc --prune-corrupt"
+    )]
     Gc {
         /// Report unreachable blobs without deleting them.
         #[arg(long)]
         dry_run: bool,
+
+        /// Immediately delete unreferenced corrupt orphan blobs (bypassing the mtime grace window).
+        #[arg(long)]
+        prune_corrupt: bool,
     },
 
     /// Run integrity diagnostics on SQLite, CAS blobs, config, MCP, and Linux isolation tiers.
-    #[command(after_help = "Examples:\n  blood doctor\n  blood doctor --fix")]
+    #[command(
+        after_help = "Examples:\n  blood doctor\n  blood doctor --fix\n  blood doctor --repair"
+    )]
     Doctor {
-        /// Automatically remediate safe workspace issues (init `.blood/`, `.gitignore`, WAL checkpoint, stale temp cleanup).
-        #[arg(long)]
+        /// Automatically remediate safe workspace issues (init `.blood/`, `.gitignore`, WAL checkpoint, stale temp cleanup, corrupt orphan quarantine).
+        #[arg(long, alias = "repair")]
         fix: bool,
     },
 

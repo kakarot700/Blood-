@@ -79,6 +79,8 @@ pub struct ProofVerifyOutput {
     pub report_passed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Executes `blood verify`, recording a `StepKind::VerifyResult` in `BloodStore`.
@@ -269,10 +271,16 @@ pub fn execute_verify_git(
 }
 
 /// Executes `blood verify --proof <PATH>`, checking `blood.proof.v1` schema, BLAKE3 attestation
-/// digest, and (when `verify_signature` is true) keyed BLAKE3-256 MAC signature.
+/// digest, signature field format, and keyed BLAKE3-256 MAC signature.
+///
+/// By default (unless `no_verify_signature` is `true`), when a proof bundle carries a signature
+/// and a local signing key is available, the signature is verified cryptographically and failures
+/// are rejected. When no local signing key is available, a prominent warning is emitted unless
+/// `verify_signature` is `true` (which fails closed).
 pub fn execute_verify_proof(
     proof_path: &Path,
     verify_signature: bool,
+    no_verify_signature: bool,
     signing_key: Option<&Path>,
     project_root: Option<&Path>,
 ) -> Result<ProofVerifyOutput> {
@@ -290,6 +298,7 @@ pub fn execute_verify_proof(
                 attestation_hash: None,
                 report_passed: None,
                 reason: Some(format!("failed to read proof file: {err}")),
+                warning: None,
             });
         }
     };
@@ -307,6 +316,7 @@ pub fn execute_verify_proof(
                 attestation_hash: None,
                 report_passed: None,
                 reason: Some(format!("invalid blood.proof.v1 schema: {err}")),
+                warning: None,
             });
         }
     };
@@ -326,6 +336,7 @@ pub fn execute_verify_proof(
             reason: Some(format!(
                 "unsupported schema_version (expected '{PROOF_SCHEMA_VERSION}')"
             )),
+            warning: None,
         });
     }
 
@@ -344,6 +355,24 @@ pub fn execute_verify_proof(
                 "BLAKE3 attestation_hash mismatch (proof bundle was tampered or corrupted)"
                     .to_owned(),
             ),
+            warning: None,
+        });
+    }
+
+    // Always validate signature/signature_algorithm schema & format whenever either field is present,
+    // regardless of whether a signing key is available or `--no-verify-signature` was passed.
+    if let Err(schema_err) = bundle.validate_signature_schema() {
+        return Ok(ProofVerifyOutput {
+            proof_path: path_str,
+            valid: false,
+            attestation_mode: AttestationMode::Unkeyed,
+            signature_present: sig_present,
+            signature_verified: Some(false),
+            schema_version: Some(bundle.schema_version),
+            attestation_hash: Some(bundle.attestation_hash),
+            report_passed: Some(bundle.verify_report.passed),
+            reason: Some(schema_err),
+            warning: None,
         });
     }
 
@@ -362,6 +391,7 @@ pub fn execute_verify_proof(
                     "proof bundle is unkeyed (missing signature); keyed signature required by --verify-signature"
                         .to_owned(),
                 ),
+                warning: None,
             });
         }
 
@@ -381,6 +411,7 @@ pub fn execute_verify_proof(
                         "no signing key found (pass --signing-key <PATH>, set BLOOD_SIGNING_KEY, or provide .blood/signing.key)"
                             .to_owned(),
                     ),
+                    warning: None,
                 });
             }
             Err(err) => {
@@ -394,6 +425,7 @@ pub fn execute_verify_proof(
                     attestation_hash: Some(bundle.attestation_hash),
                     report_passed: Some(bundle.verify_report.passed),
                     reason: Some(format!("failed to load signing key: {err}")),
+                    warning: None,
                 });
             }
         };
@@ -420,19 +452,106 @@ pub fn execute_verify_proof(
                         .to_owned(),
                 )
             },
+            warning: None,
         });
+    }
+
+    if no_verify_signature {
+        return Ok(ProofVerifyOutput {
+            proof_path: path_str,
+            valid: true,
+            attestation_mode: AttestationMode::Unkeyed,
+            signature_present: sig_present,
+            signature_verified: None,
+            schema_version: Some(bundle.schema_version),
+            attestation_hash: Some(bundle.attestation_hash),
+            report_passed: Some(bundle.verify_report.passed),
+            reason: None,
+            warning: Some(
+                "WARNING: Signature verification skipped via --no-verify-signature; only unkeyed BLAKE3 attestation was checked."
+                    .to_owned(),
+            ),
+        });
+    }
+
+    // Default behavior: when a signature is present and a local signing key is available,
+    // verify the signature cryptographically by default.
+    if sig_present {
+        match resolve_signing_key(signing_key, project_root, false) {
+            Ok(Some(key)) => {
+                let sig_ok = bundle.verify_signature(&key)?;
+                return Ok(ProofVerifyOutput {
+                    proof_path: path_str,
+                    valid: sig_ok,
+                    attestation_mode: if sig_ok {
+                        AttestationMode::KeyedVerified
+                    } else {
+                        AttestationMode::Unkeyed
+                    },
+                    signature_present: true,
+                    signature_verified: Some(sig_ok),
+                    schema_version: Some(bundle.schema_version),
+                    attestation_hash: Some(bundle.attestation_hash),
+                    report_passed: Some(bundle.verify_report.passed),
+                    reason: if sig_ok {
+                        None
+                    } else {
+                        Some(
+                            "keyed BLAKE3-256 signature verification failed (wrong key or tampered bundle)"
+                                .to_owned(),
+                        )
+                    },
+                    warning: None,
+                });
+            }
+            Ok(None) => {
+                return Ok(ProofVerifyOutput {
+                    proof_path: path_str,
+                    valid: true,
+                    attestation_mode: AttestationMode::Unkeyed,
+                    signature_present: true,
+                    signature_verified: None,
+                    schema_version: Some(bundle.schema_version),
+                    attestation_hash: Some(bundle.attestation_hash),
+                    report_passed: Some(bundle.verify_report.passed),
+                    reason: None,
+                    warning: Some(
+                        "WARNING: Proof bundle contains a signature, but no local signing key was found; signature was NOT cryptographically verified (pass --signing-key <PATH>, set BLOOD_SIGNING_KEY, or use --verify-signature to fail closed)."
+                            .to_owned(),
+                    ),
+                });
+            }
+            Err(err) => {
+                return Ok(ProofVerifyOutput {
+                    proof_path: path_str,
+                    valid: false,
+                    attestation_mode: AttestationMode::Unkeyed,
+                    signature_present: true,
+                    signature_verified: Some(false),
+                    schema_version: Some(bundle.schema_version),
+                    attestation_hash: Some(bundle.attestation_hash),
+                    report_passed: Some(bundle.verify_report.passed),
+                    reason: Some(format!("failed to load signing key: {err}")),
+                    warning: None,
+                });
+            }
+        }
     }
 
     Ok(ProofVerifyOutput {
         proof_path: path_str,
         valid: true,
         attestation_mode: AttestationMode::Unkeyed,
-        signature_present: sig_present,
+        signature_present: false,
         signature_verified: None,
         schema_version: Some(bundle.schema_version),
         attestation_hash: Some(bundle.attestation_hash),
         report_passed: Some(bundle.verify_report.passed),
         reason: None,
+        warning: Some(
+            "WARNING: Proof bundle is unsigned (unkeyed BLAKE3 attestation only; pass --verify-signature to require a keyed signature)."
+                .to_owned(),
+        ),
     })
 }
 

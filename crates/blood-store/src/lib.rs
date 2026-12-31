@@ -16,6 +16,6 @@ pub mod workspace;
 pub use cas::{BlobFrame, CasStore, CasVerifyReport};
 pub use snapshot::{DirtyTracker, SnapshotResult, compute_tree_changes, scan_workspace};
 pub use workspace::{
-    ArtifactRecord, BloodStore, DoctorCheck, DoctorReport, GcReport, RewindMode, RewindResult,
-    StepDetails, WalCheckpointReport, WorkspaceStatus,
+    ArtifactRecord, BloodStore, DEFAULT_GC_GRACE_SECS, DoctorCheck, DoctorReport, GcReport,
+    RewindMode, RewindResult, StepDetails, WalCheckpointReport, WorkspaceStatus,
 };

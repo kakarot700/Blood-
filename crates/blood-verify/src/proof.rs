@@ -216,6 +216,48 @@ impl ProofBundle {
         self.signature.is_some()
     }
 
+    /// Validates the schema and format of `signature` and `signature_algorithm` whenever either
+    /// field is present (even when cryptographic key verification is not performed).
+    ///
+    /// Rejects:
+    /// - mismatched pairs (one field present without the other),
+    /// - unknown `signature_algorithm` values,
+    /// - empty or non-64-char-hex `signature` values.
+    pub fn validate_signature_schema(&self) -> std::result::Result<(), String> {
+        match (
+            self.signature.as_deref(),
+            self.signature_algorithm.as_deref(),
+        ) {
+            (None, None) => Ok(()),
+            (Some(_), None) => {
+                Err("proof bundle has 'signature' without 'signature_algorithm'".to_owned())
+            }
+            (None, Some(_)) => {
+                Err("proof bundle has 'signature_algorithm' without 'signature'".to_owned())
+            }
+            (Some(sig), Some(algo)) => {
+                if algo != PROOF_SIGNATURE_ALGORITHM {
+                    return Err(format!(
+                        "unsupported signature_algorithm '{algo}' (expected '{PROOF_SIGNATURE_ALGORITHM}')"
+                    ));
+                }
+                if sig.is_empty() {
+                    return Err("proof bundle 'signature' is empty".to_owned());
+                }
+                if sig.len() != 64
+                    || !sig.bytes().all(|b| b.is_ascii_hexdigit())
+                    || blake3::Hash::from_hex(sig).is_err()
+                {
+                    return Err(
+                        "proof bundle 'signature' must be a valid 64-character hex BLAKE3-256 digest"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Verifies that `self.attestation_hash` matches the recomputed unkeyed BLAKE3 digest.
     pub fn verify_attestation(&self) -> Result<bool> {
         if self.schema_version != PROOF_SCHEMA_VERSION || self.attestation_hash.len() != 64 {

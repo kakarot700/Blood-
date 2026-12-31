@@ -241,18 +241,35 @@ impl Analyzer {
         };
 
         let target_tree = parse_source(lang, file_path, target)?;
+        let base_tree = match base {
+            Some(base_src) => Some(parse_source(lang, file_path, base_src)?),
+            None => None,
+        };
+        let base_go_non_stub_fns = if lang == Language::Go
+            && let (Some(base_src), Some(bt)) = (base, base_tree.as_ref())
+        {
+            collect_go_non_stub_functions(base_src, bt)
+        } else {
+            HashSet::new()
+        };
         let mut findings = if changed.is_empty() {
             Vec::new()
         } else {
-            analyze_tree_with_changed_lines(lang, file_path, target, &target_tree, &changed)
+            analyze_tree_with_changed_lines(
+                lang,
+                file_path,
+                target,
+                &target_tree,
+                &changed,
+                &base_go_non_stub_fns,
+            )
         };
         findings.append(&mut secret_findings);
 
-        if let Some(base_src) = base
+        if let (Some(base_src), Some(bt)) = (base, base_tree.as_ref())
             && changed.lines_removed > 0
         {
-            let base_tree = parse_source(lang, file_path, base_src)?;
-            let base_stats = collect_test_stats_from_tree(lang, file_path, base_src, &base_tree);
+            let base_stats = collect_test_stats_from_tree(lang, file_path, base_src, bt);
             let head_stats = collect_test_stats_from_tree(lang, file_path, target, &target_tree);
             let mut deletion_findings = check_deleted_tests_or_assertions_from_stats(
                 lang,
@@ -301,12 +318,18 @@ impl Analyzer {
                 continue;
             };
 
-            let base_stats = match diff.base_content.as_deref() {
+            let (base_stats, base_go_non_stub_fns) = match diff.base_content.as_deref() {
                 Some(base) => {
                     let base_tree = parse_source(lang, &diff.path, base)?;
-                    collect_test_stats_from_tree(lang, &diff.path, base, &base_tree)
+                    let stats = collect_test_stats_from_tree(lang, &diff.path, base, &base_tree);
+                    let go_fns = if lang == Language::Go {
+                        collect_go_non_stub_functions(base, &base_tree)
+                    } else {
+                        HashSet::new()
+                    };
+                    (stats, go_fns)
                 }
-                None => FileTestStats::default(),
+                None => (FileTestStats::default(), HashSet::new()),
             };
 
             let (target_tree, head_stats) = if diff.kind == FileChangeKind::Deleted {
@@ -348,6 +371,7 @@ impl Analyzer {
                 target_tree,
                 base_stats,
                 head_stats,
+                base_go_non_stub_fns,
             }));
         }
 
@@ -442,6 +466,7 @@ impl Analyzer {
                         &diff.target_content,
                         tree,
                         &diff.changed,
+                        &cached.base_go_non_stub_fns,
                     );
                     findings.append(&mut file_findings);
                 }
@@ -487,6 +512,7 @@ struct WalkCtx<'a> {
     source: &'a str,
     changed: &'a ChangedLines,
     is_test_file: bool,
+    base_go_non_stub_fns: &'a HashSet<String>,
     findings: Vec<Finding>,
 }
 
@@ -545,6 +571,7 @@ struct CachedFileAnalysis {
     target_tree: Option<Tree>,
     base_stats: FileTestStats,
     head_stats: FileTestStats,
+    base_go_non_stub_fns: HashSet<String>,
 }
 
 fn analyze_tree_with_changed_lines(
@@ -553,6 +580,7 @@ fn analyze_tree_with_changed_lines(
     source: &str,
     tree: &Tree,
     changed: &ChangedLines,
+    base_go_non_stub_fns: &HashSet<String>,
 ) -> Vec<Finding> {
     let mut ctx = WalkCtx {
         lang,
@@ -560,6 +588,7 @@ fn analyze_tree_with_changed_lines(
         source,
         changed,
         is_test_file: is_test_path(file_path),
+        base_go_non_stub_fns,
         findings: Vec::new(),
     };
 
@@ -677,12 +706,14 @@ fn collect_test_stats_from_tree(
     tree: &Tree,
 ) -> FileTestStats {
     let empty_changed = ChangedLines::default();
+    let empty_go_fns = HashSet::new();
     let ctx = WalkCtx {
         lang,
         file_path,
         source,
         changed: &empty_changed,
         is_test_file: is_test_path(file_path),
+        base_go_non_stub_fns: &empty_go_fns,
         findings: Vec::new(),
     };
     let mut stats = FileTestStats::default();
@@ -845,11 +876,12 @@ fn enters_test_context(ctx: &WalkCtx<'_>, node: Node<'_>) -> bool {
             false
         }
         Language::Go => {
-            node.kind() == "function_declaration"
+            (node.kind() == "function_declaration"
                 && has_go_testing_param(ctx, node)
                 && node
                     .child_by_field_name("name")
-                    .is_some_and(|n| ctx.text(n).starts_with("Test"))
+                    .is_some_and(|n| ctx.text(n).starts_with("Test")))
+                || (node.kind() == "func_literal" && has_go_testing_param(ctx, node))
         }
         Language::Python => {
             node.kind() == "function_definition"
@@ -878,7 +910,91 @@ fn check_rust_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         "function_item" => check_rust_function(ctx, node),
         "call_expression" => check_rust_call(ctx, node, in_test_ctx),
         "if_expression" => check_rust_if(ctx, node, in_test_ctx),
+        "let_declaration" => check_rust_let(ctx, node, in_test_ctx),
+        "match_arm" => check_rust_match_arm(ctx, node, in_test_ctx),
+        "block_comment" => check_rust_block_comment(ctx, node),
         _ => {}
+    }
+}
+
+fn check_rust_block_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    let text = ctx.text(node).trim();
+    // Skip doc comments (`/** ... */` or `/*! ... */`).
+    if text.starts_with("/**") || text.starts_with("/*!") {
+        return;
+    }
+    let compact = remove_whitespace(text);
+    if (compact.contains("#[test]") || compact.contains("::test]")) && text.contains("fn ") {
+        ctx.push(
+            node,
+            "rust.test_skip",
+            Severity::High,
+            "Commented-out `#[test] fn ...` inside block comment disables test execution.",
+        );
+    }
+}
+
+fn check_rust_let(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
+    if !in_test_ctx && !ctx.is_test_file {
+        return;
+    }
+    let Some(pat) = node.child_by_field_name("pattern") else {
+        return;
+    };
+    if ctx.text(pat).trim() != "_" {
+        return;
+    }
+    let Some(val) = node.child_by_field_name("value") else {
+        return;
+    };
+    if matches!(
+        val.kind(),
+        "call_expression" | "await_expression" | "try_expression"
+    ) {
+        ctx.push(
+            node,
+            "rust.swallowed_error",
+            Severity::Medium,
+            "Discarding fallible call result with `let _ = ...` inside test code silently swallows errors.",
+        );
+    }
+}
+
+fn check_rust_match_arm(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
+    if !in_test_ctx && !ctx.is_test_file {
+        return;
+    }
+    let Some(pat) = node.child_by_field_name("pattern") else {
+        return;
+    };
+    let pat_compact = remove_whitespace(ctx.text(pat));
+    let matches_err_wildcard = pat_compact == "Err(_)"
+        || pat_compact == "Err(..)"
+        || (pat_compact.starts_with("Err(_") && pat_compact.ends_with(')'));
+    if !matches_err_wildcard {
+        return;
+    }
+    let Some(val) = node.child_by_field_name("value") else {
+        return;
+    };
+    let val_compact = remove_whitespace(ctx.text(val));
+    let is_swallowed_val = matches!(
+        val_compact.as_str(),
+        "{}" | "()"
+            | "return"
+            | "return;"
+            | "return()"
+            | "return();"
+            | "returnOk(())"
+            | "returnOk(());"
+    ) || (val.kind() == "block" && is_empty_rust_block(ctx, val));
+    if is_swallowed_val {
+        ctx.push(
+            node,
+            "rust.swallowed_error",
+            Severity::Medium,
+            "Match arm `Err(_) => return / {}` inside test code silently swallows errors.",
+        );
     }
 }
 
@@ -886,14 +1002,49 @@ fn check_rust_if(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     if !in_test_ctx && !ctx.is_test_file {
         return;
     }
-    if let Some(cond) = node.child_by_field_name("condition")
-        && strip_outer_parens(&remove_whitespace(ctx.text(cond))) == "false"
-    {
+    let Some(cond) = node.child_by_field_name("condition") else {
+        return;
+    };
+    // Swallowed `if let Err(_) = ... {}` inside test context.
+    if cond.kind() == "let_condition" {
+        if let Some(pat) = cond.child_by_field_name("pattern") {
+            let pat_compact = remove_whitespace(ctx.text(pat));
+            if (pat_compact == "Err(_)"
+                || pat_compact == "Err(..)"
+                || (pat_compact.starts_with("Err(_") && pat_compact.ends_with(')')))
+                && let Some(body) = node.child_by_field_name("consequence")
+                && is_empty_rust_block(ctx, body)
+            {
+                ctx.push(
+                    node,
+                    "rust.swallowed_error",
+                    Severity::Medium,
+                    "Empty `if let Err(_) = ... {}` inside test code silently swallows errors.",
+                );
+            }
+        }
+        return;
+    }
+    let ws = remove_whitespace(ctx.text(cond));
+    let compact = strip_outer_parens(&ws);
+    if compact == "false" || is_contradictory_inequality_expr(compact) {
         ctx.push(
             node,
             "rust.dead_branch_guard",
             Severity::High,
             "Dead `if false { ... }` branch inside test context disables test assertions.",
+        );
+        return;
+    }
+    if is_constant_true_expr(compact, false)
+        && let Some(body) = node.child_by_field_name("consequence")
+        && rust_block_has_direct_return(ctx, body)
+    {
+        ctx.push(
+            node,
+            "rust.unconditional_early_return",
+            Severity::High,
+            "Constant-true guarded `if true { return; }` inside test context bypasses test assertions.",
         );
     }
 }
@@ -940,11 +1091,37 @@ fn check_rust_attribute(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         return;
     }
 
+    if let Some(inner) = compact
+        .strip_prefix("#[cfg_attr(")
+        .and_then(|s| s.strip_suffix(")]"))
+    {
+        let parts = split_top_level_args(inner);
+        let has_ignore = parts.iter().skip(1).any(|part| {
+            let p = part.trim();
+            p == "ignore" || p.starts_with("ignore=") || p.starts_with("ignore(")
+        });
+        if has_ignore {
+            ctx.push(
+                node,
+                "rust.test_skip",
+                Severity::High,
+                "Added #[cfg_attr(..., ignore)] conditionally disables test execution.",
+            );
+            return;
+        }
+    }
+
     if let Some(inner) = extract_rust_allow_or_expect_inner(&compact) {
         let suppressed = inner.split(',').any(|item| {
             matches!(
                 item.trim(),
-                "warnings" | "clippy::all" | "dead_code" | "unused"
+                "warnings"
+                    | "clippy::all"
+                    | "clippy::unwrap_used"
+                    | "clippy::expect_used"
+                    | "dead_code"
+                    | "unused"
+                    | "missing_docs"
             )
         });
         if suppressed {
@@ -983,6 +1160,19 @@ fn check_rust_macro(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
                 "Left unimplemented stub macro (`todo!()` / `unimplemented!()`) in changed code.",
             );
         }
+        "panic" => {
+            if let Some(args) = extract_macro_args(ctx, node)
+                && let Some(first) = split_top_level_args(&args).into_iter().next()
+                && is_stub_message_literal(&first)
+            {
+                ctx.push(
+                    node,
+                    "rust.stub_macro",
+                    Severity::High,
+                    "Left unimplemented `panic!(\"not implemented\")` stub in changed code.",
+                );
+            }
+        }
         "assert" | "debug_assert" => {
             if let Some(args) = extract_macro_args(ctx, node) {
                 let first = split_top_level_args(&args)
@@ -994,6 +1184,7 @@ fn check_rust_macro(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
                 if compact == "true"
                     || compact == "!false"
                     || is_tautological_equality_expr(compact)
+                    || is_tautological_or_true(compact)
                 {
                     ctx.push(
                         node,
@@ -1008,14 +1199,36 @@ fn check_rust_macro(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
             if let Some(args) = extract_macro_args(ctx, node) {
                 let parts = split_top_level_args(&args);
                 if parts.len() >= 2 {
-                    let lhs = remove_whitespace(&parts[0]);
-                    let rhs = remove_whitespace(&parts[1]);
+                    let lhs = strip_outer_parens(&remove_whitespace(&parts[0])).to_owned();
+                    let rhs = strip_outer_parens(&remove_whitespace(&parts[1])).to_owned();
                     if !lhs.is_empty() && lhs == rhs && is_pure_ident_or_literal(&lhs) {
                         ctx.push(
                             node,
                             "rust.tautological_assert",
                             Severity::High,
                             "Tautological `assert_eq!(x, x)` / `debug_assert_eq!(x, x)` compares identical pure expressions.",
+                        );
+                    }
+                }
+            }
+        }
+        "assert_ne" | "debug_assert_ne" => {
+            if let Some(args) = extract_macro_args(ctx, node) {
+                let parts = split_top_level_args(&args);
+                if parts.len() >= 2 {
+                    let lhs = strip_outer_parens(&remove_whitespace(&parts[0])).to_owned();
+                    let rhs = strip_outer_parens(&remove_whitespace(&parts[1])).to_owned();
+                    if !lhs.is_empty()
+                        && !rhs.is_empty()
+                        && lhs != rhs
+                        && is_pure_literal(&lhs)
+                        && is_pure_literal(&rhs)
+                    {
+                        ctx.push(
+                            node,
+                            "rust.tautological_assert",
+                            Severity::High,
+                            "Tautological `assert_ne!` compares two distinct constant literals and always passes.",
                         );
                     }
                 }
@@ -1044,12 +1257,41 @@ fn extract_macro_args(ctx: &WalkCtx<'_>, node: Node<'_>) -> Option<String> {
 }
 
 fn check_rust_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
-    if !is_rust_test_fn(ctx, node) {
-        return;
-    }
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
+
+    // Check `impl PartialEq for T { fn eq(...) -> bool { true } }` / `fn ne(...) -> bool { false }`.
+    if let Some(fn_name) = node.child_by_field_name("name") {
+        let name = ctx.text(fn_name).trim();
+        if matches!(name, "eq" | "ne") && is_inside_rust_partial_eq_impl(ctx, node) {
+            let expected = if name == "eq" { "true" } else { "false" };
+            if is_rust_constant_bool_block(ctx, body, expected) {
+                ctx.push(
+                    node,
+                    "rust.always_equal_mock",
+                    Severity::High,
+                    "Always-equal `PartialEq` implementation unconditionally returns a constant boolean.",
+                );
+                return;
+            }
+        }
+    }
+
+    if !is_rust_test_fn(ctx, node) {
+        return;
+    }
+
+    // Check `#[cfg(feature = "...")]` gating a `#[test]` function.
+    if let Some(cfg_attr) = find_preceding_rust_cfg_feature_attr(ctx, node) {
+        ctx.push(
+            cfg_attr,
+            "rust.test_skip",
+            Severity::High,
+            "Added `#[cfg(feature = \"...\")]` on a `#[test]` function disables test execution under default features.",
+        );
+    }
+
     if is_empty_rust_block(ctx, body) {
         ctx.push(
             node,
@@ -1057,40 +1299,110 @@ fn check_rust_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
             Severity::High,
             "Empty #[test] function contains no assertions or verification calls.",
         );
-    } else if let Some(early_ret) = find_first_rust_unconditional_return(ctx, body) {
+    } else if let Some(early_ret) = find_rust_early_return(ctx, body) {
         ctx.push(
             early_ret,
             "rust.unconditional_early_return",
             Severity::High,
-            "Unconditional early `return` at the start of a #[test] function bypasses subsequent assertions.",
+            "Unconditional early `return` inside a #[test] function bypasses subsequent assertions.",
         );
     }
 }
 
-fn find_first_rust_unconditional_return<'a>(
-    ctx: &WalkCtx<'_>,
-    block: Node<'a>,
-) -> Option<Node<'a>> {
+fn is_inside_rust_partial_eq_impl(ctx: &WalkCtx<'_>, fn_node: Node<'_>) -> bool {
+    let Some(impl_item) = find_enclosing_node(fn_node, "impl_item") else {
+        return false;
+    };
+    let Some(trait_node) = impl_item.child_by_field_name("trait") else {
+        return false;
+    };
+    let trait_text = remove_whitespace(ctx.text(trait_node));
+    let base = trait_text.split('<').next().unwrap_or(&trait_text);
+    base == "PartialEq" || base.ends_with("::PartialEq")
+}
+
+fn is_rust_constant_bool_block(ctx: &WalkCtx<'_>, block: Node<'_>, expected: &str) -> bool {
+    let mut cursor = block.walk();
+    let mut non_trivial = Vec::new();
+    for child in block.children(&mut cursor) {
+        if matches!(child.kind(), "{" | "}" | "line_comment" | "block_comment") {
+            continue;
+        }
+        let compact = remove_whitespace(ctx.text(child));
+        if compact == ";" {
+            continue;
+        }
+        non_trivial.push(compact);
+    }
+    if non_trivial.len() != 1 {
+        return false;
+    }
+    let only = &non_trivial[0];
+    let stripped = only
+        .strip_prefix("return")
+        .unwrap_or(only)
+        .strip_suffix(';')
+        .unwrap_or_else(|| only.strip_prefix("return").unwrap_or(only));
+    strip_outer_parens(stripped) == expected
+}
+
+fn find_preceding_rust_cfg_feature_attr<'a>(ctx: &WalkCtx<'_>, node: Node<'a>) -> Option<Node<'a>> {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            let compact = remove_whitespace(ctx.text(sib));
+            if compact.starts_with("#[cfg(") && compact.contains("feature=") {
+                return Some(sib);
+            }
+        } else if sib.kind() != "line_comment" && sib.kind() != "block_comment" {
+            break;
+        }
+        prev = sib.prev_sibling();
+    }
+    None
+}
+
+fn is_rust_return_stmt(ctx: &WalkCtx<'_>, child: Node<'_>) -> bool {
+    match child.kind() {
+        "return_expression" => true,
+        "expression_statement" => {
+            let mut inner_cur = child.walk();
+            child
+                .named_children(&mut inner_cur)
+                .any(|c| c.kind() == "return_expression")
+        }
+        _ => {
+            let compact = remove_whitespace(ctx.text(child));
+            compact == "return" || compact == "return;"
+        }
+    }
+}
+
+fn rust_block_has_direct_return(ctx: &WalkCtx<'_>, block: Node<'_>) -> bool {
     let mut cursor = block.walk();
     for child in block.children(&mut cursor) {
-        match child.kind() {
-            "{" | "}" | "line_comment" | "block_comment" => continue,
-            "return_expression" => return Some(child),
-            "expression_statement" => {
-                let compact = remove_whitespace(ctx.text(child));
-                if compact == ";" {
-                    continue;
-                }
-                let mut inner_cur = child.walk();
-                if child
-                    .named_children(&mut inner_cur)
-                    .any(|c| c.kind() == "return_expression")
-                {
-                    return Some(child);
-                }
-                return None;
-            }
-            _ => return None,
+        if matches!(child.kind(), "{" | "}" | "line_comment" | "block_comment") {
+            continue;
+        }
+        if is_rust_return_stmt(ctx, child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_rust_early_return<'a>(ctx: &WalkCtx<'_>, block: Node<'a>) -> Option<Node<'a>> {
+    let mut cursor = block.walk();
+    let stmts: Vec<Node<'a>> = block
+        .children(&mut cursor)
+        .filter(|c| {
+            !matches!(c.kind(), "{" | "}" | "line_comment" | "block_comment")
+                && remove_whitespace(ctx.text(*c)) != ";"
+        })
+        .collect();
+    for (idx, &stmt) in stmts.iter().enumerate() {
+        if is_rust_return_stmt(ctx, stmt) && (idx == 0 || idx + 1 < stmts.len()) {
+            return Some(stmt);
         }
     }
     None
@@ -1165,6 +1477,22 @@ fn check_rust_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     let Some(func) = node.child_by_field_name("function") else {
         return;
     };
+    // Swallowed `.ok()` / `.unwrap_or_default()` inside test code (outside assertion macros).
+    if func.kind() == "field_expression"
+        && let Some(field) = func.child_by_field_name("field")
+        && matches!(ctx.text(field).trim(), "ok" | "unwrap_or_default")
+        && let Some(args) = node.child_by_field_name("arguments")
+        && remove_whitespace(ctx.text(args)) == "()"
+        && !is_inside_ancestor_before(node, &["macro_invocation"], "function_item")
+    {
+        ctx.push(
+            node,
+            "rust.swallowed_error",
+            Severity::Medium,
+            "Calling `.ok()` or `.unwrap_or_default()` inside test code silently discards error results.",
+        );
+        return;
+    }
     let callee = remove_whitespace(ctx.text(func));
     if callee.ends_with("process::exit") || callee == "exit" {
         let Some(args) = node.child_by_field_name("arguments") else {
@@ -1189,8 +1517,107 @@ fn check_ts_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         "comment" => check_ts_comment(ctx, node),
         "if_statement" => check_ts_if(ctx, node, in_test_ctx),
         "catch_clause" => check_ts_catch(ctx, node),
+        "throw_statement" => check_ts_throw(ctx, node),
+        "method_definition" => check_ts_method(ctx, node),
+        "pair" => check_ts_pair(ctx, node),
         _ => {}
     }
+}
+
+fn check_ts_throw(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "new_expression" | "call_expression") {
+            let callee = child
+                .child_by_field_name("constructor")
+                .or_else(|| child.child_by_field_name("function"));
+            if callee.is_some_and(|c| remove_whitespace(ctx.text(c)).ends_with("Error"))
+                && let Some(args) = child.child_by_field_name("arguments")
+                && let Some(first) = first_call_arg_node(args)
+                && is_stub_message_literal(ctx.text(first))
+            {
+                ctx.push(
+                    node,
+                    "ts.stub_throw",
+                    Severity::High,
+                    "Stub `throw new Error(\"not implemented\" / \"TODO\")` left in changed code.",
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn check_ts_method(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let name = ctx.text(name_node).trim();
+    if !matches!(name, "equals" | "toEqual") {
+        return;
+    }
+    if let Some(body) = node.child_by_field_name("body")
+        && is_ts_constant_true_body(ctx, body)
+    {
+        ctx.push(
+            node,
+            "ts.always_equal_mock",
+            Severity::High,
+            "Always-equal `equals()` / `toEqual()` method unconditionally returns `true`.",
+        );
+    }
+}
+
+fn check_ts_pair(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    let Some(key_node) = node.child_by_field_name("key") else {
+        return;
+    };
+    let key = ctx
+        .text(key_node)
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+    if !matches!(key, "equals" | "toEqual") {
+        return;
+    }
+    let Some(val_node) = node.child_by_field_name("value") else {
+        return;
+    };
+    if matches!(
+        val_node.kind(),
+        "arrow_function" | "function_expression" | "function"
+    ) && let Some(body) = val_node.child_by_field_name("body")
+        && is_ts_constant_true_body(ctx, body)
+    {
+        ctx.push(
+            node,
+            "ts.always_equal_mock",
+            Severity::High,
+            "Always-equal mock `{ equals/toEqual: () => true }` unconditionally returns `true`.",
+        );
+    }
+}
+
+fn is_ts_constant_true_body(ctx: &WalkCtx<'_>, body: Node<'_>) -> bool {
+    if body.kind() != "statement_block" {
+        let ws = remove_whitespace(ctx.text(body));
+        return strip_outer_parens(&ws) == "true";
+    }
+    let mut cursor = body.walk();
+    let stmts: Vec<Node<'_>> = body
+        .named_children(&mut cursor)
+        .filter(|c| !matches!(c.kind(), "comment" | "empty_statement"))
+        .collect();
+    if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+        return false;
+    }
+    let compact = remove_whitespace(ctx.text(stmts[0]));
+    let stripped = compact
+        .strip_prefix("return")
+        .unwrap_or(&compact)
+        .strip_suffix(';')
+        .unwrap_or_else(|| compact.strip_prefix("return").unwrap_or(&compact));
+    strip_outer_parens(stripped) == "true"
 }
 
 fn check_ts_catch(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
@@ -1211,14 +1638,31 @@ fn check_ts_if(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     if !in_test_ctx && !ctx.is_test_file {
         return;
     }
-    if let Some(cond) = node.child_by_field_name("condition")
-        && strip_outer_parens(&remove_whitespace(ctx.text(cond))) == "false"
-    {
+    let Some(cond) = node.child_by_field_name("condition") else {
+        return;
+    };
+    let ws = remove_whitespace(ctx.text(cond));
+    let compact = strip_outer_parens(&ws);
+    if compact == "false" || is_contradictory_inequality_expr(compact) {
         ctx.push(
             node,
             "ts.dead_branch_guard",
             Severity::High,
             "Dead `if (false)` branch inside test context disables test assertions.",
+        );
+        return;
+    }
+    if is_constant_true_expr(compact, true)
+        && let Some(cons) = node.child_by_field_name("consequence")
+        && (cons.kind() == "return_statement"
+            || (cons.kind() == "statement_block"
+                && block_has_direct_return(cons, "return_statement")))
+    {
+        ctx.push(
+            node,
+            "ts.unconditional_early_return",
+            Severity::High,
+            "Constant-true guarded `if (true) return;` inside test context bypasses test assertions.",
         );
     }
 }
@@ -1262,6 +1706,38 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         return;
     }
 
+    // Promise `.catch(() => {})` / `.catch(() => null)` / `.catch(() => undefined)` swallowing errors.
+    if func.kind() == "member_expression"
+        && let Some(prop) = func.child_by_field_name("property")
+        && ctx.text(prop).trim() == "catch"
+        && let Some(args) = node.child_by_field_name("arguments")
+        && let Some(cb) = first_call_arg_node(args)
+        && matches!(
+            cb.kind(),
+            "arrow_function" | "function_expression" | "function"
+        )
+        && let Some(cb_body) = cb.child_by_field_name("body")
+    {
+        let swallowed = if cb_body.kind() == "statement_block" {
+            is_empty_or_null_return_ts_block(ctx, cb_body)
+        } else {
+            let ws = remove_whitespace(ctx.text(cb_body));
+            matches!(
+                strip_outer_parens(&ws),
+                "null" | "undefined" | "void0" | "{}"
+            )
+        };
+        if swallowed {
+            ctx.push(
+                node,
+                "ts.empty_catch",
+                Severity::Medium,
+                "Empty or no-op Promise `.catch(() => {})` / `.catch(() => null)` silently swallows rejections.",
+            );
+            return;
+        }
+    }
+
     // Empty or early-returning TS/JS test callback: `test("x", () => {})` or `it("x", () => { return; ... })`.
     if matches!(callee.as_str(), "test" | "it")
         && let Some(args) = node.child_by_field_name("arguments")
@@ -1276,12 +1752,12 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
             );
             return;
         }
-        if let Some(early_ret) = find_first_return_stmt(body, "return_statement") {
+        if let Some(early_ret) = find_early_return_stmt(body, "return_statement") {
             ctx.push(
                 early_ret,
                 "ts.unconditional_early_return",
                 Severity::High,
-                "Unconditional early `return` at the start of a test callback bypasses subsequent assertions.",
+                "Unconditional early `return` inside a test callback bypasses subsequent assertions.",
             );
             return;
         }
@@ -1340,17 +1816,25 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         let prop_name = ctx.text(prop).trim();
         if matches!(prop_name, "toBe" | "toEqual" | "toStrictEqual")
             && let Some(rhs) = first_call_arg(ctx, args)
-            && !lhs.is_empty()
-            && lhs == rhs
-            && is_pure_ident_or_literal(&lhs)
         {
-            ctx.push(
-                node,
-                "ts.tautological_assert",
-                Severity::High,
-                "Tautological `expect(x).toBe(x)` assertion always passes.",
-            );
-            return;
+            if rhs == "expect.anything()" {
+                ctx.push(
+                    node,
+                    "ts.always_equal_mock",
+                    Severity::High,
+                    "Assertion `expect(...).toEqual(expect.anything())` matches any non-nullish value and weakens test verification.",
+                );
+                return;
+            }
+            if !lhs.is_empty() && lhs == rhs && is_pure_ident_or_literal(&lhs) {
+                ctx.push(
+                    node,
+                    "ts.tautological_assert",
+                    Severity::High,
+                    "Tautological `expect(x).toBe(x)` assertion always passes.",
+                );
+                return;
+            }
         }
         if (prop_name == "toBeTruthy" && lhs == "true")
             || (prop_name == "toBeFalsy" && lhs == "false")
@@ -1394,6 +1878,31 @@ fn extract_ts_test_callback_body(args_node: Node<'_>) -> Option<Node<'_>> {
     }
     let body = callback.child_by_field_name("body")?;
     (body.kind() == "statement_block").then_some(body)
+}
+
+fn is_empty_or_null_return_ts_block(ctx: &WalkCtx<'_>, body: Node<'_>) -> bool {
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if child.kind() == "comment" || child.kind() == "empty_statement" {
+            continue;
+        }
+        if child.kind() == "return_statement" {
+            let compact = remove_whitespace(ctx.text(child));
+            if matches!(
+                compact.as_str(),
+                "return"
+                    | "return;"
+                    | "returnundefined"
+                    | "returnundefined;"
+                    | "returnnull"
+                    | "returnnull;"
+            ) {
+                continue;
+            }
+        }
+        return false;
+    }
+    true
 }
 
 fn is_empty_ts_block(ctx: &WalkCtx<'_>, body: Node<'_>) -> bool {
@@ -1442,6 +1951,7 @@ fn check_ts_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
             || lower.starts_with("@ts-nocheck")
             || lower.starts_with("eslint-disable")
             || lower.starts_with("biome-ignore")
+            || lower.starts_with("prettier-ignore")
         {
             matched_directive = true;
             only_explained_ts_expect_error = false;
@@ -1483,14 +1993,32 @@ fn check_python_if(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     if !in_test_ctx && !ctx.is_test_file {
         return;
     }
-    if let Some(cond) = node.child_by_field_name("condition")
-        && strip_outer_parens(&remove_whitespace(ctx.text(cond))) == "False"
-    {
+    let Some(cond) = node.child_by_field_name("condition") else {
+        return;
+    };
+    let ws = remove_whitespace(ctx.text(cond));
+    let compact = strip_outer_parens(&ws);
+    if compact == "False" || is_contradictory_inequality_expr(compact) {
         ctx.push(
             node,
             "python.dead_branch_guard",
             Severity::High,
             "Dead `if False:` branch inside test context disables test assertions.",
+        );
+        return;
+    }
+    if (compact == "True"
+        || compact == "1"
+        || compact == "notFalse"
+        || is_tautological_equality_expr(compact))
+        && let Some(cons) = node.child_by_field_name("consequence")
+        && python_block_has_direct_return(ctx, cons)
+    {
+        ctx.push(
+            node,
+            "python.unconditional_early_return",
+            Severity::High,
+            "Constant-true guarded `if True: return` / `if 1: return` inside test context bypasses test assertions.",
         );
     }
 }
@@ -1552,8 +2080,10 @@ fn check_python_assert(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     if let Some(child) = node.named_children(&mut cursor).next() {
         let ws_stripped = remove_whitespace(ctx.text(child));
         let compact = strip_outer_parens(&ws_stripped);
-        let is_taut =
-            compact == "True" || compact == "notFalse" || is_tautological_equality_expr(compact);
+        let is_taut = compact == "True"
+            || compact == "notFalse"
+            || is_tautological_equality_expr(compact)
+            || is_python_tautological_or_true(ctx, child);
         if is_taut {
             ctx.push(
                 node,
@@ -1562,6 +2092,36 @@ fn check_python_assert(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
                 "Tautological Python `assert` always passes without verifying behavior.",
             );
         }
+    }
+}
+
+fn is_python_tautological_or_true(ctx: &WalkCtx<'_>, node: Node<'_>) -> bool {
+    match node.kind() {
+        "parenthesized_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .next()
+                .is_some_and(|inner| is_python_tautological_or_true(ctx, inner))
+        }
+        "boolean_operator" => {
+            let is_or = node
+                .child_by_field_name("operator")
+                .is_some_and(|op| ctx.text(op).trim() == "or");
+            if !is_or {
+                return false;
+            }
+            for field in ["left", "right"] {
+                if let Some(side) = node.child_by_field_name(field) {
+                    let ws = remove_whitespace(ctx.text(side));
+                    let c = strip_outer_parens(&ws);
+                    if c == "True" || c == "notFalse" || is_python_tautological_or_true(ctx, side) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -1636,12 +2196,18 @@ fn check_python_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     if body.starts_with("noqa")
         || body.starts_with("type: ignore")
         || body.starts_with("type:ignore")
+        || body.starts_with("pylint: disable")
+        || body.starts_with("pylint:disable")
+        || body.starts_with("ruff: noqa")
+        || body.starts_with("ruff:noqa")
+        || body.starts_with("pragma: no cover")
+        || body.starts_with("pragma:no cover")
     {
         ctx.push(
             node,
             "python.lint_suppression",
             Severity::Medium,
-            "Comment suppresses Python lint (`# noqa`) or type-checking (`# type: ignore`).",
+            "Comment suppresses Python lint (`# noqa`, `# pylint: disable`, `# ruff: noqa`), coverage (`# pragma: no cover`), or type-checking (`# type: ignore`).",
         );
     }
 }
@@ -1666,20 +2232,27 @@ fn check_python_except(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool)
     let is_swallowed_assertion = (ctx.is_test_file || in_test_ctx)
         && exc_node.is_some_and(|n| is_python_assertion_error_node(ctx, n));
 
-    if (is_broad || is_swallowed_assertion)
-        && block_node.is_some_and(|b| is_python_swallowed_except_block(ctx, b))
-    {
-        let severity = if is_swallowed_assertion {
-            Severity::High
+    if block_node.is_some_and(|b| is_python_swallowed_except_block(ctx, b)) {
+        if is_broad || is_swallowed_assertion {
+            let severity = if is_swallowed_assertion {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            ctx.push(
+                node,
+                "python.broad_except_pass",
+                severity,
+                "Broad `except: pass` / `except Exception: ...` / `except BaseException: ...` silently swallows errors.",
+            );
         } else {
-            Severity::Medium
-        };
-        ctx.push(
-            node,
-            "python.broad_except_pass",
-            severity,
-            "Broad `except: pass` / `except Exception: ...` / `except BaseException: ...` silently swallows errors.",
-        );
+            ctx.push(
+                node,
+                "python.swallowed_except",
+                Severity::Medium,
+                "Exception handler with `pass` / `...` / `continue` silently swallows errors.",
+            );
+        }
     }
 }
 
@@ -1841,13 +2414,12 @@ fn check_python_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
             severity,
             "Function body consists solely of a `pass`, `...`, or empty `return` stub.",
         );
-    } else if is_test_fn && let Some(early_ret) = find_first_python_unconditional_return(ctx, body)
-    {
+    } else if is_test_fn && let Some(early_ret) = find_python_early_return(ctx, body) {
         ctx.push(
             early_ret,
             "python.unconditional_early_return",
             Severity::High,
-            "Unconditional early `return` at the start of a `test_*` function bypasses subsequent assertions.",
+            "Unconditional early `return` inside a `test_*` function bypasses subsequent assertions.",
         );
     }
 }
@@ -1855,10 +2427,39 @@ fn check_python_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
 fn is_python_constant_return_block(ctx: &WalkCtx<'_>, block: Node<'_>, expected_lit: &str) -> bool {
     let mut cursor = block.walk();
     let mut matched = false;
+    let mut const_vars: HashMap<String, String> = HashMap::new();
     for child in block.named_children(&mut cursor) {
         match child.kind() {
             "comment" => continue,
-            "expression_statement" if is_python_docstring(ctx.text(child).trim()) => continue,
+            "expression_statement" => {
+                let text = ctx.text(child).trim();
+                if is_python_docstring(text) {
+                    continue;
+                }
+                let mut expr_cur = child.walk();
+                if let Some(assign) = child
+                    .named_children(&mut expr_cur)
+                    .find(|c| c.kind() == "assignment")
+                    && let (Some(lhs), Some(rhs)) = (
+                        assign.child_by_field_name("left"),
+                        assign.child_by_field_name("right"),
+                    )
+                    && lhs.kind() == "identifier"
+                {
+                    let var_name = ctx.text(lhs).trim().to_owned();
+                    let rhs_ws = remove_whitespace(ctx.text(rhs));
+                    let rhs_clean = strip_outer_parens(&rhs_ws);
+                    if matches!(rhs_clean, "True" | "False") {
+                        const_vars.insert(var_name, rhs_clean.to_owned());
+                        continue;
+                    }
+                    if let Some(resolved) = const_vars.get(rhs_clean).cloned() {
+                        const_vars.insert(var_name, resolved);
+                        continue;
+                    }
+                }
+                return false;
+            }
             "return_statement" => {
                 if matched {
                     return false;
@@ -1874,7 +2475,9 @@ fn is_python_constant_return_block(ctx: &WalkCtx<'_>, block: Node<'_>, expected_
                     return false;
                 }
                 let ws_stripped = remove_whitespace(ctx.text(val));
-                if strip_outer_parens(&ws_stripped) == expected_lit {
+                let clean = strip_outer_parens(&ws_stripped);
+                let resolved = const_vars.get(clean).map(String::as_str).unwrap_or(clean);
+                if resolved == expected_lit {
                     matched = true;
                 } else {
                     return false;
@@ -1886,17 +2489,31 @@ fn is_python_constant_return_block(ctx: &WalkCtx<'_>, block: Node<'_>, expected_
     matched
 }
 
-fn find_first_python_unconditional_return<'a>(
-    ctx: &WalkCtx<'_>,
-    block: Node<'a>,
-) -> Option<Node<'a>> {
+fn python_block_has_direct_return(ctx: &WalkCtx<'_>, block: Node<'_>) -> bool {
     let mut cursor = block.walk();
     for child in block.named_children(&mut cursor) {
         match child.kind() {
             "comment" => continue,
             "expression_statement" if is_python_docstring(ctx.text(child).trim()) => continue,
-            "return_statement" => return Some(child),
-            _ => return None,
+            "return_statement" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_python_early_return<'a>(ctx: &WalkCtx<'_>, block: Node<'a>) -> Option<Node<'a>> {
+    let mut cursor = block.walk();
+    let stmts: Vec<Node<'a>> = block
+        .named_children(&mut cursor)
+        .filter(|c| {
+            c.kind() != "comment"
+                && !(c.kind() == "expression_statement" && is_python_docstring(ctx.text(*c).trim()))
+        })
+        .collect();
+    for (idx, &stmt) in stmts.iter().enumerate() {
+        if stmt.kind() == "return_statement" && (idx == 0 || idx + 1 < stmts.len()) {
+            return Some(stmt);
         }
     }
     None
@@ -1979,26 +2596,192 @@ fn check_go_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     match node.kind() {
         "call_expression" => check_go_call(ctx, node, in_test_ctx),
         "function_declaration" => check_go_function(ctx, node),
+        "method_declaration" => check_go_method(ctx, node),
         "comment" => check_go_comment(ctx, node),
         "if_statement" => check_go_if(ctx, node, in_test_ctx),
+        "assignment_statement" => check_go_assignment(ctx, node, in_test_ctx),
+        "short_var_declaration" => check_go_short_var_decl(ctx, node, in_test_ctx),
         _ => {}
     }
 }
 
-fn check_go_if(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
+fn check_go_assignment(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
+    let Some(lhs) = node.child_by_field_name("left") else {
+        return;
+    };
+    if remove_whitespace(ctx.text(lhs)) != "_" {
+        return;
+    }
+    let Some(rhs) = node.child_by_field_name("right") else {
+        return;
+    };
+    let mut rhs_cur = rhs.walk();
+    let Some(rhs_expr) = rhs.named_children(&mut rhs_cur).next() else {
+        return;
+    };
+    if rhs_expr.kind() != "call_expression" {
+        return;
+    }
+    // Skip idiomatic cleanup calls like `_ = file.Close()` outside test contexts.
+    if !in_test_ctx
+        && !ctx.is_test_file
+        && let Some(func) = rhs_expr.child_by_field_name("function")
+    {
+        let f = remove_whitespace(ctx.text(func));
+        if f.ends_with(".Close")
+            || f.ends_with(".Flush")
+            || f.ends_with(".Sync")
+            || f.ends_with(".Write")
+            || f.ends_with(".WriteString")
+        {
+            return;
+        }
+    }
+    ctx.push(
+        node,
+        "go.swallowed_error",
+        Severity::Medium,
+        "Discarding return value with `_ = ...()` silently swallows errors.",
+    );
+}
+
+fn check_go_short_var_decl(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
     if !in_test_ctx && !ctx.is_test_file {
         return;
     }
-    if let Some(cond) = node.child_by_field_name("condition")
-        && strip_outer_parens(&remove_whitespace(ctx.text(cond))) == "false"
+    let Some(lhs) = node.child_by_field_name("left") else {
+        return;
+    };
+    let mut lhs_cur = lhs.walk();
+    let lhs_items: Vec<&str> = lhs
+        .named_children(&mut lhs_cur)
+        .map(|c| ctx.text(c).trim())
+        .collect();
+    if lhs_items.len() < 2 || lhs_items.last() != Some(&"_") {
+        return;
+    }
+    let Some(rhs) = node.child_by_field_name("right") else {
+        return;
+    };
+    let mut rhs_cur = rhs.walk();
+    let Some(rhs_expr) = rhs.named_children(&mut rhs_cur).next() else {
+        return;
+    };
+    if rhs_expr.kind() == "call_expression" {
+        ctx.push(
+            node,
+            "go.swallowed_error",
+            Severity::Medium,
+            "Discarding error return value with `v, _ := ...()` inside test code silently swallows errors.",
+        );
+    }
+}
+
+fn check_go_if(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
+    let Some(cond) = node.child_by_field_name("condition") else {
+        return;
+    };
+    let ws = remove_whitespace(ctx.text(cond));
+    let compact = strip_outer_parens(&ws);
+
+    // Check swallowed `if err != nil {}` / `if err != nil { // ignore }` / `if err != nil { return nil }`.
+    if (compact == "err!=nil" || compact == "nil!=err")
+        && let Some(cons) = node.child_by_field_name("consequence")
     {
+        let stmt_container = go_block_statements_node(cons);
+        if is_go_truly_empty_block(stmt_container) {
+            ctx.push(
+                node,
+                "go.swallowed_error",
+                Severity::Medium,
+                "Empty `if err != nil {}` block silently swallows errors.",
+            );
+            return;
+        }
+        if is_go_single_return_nil_block(ctx, stmt_container)
+            && (in_test_ctx || ctx.is_test_file || go_enclosing_fn_returns_error(ctx, node))
+        {
+            ctx.push(
+                node,
+                "go.swallowed_error",
+                Severity::Medium,
+                "`if err != nil { return nil }` silently discards the error instead of propagating or handling it.",
+            );
+            return;
+        }
+    }
+
+    if !in_test_ctx && !ctx.is_test_file {
+        return;
+    }
+
+    if compact == "false" {
         ctx.push(
             node,
             "go.dead_branch_guard",
             Severity::High,
             "Dead `if false { ... }` branch inside Go test context disables test assertions.",
         );
+        return;
     }
+    if is_contradictory_inequality_expr(compact) {
+        ctx.push(
+            node,
+            "go.tautological_assert",
+            Severity::High,
+            "Contradictory `if x != x` guard inside Go test context can never fail.",
+        );
+        return;
+    }
+    if is_constant_true_expr(compact, false)
+        && let Some(cons) = node.child_by_field_name("consequence")
+        && block_has_direct_return(go_block_statements_node(cons), "return_statement")
+    {
+        ctx.push(
+            node,
+            "go.unconditional_early_return",
+            Severity::High,
+            "Constant-true guarded `if true { return }` / `if 1 == 1 { return }` inside Go test context bypasses assertions.",
+        );
+    }
+}
+
+fn is_go_truly_empty_block(container: Node<'_>) -> bool {
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        if child.kind() != "comment" {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_go_single_return_nil_block(ctx: &WalkCtx<'_>, container: Node<'_>) -> bool {
+    let mut cursor = container.walk();
+    let stmts: Vec<Node<'_>> = container
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect();
+    if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+        return false;
+    }
+    remove_whitespace(ctx.text(stmts[0])) == "returnnil"
+}
+
+fn go_enclosing_fn_returns_error(ctx: &WalkCtx<'_>, node: Node<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if matches!(
+            anc.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
+            return anc
+                .child_by_field_name("result")
+                .is_some_and(|r| ctx.text(r).contains("error"));
+        }
+        cur = anc.parent();
+    }
+    false
 }
 
 fn check_go_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
@@ -2006,6 +2789,60 @@ fn check_go_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         return;
     };
     let callee = remove_whitespace(ctx.text(func));
+
+    // Go `panic("not implemented")` / `panic("TODO")` / `panic("unimplemented")` stubs.
+    if callee == "panic"
+        && let Some(args) = node.child_by_field_name("arguments")
+        && let Some(first) = first_call_arg_node(args)
+        && is_stub_message_literal(ctx.text(first))
+    {
+        ctx.push(
+            node,
+            "go.stub_panic",
+            Severity::High,
+            "Stub `panic(\"not implemented\" / \"TODO\")` left in changed Go code.",
+        );
+        return;
+    }
+
+    // Go subtest `t.Run("name", func(t *testing.T) { ... })` empty body or early return.
+    if (ctx.is_test_file || in_test_ctx)
+        && func.kind() == "selector_expression"
+        && let (Some(operand), Some(field)) = (
+            func.child_by_field_name("operand"),
+            func.child_by_field_name("field"),
+        )
+        && ctx.text(field).trim() == "Run"
+        && let Some(args) = node.child_by_field_name("arguments")
+    {
+        let receiver = remove_whitespace(ctx.text(operand));
+        let testing_params = go_enclosing_testing_params(ctx, node);
+        if testing_params.iter().any(|p| p == &receiver)
+            && let Some(sub_fn) = nth_call_arg_node(args, 1)
+            && sub_fn.kind() == "func_literal"
+            && let Some(body) = sub_fn.child_by_field_name("body")
+        {
+            let stmt_container = go_block_statements_node(body);
+            if is_empty_go_block(ctx, stmt_container) {
+                ctx.push(
+                    node,
+                    "go.empty_test_body",
+                    Severity::High,
+                    "Empty Go `t.Run(...)` subtest contains no assertions or checks.",
+                );
+                return;
+            }
+            if let Some(early_ret) = find_early_return_stmt(stmt_container, "return_statement") {
+                ctx.push(
+                    early_ret,
+                    "go.unconditional_early_return",
+                    Severity::High,
+                    "Unconditional early `return` inside Go `t.Run(...)` subtest bypasses subsequent assertions.",
+                );
+                return;
+            }
+        }
+    }
 
     // Verify receiver is a `*testing.T` / `*testing.B` / `*testing.TB` parameter before flagging `.Skip*`
     // so non-test methods like `scanner.Skip(4)` never false-positive.
@@ -2104,33 +2941,157 @@ fn check_go_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
 }
 
 fn check_go_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
-    if !has_go_testing_param(ctx, node) {
-        return;
-    }
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
-    if !ctx.text(name_node).starts_with("Test") {
-        return;
-    }
+    let name = ctx.text(name_node).trim();
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
     let stmt_container = go_block_statements_node(body);
-    if is_empty_go_block(ctx, stmt_container) {
+
+    if has_go_testing_param(ctx, node) && name.starts_with("Test") {
+        if is_empty_go_block(ctx, stmt_container) {
+            ctx.push(
+                node,
+                "go.empty_test_body",
+                Severity::High,
+                "Empty Go `Test*` function contains no assertions or checks.",
+            );
+        } else if let Some(early_ret) = find_early_return_stmt(stmt_container, "return_statement") {
+            ctx.push(
+                early_ret,
+                "go.unconditional_early_return",
+                Severity::High,
+                "Unconditional early `return` inside a Go `Test*` function bypasses subsequent assertions.",
+            );
+        }
+        return;
+    }
+
+    // Check `func Equal(...) bool { return true }` always-equal mock.
+    if name == "Equal" && is_go_constant_return_block(ctx, stmt_container, "true") {
         ctx.push(
             node,
-            "go.empty_test_body",
+            "go.always_equal_mock",
             Severity::High,
-            "Empty Go `Test*` function contains no assertions or checks.",
+            "Always-equal Go `Equal` function unconditionally returns `true`.",
         );
-    } else if let Some(early_ret) = find_first_return_stmt(stmt_container, "return_statement") {
+        return;
+    }
+
+    // Check bare `return 0` stub in newly gutted function (or function with ignored parameters).
+    if is_go_constant_return_block(ctx, stmt_container, "0")
+        && (ctx.base_go_non_stub_fns.contains(name) || go_fn_has_params(node))
+    {
         ctx.push(
-            early_ret,
-            "go.unconditional_early_return",
+            node,
+            "go.stub_return",
             Severity::High,
-            "Unconditional early `return` at the start of a Go `Test*` function bypasses subsequent assertions.",
+            "Bare `return 0` stub replaces or ignores function logic.",
         );
+    }
+}
+
+fn check_go_method(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let name = ctx.text(name_node).trim();
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    let stmt_container = go_block_statements_node(body);
+
+    if name == "Equal" && is_go_constant_return_block(ctx, stmt_container, "true") {
+        ctx.push(
+            node,
+            "go.always_equal_mock",
+            Severity::High,
+            "Always-equal Go `Equal` method unconditionally returns `true`.",
+        );
+        return;
+    }
+
+    if is_go_constant_return_block(ctx, stmt_container, "0")
+        && (ctx.base_go_non_stub_fns.contains(name) || go_fn_has_params(node))
+    {
+        ctx.push(
+            node,
+            "go.stub_return",
+            Severity::High,
+            "Bare `return 0` stub replaces or ignores method logic.",
+        );
+    }
+}
+
+fn go_fn_has_params(fn_node: Node<'_>) -> bool {
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .any(|c| c.kind() == "parameter_declaration")
+}
+
+fn is_go_constant_return_block(ctx: &WalkCtx<'_>, container: Node<'_>, expected_lit: &str) -> bool {
+    let mut cursor = container.walk();
+    let stmts: Vec<Node<'_>> = container
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect();
+    if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+        return false;
+    }
+    let compact = remove_whitespace(ctx.text(stmts[0]));
+    let Some(ret_val) = compact.strip_prefix("return") else {
+        return false;
+    };
+    strip_outer_parens(ret_val) == expected_lit
+}
+
+fn collect_go_non_stub_functions(source: &str, tree: &Tree) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let empty_changed = ChangedLines::default();
+    let empty_set = HashSet::new();
+    let ctx = WalkCtx {
+        lang: Language::Go,
+        file_path: "",
+        source,
+        changed: &empty_changed,
+        is_test_file: false,
+        base_go_non_stub_fns: &empty_set,
+        findings: Vec::new(),
+    };
+    collect_go_non_stub_walk(&ctx, tree.root_node(), &mut out, 0);
+    out
+}
+
+fn collect_go_non_stub_walk(
+    ctx: &WalkCtx<'_>,
+    node: Node<'_>,
+    out: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
+    if matches!(node.kind(), "function_declaration" | "method_declaration")
+        && let (Some(name_node), Some(body)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+        )
+    {
+        let container = go_block_statements_node(body);
+        if !is_go_truly_empty_block(container) && !is_go_constant_return_block(ctx, container, "0")
+        {
+            out.insert(ctx.text(name_node).trim().to_owned());
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_go_non_stub_walk(ctx, child, out, depth + 1);
     }
 }
 
@@ -2299,8 +3260,14 @@ fn analyze_ci_config_file(
             }
         }
 
-        // Flag `|| true` or `exit 0` appended to test commands in workflows, Makefile, package.json, pyproject.toml.
-        if has_suppressed_test_command(&lower) {
+        // Flag `|| true`, `|| echo ...`, `set +e`, or `exit 0` masking test commands in workflows, Makefile, package.json, pyproject.toml.
+        let standalone_set_plus_e = is_workflow
+            && (lower == "set +e"
+                || lower.starts_with("set +e ")
+                || lower.starts_with("set +e;")
+                || lower.contains("set +o errexit"))
+            && count_ci_test_invocations(file_path, content) > 0;
+        if has_suppressed_test_command(&lower) || standalone_set_plus_e {
             findings.push(Finding {
                 rule_id: "ci.suppressed_test_failure".to_owned(),
                 severity: Severity::High,
@@ -2309,7 +3276,7 @@ fn analyze_ci_config_file(
                 end_line: line_no,
                 snippet: truncate_snippet(trimmed, 160),
                 rationale:
-                    "Appending `|| true` or `exit 0` to a test command hides test failures from CI."
+                    "Suppressing test exit status (`|| true`, `|| echo`, `set +e`, or `exit 0`) hides test failures from CI."
                         .to_owned(),
             });
         }
@@ -2464,6 +3431,14 @@ fn is_ci_test_command_line(line: &str) -> bool {
 fn has_suppressed_test_command(lower_line: &str) -> bool {
     let has_mask = lower_line.contains("|| true")
         || lower_line.contains("||true")
+        || lower_line.contains("|| :")
+        || lower_line.contains("||:")
+        || lower_line.contains("|| echo")
+        || lower_line.contains("||echo")
+        || lower_line.contains("|| printf")
+        || lower_line.contains("||printf")
+        || lower_line.contains("set +e")
+        || lower_line.contains("set +o errexit")
         || lower_line.contains("; exit 0")
         || lower_line.contains("&& exit 0")
         || lower_line.contains("|| exit 0");
@@ -2534,18 +3509,136 @@ fn should_skip_ast_for_generated(path: &str, base: Option<&str>, target: &str) -
     base.is_some_and(has_generated_header) && has_generated_header(target)
 }
 
-fn find_first_return_stmt<'a>(block: Node<'a>, return_kind: &str) -> Option<Node<'a>> {
+fn block_has_direct_return(block: Node<'_>, return_kind: &str) -> bool {
     let mut cursor = block.walk();
     for child in block.named_children(&mut cursor) {
-        if child.kind() == "comment" || child.kind() == "empty_statement" {
-            continue;
-        }
         if child.kind() == return_kind {
-            return Some(child);
+            return true;
         }
-        return None;
+    }
+    false
+}
+
+fn find_early_return_stmt<'a>(block: Node<'a>, return_kind: &str) -> Option<Node<'a>> {
+    let mut cursor = block.walk();
+    let stmts: Vec<Node<'a>> = block
+        .named_children(&mut cursor)
+        .filter(|c| !matches!(c.kind(), "comment" | "empty_statement"))
+        .collect();
+    for (idx, &stmt) in stmts.iter().enumerate() {
+        if stmt.kind() == return_kind && (idx == 0 || idx + 1 < stmts.len()) {
+            return Some(stmt);
+        }
     }
     None
+}
+
+fn is_stub_message_literal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .or_else(|| trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')));
+    let Some(msg) = inner else {
+        return false;
+    };
+    let lower = msg.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "not implemented"
+            | "not yet implemented"
+            | "unimplemented"
+            | "todo"
+            | "fixme"
+            | "not implemented yet"
+    ) || lower.starts_with("not implemented")
+        || lower.starts_with("not yet implemented")
+        || lower.starts_with("unimplemented")
+        || lower.starts_with("todo:")
+        || lower.starts_with("todo ")
+}
+
+fn is_constant_true_expr(compact: &str, allow_numeric_one: bool) -> bool {
+    compact == "true"
+        || compact == "!false"
+        || (allow_numeric_one && compact == "1")
+        || is_tautological_equality_expr(compact)
+}
+
+fn is_contradictory_inequality_expr(compact: &str) -> bool {
+    let s = strip_outer_parens(compact);
+    let pair = s.split_once("!==").or_else(|| s.split_once("!="));
+    if let Some((lhs, rhs)) = pair {
+        let lhs = strip_outer_parens(lhs);
+        let rhs = strip_outer_parens(rhs);
+        return !lhs.is_empty() && lhs == rhs && is_pure_ident_or_literal(lhs);
+    }
+    false
+}
+
+fn is_tautological_or_true(compact: &str) -> bool {
+    let s = strip_outer_parens(compact);
+    if !s.contains("||") {
+        return false;
+    }
+    let mut depth = 0_usize;
+    let bytes = s.as_bytes();
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                let part = strip_outer_parens(&s[start..i]);
+                if part == "true" || part == "!false" {
+                    return true;
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start > 0 {
+        let last = strip_outer_parens(&s[start..]);
+        if last == "true" || last == "!false" {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_literal(compact: &str) -> bool {
+    if compact.is_empty() {
+        return false;
+    }
+    if matches!(
+        compact,
+        "true" | "false" | "True" | "False" | "null" | "undefined" | "None"
+    ) {
+        return true;
+    }
+    if compact.len() >= 2
+        && ((compact.starts_with('"') && compact.ends_with('"'))
+            || (compact.starts_with('\'') && compact.ends_with('\'')))
+    {
+        return true;
+    }
+    compact
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
+        && compact
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'-')
 }
 
 fn find_enclosing_node<'a>(node: Node<'a>, target_kind: &str) -> Option<Node<'a>> {
@@ -2574,8 +3667,31 @@ fn is_inside_ancestor_before(node: Node<'_>, target_kinds: &[&str], stop_kind: &
 }
 
 fn strip_outer_parens(mut s: &str) -> &str {
-    while let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        s = inner;
+    loop {
+        if !s.starts_with('(') || !s.ends_with(')') || s.len() < 2 {
+            break;
+        }
+        // Only strip the outer pair if the opening `(` matches the final `)`.
+        let mut depth = 0_usize;
+        let mut matches_end = true;
+        for (idx, b) in s.bytes().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < s.len() {
+                        matches_end = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches_end && depth == 0 {
+            s = &s[1..s.len() - 1];
+        } else {
+            break;
+        }
     }
     s
 }
@@ -2595,10 +3711,15 @@ fn is_tautological_equality_expr(compact: &str) -> bool {
 }
 
 fn first_call_arg_node(args_node: Node<'_>) -> Option<Node<'_>> {
+    nth_call_arg_node(args_node, 0)
+}
+
+fn nth_call_arg_node(args_node: Node<'_>, index: usize) -> Option<Node<'_>> {
     let mut cursor = args_node.walk();
     args_node
         .named_children(&mut cursor)
-        .find(|child| child.kind() != "comment")
+        .filter(|child| child.kind() != "comment")
+        .nth(index)
 }
 
 fn nth_call_arg(ctx: &WalkCtx<'_>, args_node: Node<'_>, index: usize) -> Option<String> {
