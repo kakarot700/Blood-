@@ -64,7 +64,7 @@ flate2 = "1.0"
 brotli-decompressor = "5"
 crossterm = { version = "0.28", default-features = false, features = ["windows"] }
 base64 = "0.23"
-getrandom = "0.2"
+getrandom = "0.4"
 time = "0.3"
 aho-corasick = "1.1.5"
 portable-pty = "0.9.0"

@@ -227,7 +227,7 @@ name = "blood-core"
 version = "0.2.0"
 dependencies = [
  "blake3",
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "thiserror 2.0.28",
