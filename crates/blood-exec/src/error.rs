@@ -34,6 +34,10 @@ pub enum ExecError {
     #[error("command timed out after {0} ms")]
     Timeout(u64),
 
+    /// Command execution was cancelled via its cancellation flag.
+    #[error("command execution cancelled")]
+    Cancelled,
+
     /// AST parser initialization or execution error.
     #[error("shell parse error: {0}")]
     Parse(String),

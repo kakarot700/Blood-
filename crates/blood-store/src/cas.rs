@@ -3,12 +3,30 @@
 
 use blood_core::{BlobHash, BloodError, Result, TreeManifest};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Default maximum decompressed blob size (50 MiB) to guard against zstd decompression bombs.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Domain-separation prefix for `0x02` [`TreeManifest`] CAS blobs so a regular file whose raw
+/// bytes happen to equal a `TreeManifest` JSON can never collide with a manifest hash.
+const MANIFEST_HASH_DOMAIN: &[u8] = b"blood-manifest-v1\0";
+
+/// Computes the domain-separated BLAKE3 hash for a `0x02` manifest payload.
+fn hash_manifest_bytes(json_bytes: &[u8]) -> BlobHash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MANIFEST_HASH_DOMAIN);
+    hasher.update(json_bytes);
+    let hex = hasher.finalize().to_hex().to_string();
+    // blake3 hex output is always 64 lowercase hex chars.
+    BlobHash::parse(hex).unwrap_or_else(|_| BlobHash::hash_bytes(json_bytes))
+}
 
 /// 1-byte framing header stored as the first byte of every CAS object file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,6 +68,7 @@ pub struct CasStore {
     root: PathBuf,
     compression_level: i32,
     compression_threshold_bytes: usize,
+    max_blob_bytes: u64,
 }
 
 impl CasStore {
@@ -60,7 +79,21 @@ impl CasStore {
             root,
             compression_level,
             compression_threshold_bytes,
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
         }
+    }
+
+    /// Configures the maximum decompressed blob size in bytes.
+    #[must_use]
+    pub fn with_max_blob_bytes(mut self, max_blob_bytes: u64) -> Self {
+        self.max_blob_bytes = max_blob_bytes;
+        self
+    }
+
+    /// Returns the configured maximum decompressed blob size in bytes.
+    #[must_use]
+    pub fn max_blob_bytes(&self) -> u64 {
+        self.max_blob_bytes
     }
 
     /// Returns the root objects directory.
@@ -115,10 +148,11 @@ impl CasStore {
         Ok((hash, true))
     }
 
-    /// Stores a structured [`TreeManifest`] using the `0x02` manifest framing header.
+    /// Stores a structured [`TreeManifest`] using the `0x02` manifest framing header
+    /// with a domain-separated BLAKE3 digest.
     pub fn put_manifest(&self, manifest: &TreeManifest) -> Result<(BlobHash, bool)> {
         let json_bytes = serde_json::to_vec(manifest)?;
-        let hash = BlobHash::hash_bytes(&json_bytes);
+        let hash = hash_manifest_bytes(&json_bytes);
         let path = self.object_path(&hash);
         if path.is_file() {
             return Ok((hash, false));
@@ -132,11 +166,21 @@ impl CasStore {
         fs::create_dir_all(&shard_dir)?;
 
         let final_path = shard_dir.join(hash.shard_suffix());
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = shard_dir.join(format!(".tmp.{}.{seq}", std::process::id()));
+        let (tmp_path, mut file) = loop {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = shard_dir.join(format!(".tmp.{}.{seq}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(BloodError::Io(e)),
+            }
+        };
 
         let write_result = (|| -> Result<()> {
-            let mut file = File::create(&tmp_path)?;
             file.write_all(&[frame as u8])?;
             file.write_all(payload)?;
             file.sync_all()?;
@@ -163,7 +207,7 @@ impl CasStore {
         Ok(())
     }
 
-    /// Reads, decodes, and verifies the BLAKE3 hash of a stored blob.
+    /// Reads, decodes (with bounded zstd decompression), and verifies the BLAKE3 hash of a stored blob.
     pub fn get(&self, hash: &BlobHash) -> Result<(BlobFrame, Vec<u8>)> {
         let path = self.object_path(hash);
         if !path.is_file() {
@@ -184,12 +228,29 @@ impl CasStore {
         let frame = BlobFrame::from_byte(hash, first)?;
         let decoded = match frame {
             BlobFrame::Raw | BlobFrame::Manifest => body.to_vec(),
-            BlobFrame::Zstd => zstd::stream::decode_all(body).map_err(|e| {
-                BloodError::Storage(format!("zstd decompress failed for {hash}: {e}"))
-            })?,
+            BlobFrame::Zstd => {
+                let decoder = zstd::stream::read::Decoder::new(body).map_err(|e| {
+                    BloodError::Storage(format!("zstd decoder init failed for {hash}: {e}"))
+                })?;
+                let limit = self.max_blob_bytes.saturating_add(1);
+                let mut out = Vec::new();
+                decoder.take(limit).read_to_end(&mut out).map_err(|e| {
+                    BloodError::Storage(format!("zstd decompress failed for {hash}: {e}"))
+                })?;
+                if (out.len() as u64) > self.max_blob_bytes {
+                    return Err(BloodError::Storage(format!(
+                        "zstd blob {hash} exceeds max_blob_bytes limit ({} bytes)",
+                        self.max_blob_bytes
+                    )));
+                }
+                out
+            }
         };
 
-        let actual = BlobHash::hash_bytes(&decoded);
+        let actual = match frame {
+            BlobFrame::Manifest => hash_manifest_bytes(&decoded),
+            BlobFrame::Raw | BlobFrame::Zstd => BlobHash::hash_bytes(&decoded),
+        };
         if &actual != hash {
             return Err(BloodError::CorruptBlob {
                 expected: hash.clone(),
@@ -221,6 +282,12 @@ impl CasStore {
 
     /// Lists all valid sharded blob hashes on disk along with their on-disk byte size.
     pub fn list_all_hashes(&self) -> Result<Vec<(BlobHash, u64)>> {
+        let entries = self.list_all_hashes_with_mtime()?;
+        Ok(entries.into_iter().map(|(h, sz, _)| (h, sz)).collect())
+    }
+
+    /// Lists all valid sharded blob hashes on disk along with their byte size and modification time.
+    pub fn list_all_hashes_with_mtime(&self) -> Result<Vec<(BlobHash, u64, SystemTime)>> {
         if !self.root.is_dir() {
             return Ok(Vec::new());
         }
@@ -252,8 +319,10 @@ impl CasStore {
                 }
                 let full_hex = format!("{prefix}{suffix}");
                 if let Ok(hash) = BlobHash::parse(full_hex) {
-                    let size = obj_entry.metadata()?.len();
-                    results.push((hash, size));
+                    let meta = obj_entry.metadata()?;
+                    let size = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    results.push((hash, size, mtime));
                 }
             }
         }
@@ -262,6 +331,9 @@ impl CasStore {
     }
 
     /// Deletes a blob from disk, returning the number of bytes reclaimed.
+    ///
+    /// Note: shard directories are intentionally NOT pruned to avoid racing with concurrent
+    /// writers creating temp files inside the shard directory.
     pub fn delete(&self, hash: &BlobHash) -> Result<u64> {
         let path = self.object_path(hash);
         if !path.is_file() {
@@ -269,10 +341,6 @@ impl CasStore {
         }
         let size = fs::metadata(&path)?.len();
         fs::remove_file(&path)?;
-        // Prune shard dir if empty (ignore errors if non-empty).
-        if let Some(parent) = path.parent() {
-            let _ = fs::remove_dir(parent);
-        }
         Ok(size)
     }
 

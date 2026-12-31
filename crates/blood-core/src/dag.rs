@@ -30,14 +30,30 @@ impl CausalDag {
     }
 
     /// Inserts a step into the DAG, indexing its parent-child relationship.
+    /// Re-inserting an existing step ID deduplicates its parent-child and root entries.
     pub fn insert(&mut self, step: Step) {
         let id = step.id.clone();
+
+        // If re-inserting an existing step, detach it from any previous parent/roots list first.
+        if let Some(prev) = self.steps.get(&id) {
+            match &prev.parent_step_id {
+                Some(old_parent) => {
+                    if let Some(siblings) = self.children.get_mut(old_parent) {
+                        siblings.retain(|c| c != &id);
+                    }
+                }
+                None => {
+                    self.roots.retain(|r| r != &id);
+                }
+            }
+        }
+
         match &step.parent_step_id {
             Some(parent_id) => {
-                self.children
-                    .entry(parent_id.clone())
-                    .or_default()
-                    .push(id.clone());
+                let entry = self.children.entry(parent_id.clone()).or_default();
+                if !entry.contains(&id) {
+                    entry.push(id.clone());
+                }
             }
             None => {
                 if !self.roots.contains(&id) {

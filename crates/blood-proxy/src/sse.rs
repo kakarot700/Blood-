@@ -3,13 +3,160 @@
 
 use crate::vault::StreamOutputMask;
 use bytes::Bytes;
+use flate2::write::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use hyper::body::{Body, Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
+
+/// Supported upstream `Content-Encoding` schemes that must be decompressed before
+/// `SseParser` or `StreamOutputMask` inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseEncoding {
+    Identity,
+    Gzip,
+    Deflate,
+    Zstd,
+}
+
+impl ResponseEncoding {
+    /// Parses an HTTP `Content-Encoding` header value.
+    #[must_use]
+    pub fn from_header_value(raw: Option<&str>) -> Self {
+        let Some(val) = raw else {
+            return Self::Identity;
+        };
+        let first = val
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match first.as_str() {
+            "gzip" | "x-gzip" => Self::Gzip,
+            "deflate" => Self::Deflate,
+            "zstd" => Self::Zstd,
+            _ => Self::Identity,
+        }
+    }
+}
+
+/// Decompresses a complete response body according to `encoding`.
+/// Falls back gracefully to raw bytes if decoding fails on malformed payloads.
+pub fn decompress_body(encoding: ResponseEncoding, raw: &[u8]) -> Vec<u8> {
+    match encoding {
+        ResponseEncoding::Identity => raw.to_vec(),
+        ResponseEncoding::Gzip => {
+            let mut dec = flate2::read::GzDecoder::new(raw);
+            let mut out = Vec::new();
+            if dec.read_to_end(&mut out).is_ok() {
+                out
+            } else {
+                raw.to_vec()
+            }
+        }
+        ResponseEncoding::Deflate => {
+            // Try zlib-wrapped deflate first (RFC 1950), then raw deflate (RFC 1951).
+            let mut zdec = flate2::read::ZlibDecoder::new(raw);
+            let mut out = Vec::new();
+            if zdec.read_to_end(&mut out).is_ok() {
+                return out;
+            }
+            let mut ddec = flate2::read::DeflateDecoder::new(raw);
+            let mut out_raw = Vec::new();
+            if ddec.read_to_end(&mut out_raw).is_ok() {
+                out_raw
+            } else {
+                raw.to_vec()
+            }
+        }
+        ResponseEncoding::Zstd => zstd::stream::decode_all(raw).unwrap_or_else(|_| raw.to_vec()),
+    }
+}
+
+enum StreamDecompressor {
+    Gzip(Box<GzDecoder<Vec<u8>>>),
+    ZlibDeflate(Box<ZlibDecoder<Vec<u8>>>),
+    RawDeflate(Box<DeflateDecoder<Vec<u8>>>),
+    Zstd(Box<zstd::stream::write::Decoder<'static, Vec<u8>>>),
+}
+
+impl StreamDecompressor {
+    fn new(encoding: ResponseEncoding) -> Option<Self> {
+        match encoding {
+            ResponseEncoding::Identity => None,
+            ResponseEncoding::Gzip => Some(Self::Gzip(Box::new(GzDecoder::new(Vec::new())))),
+            ResponseEncoding::Deflate => {
+                Some(Self::ZlibDeflate(Box::new(ZlibDecoder::new(Vec::new()))))
+            }
+            ResponseEncoding::Zstd => zstd::stream::write::Decoder::new(Vec::new())
+                .ok()
+                .map(|d| Self::Zstd(Box::new(d))),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Gzip(dec) => {
+                if dec.write_all(chunk).is_ok() {
+                    let _ = dec.flush();
+                    std::mem::take(dec.get_mut())
+                } else {
+                    chunk.to_vec()
+                }
+            }
+            Self::ZlibDeflate(dec) => {
+                if dec.write_all(chunk).is_ok() {
+                    let _ = dec.flush();
+                    std::mem::take(dec.get_mut())
+                } else {
+                    // Fallback to raw deflate if zlib header was absent.
+                    let mut raw_dec = DeflateDecoder::new(Vec::new());
+                    let out = if raw_dec.write_all(chunk).is_ok() {
+                        let _ = raw_dec.flush();
+                        std::mem::take(raw_dec.get_mut())
+                    } else {
+                        chunk.to_vec()
+                    };
+                    *self = Self::RawDeflate(Box::new(raw_dec));
+                    out
+                }
+            }
+            Self::RawDeflate(dec) => {
+                if dec.write_all(chunk).is_ok() {
+                    let _ = dec.flush();
+                    std::mem::take(dec.get_mut())
+                } else {
+                    chunk.to_vec()
+                }
+            }
+            Self::Zstd(dec) => {
+                if dec.write_all(chunk).is_ok() {
+                    let _ = dec.flush();
+                    std::mem::take(dec.get_mut())
+                } else {
+                    chunk.to_vec()
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Self::Gzip(dec) => dec.finish().unwrap_or_default(),
+            Self::ZlibDeflate(dec) => dec.finish().unwrap_or_default(),
+            Self::RawDeflate(dec) => dec.finish().unwrap_or_default(),
+            Self::Zstd(mut dec) => {
+                let _ = dec.flush();
+                dec.into_inner()
+            }
+        }
+    }
+}
 
 /// Detected LLM provider format for an SSE stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,11 +559,16 @@ impl SseParser {
 /// Zero-buffer `hyper::body::Body` wrapper that forwards every upstream SSE frame immediately
 /// via `poll_frame` while teeing an `O(1)` cloned `Bytes` chunk to a side-channel receiver for
 /// asynchronous SSE parsing, step recording, and VCR persistence.
+///
+/// When upstream sends compressed SSE (`gzip`, `deflate`, `zstd`) despite `Accept-Encoding: identity`,
+/// `SseTeeBody::new_with_encoding` incrementally decompresses each frame before `StreamOutputMask`
+/// and `SseParser` inspection.
 pub struct SseTeeBody<B> {
     inner: B,
     tee_tx: Option<mpsc::UnboundedSender<Bytes>>,
+    decompressor: Option<StreamDecompressor>,
     mask: Option<StreamOutputMask>,
-    flushed_mask: bool,
+    flushed_end: bool,
 }
 
 impl<B> SseTeeBody<B> {
@@ -428,11 +580,23 @@ impl<B> SseTeeBody<B> {
         tee_tx: mpsc::UnboundedSender<Bytes>,
         mask: Option<StreamOutputMask>,
     ) -> Self {
+        Self::new_with_encoding(inner, tee_tx, mask, ResponseEncoding::Identity)
+    }
+
+    /// Creates a new `SseTeeBody` with optional streaming decompression before masking/teeing.
+    #[must_use]
+    pub fn new_with_encoding(
+        inner: B,
+        tee_tx: mpsc::UnboundedSender<Bytes>,
+        mask: Option<StreamOutputMask>,
+        encoding: ResponseEncoding,
+    ) -> Self {
         Self {
             inner,
             tee_tx: Some(tee_tx),
+            decompressor: StreamDecompressor::new(encoding),
             mask,
-            flushed_mask: false,
+            flushed_end: false,
         }
     }
 }
@@ -454,6 +618,26 @@ where
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
+                        if let Some(dec) = this.decompressor.as_mut() {
+                            let plain = dec.push(data);
+                            if plain.is_empty() {
+                                continue;
+                            }
+                            let final_bytes = if let Some(mask) = this.mask.as_mut() {
+                                mask.push_chunk(&plain)
+                            } else {
+                                plain
+                            };
+                            if final_bytes.is_empty() {
+                                continue;
+                            }
+                            let out = Bytes::from(final_bytes);
+                            if let Some(tx) = &this.tee_tx {
+                                let _ = tx.send(out.clone());
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(out))));
+                        }
+
                         if let Some(mask) = this.mask.as_mut() {
                             let masked = mask.push_chunk(data);
                             if !masked.is_empty() {
@@ -477,17 +661,28 @@ where
                     return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(None) => {
-                    if !this.flushed_mask {
-                        this.flushed_mask = true;
-                        if let Some(mask) = this.mask.as_mut() {
-                            let tail = mask.finish();
-                            if !tail.is_empty() {
-                                let out = Bytes::from(tail);
-                                if let Some(tx) = &this.tee_tx {
-                                    let _ = tx.send(out.clone());
+                    if !this.flushed_end {
+                        this.flushed_end = true;
+                        let mut tail = Vec::new();
+                        if let Some(dec) = this.decompressor.take() {
+                            let plain_tail = dec.finish();
+                            if !plain_tail.is_empty() {
+                                if let Some(mask) = this.mask.as_mut() {
+                                    tail.extend_from_slice(&mask.push_chunk(&plain_tail));
+                                } else {
+                                    tail.extend_from_slice(&plain_tail);
                                 }
-                                return Poll::Ready(Some(Ok(Frame::data(out))));
                             }
+                        }
+                        if let Some(mask) = this.mask.as_mut() {
+                            tail.extend_from_slice(&mask.finish());
+                        }
+                        if !tail.is_empty() {
+                            let out = Bytes::from(tail);
+                            if let Some(tx) = &this.tee_tx {
+                                let _ = tx.send(out.clone());
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(out))));
                         }
                     }
                     // Drop side-channel sender so background consumer finalizes summary.
@@ -499,11 +694,12 @@ where
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream() && (self.mask.is_none() || self.flushed_mask)
+        self.inner.is_end_stream()
+            && ((self.mask.is_none() && self.decompressor.is_none()) || self.flushed_end)
     }
 
     fn size_hint(&self) -> SizeHint {
-        if self.mask.is_some() {
+        if self.mask.is_some() || self.decompressor.is_some() {
             SizeHint::default()
         } else {
             self.inner.size_hint()

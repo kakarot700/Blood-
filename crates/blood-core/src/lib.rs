@@ -8,7 +8,7 @@ pub mod model;
 
 pub use dag::CausalDag;
 pub use error::{BloodError, ExitCode, Result};
-pub use ids::{BlobHash, BranchId, SessionId, StepId, now_ms};
+pub use ids::{BlobHash, BranchId, SessionId, StepId, generate_prefixed_id, now_ms};
 pub use model::{
     BloodConfig, Branch, FileChange, FileChangeKind, FileEntry, LineProvenance, PolicyEffect,
     PolicyRule, Session, Step, StepKind, TreeManifest,

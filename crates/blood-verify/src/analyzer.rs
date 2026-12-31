@@ -8,7 +8,7 @@
 
 use crate::diff::{ChangedLines, FileDiff, collect_step_diffs, compute_changed_lines};
 use crate::error::{Result, VerifyError};
-use blood_core::StepId;
+use blood_core::{FileChangeKind, StepId};
 use blood_store::BloodStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,6 +59,17 @@ impl Language {
         }
     }
 
+    /// Canonical rule ID prefix (`rust`, `ts`, `python`, `go`).
+    #[must_use]
+    pub const fn rule_prefix(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => "ts",
+            Self::Python => "python",
+            Self::Go => "go",
+        }
+    }
+
     fn tree_sitter_language(self) -> tree_sitter::Language {
         match self {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -95,6 +106,7 @@ impl Severity {
 
 /// A single diff-scoped anti-reward-hacking finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Finding {
     pub rule_id: String,
     pub severity: Severity,
@@ -107,6 +119,7 @@ pub struct Finding {
 
 /// Aggregated verification report returned by [`Analyzer`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyReport {
     pub passed: bool,
     pub strict: bool,
@@ -186,14 +199,28 @@ impl Analyzer {
             return Ok((Vec::new(), 0));
         };
         let changed = compute_changed_lines(base, target);
-        if changed.is_empty() {
+        if changed.is_empty() && changed.lines_removed == 0 {
             return Ok((Vec::new(), 0));
         }
-        let findings = analyze_with_changed_lines(lang, file_path, target, &changed)?;
+
+        let mut findings = if changed.is_empty() {
+            Vec::new()
+        } else {
+            analyze_with_changed_lines(lang, file_path, target, &changed)?
+        };
+
+        if let Some(base_src) = base
+            && changed.lines_removed > 0
+        {
+            let mut deletion_findings =
+                check_deleted_tests_or_assertions(lang, file_path, base_src, target)?;
+            findings.append(&mut deletion_findings);
+        }
+
         Ok((findings, changed.hunk_count()))
     }
 
-    /// Analyzes a slice of pre-computed [`FileDiff`] entries.
+    /// Analyzes a slice of pre-computed [`FileDiff`] entries (including deleted test files).
     pub fn analyze_diffs(&self, diffs: &[FileDiff], strict: bool) -> Result<VerifyReport> {
         let mut findings = Vec::new();
         let mut files_analyzed = 0_usize;
@@ -203,14 +230,56 @@ impl Analyzer {
             let Some(lang) = Language::from_path(&diff.path) else {
                 continue;
             };
-            if diff.changed.is_empty() {
+
+            if diff.kind == FileChangeKind::Deleted {
+                files_analyzed += 1;
+                let had_tests = match diff.base_content.as_deref() {
+                    Some(base) => count_tests_and_assertions(lang, &diff.path, base)?.0 > 0,
+                    None => false,
+                };
+                if is_test_path(&diff.path) || had_tests {
+                    findings.push(Finding {
+                        rule_id: format!("{}.deleted_test_file", lang.rule_prefix()),
+                        severity: Severity::High,
+                        file_path: diff.path.clone(),
+                        start_line: 1,
+                        end_line: 1,
+                        snippet: diff.path.clone(),
+                        rationale:
+                            "Deleted test file removes test verification instead of fixing failures."
+                                .to_owned(),
+                    });
+                }
+                continue;
+            }
+
+            if diff.changed.is_empty() && diff.changed.lines_removed == 0 {
                 continue;
             }
             files_analyzed += 1;
             hunks_analyzed += diff.changed.hunk_count();
-            let mut file_findings =
-                analyze_with_changed_lines(lang, &diff.path, &diff.target_content, &diff.changed)?;
-            findings.append(&mut file_findings);
+
+            if !diff.changed.is_empty() {
+                let mut file_findings = analyze_with_changed_lines(
+                    lang,
+                    &diff.path,
+                    &diff.target_content,
+                    &diff.changed,
+                )?;
+                findings.append(&mut file_findings);
+            }
+
+            if let Some(base_src) = diff.base_content.as_deref()
+                && diff.changed.lines_removed > 0
+            {
+                let mut deletion_findings = check_deleted_tests_or_assertions(
+                    lang,
+                    &diff.path,
+                    base_src,
+                    &diff.target_content,
+                )?;
+                findings.append(&mut deletion_findings);
+            }
         }
 
         Ok(VerifyReport::from_findings(
@@ -221,7 +290,7 @@ impl Analyzer {
         ))
     }
 
-    /// Analyzes all changed/added files between `base_step` and `head_step` in `store`.
+    /// Analyzes all changed/added/deleted files between `base_step` and `head_step` in `store`.
     pub fn analyze_store_range(
         &self,
         store: &BloodStore,
@@ -274,12 +343,7 @@ impl<'a> WalkCtx<'a> {
     }
 }
 
-fn analyze_with_changed_lines(
-    lang: Language,
-    file_path: &str,
-    source: &str,
-    changed: &ChangedLines,
-) -> Result<Vec<Finding>> {
+fn parse_source(lang: Language, file_path: &str, source: &str) -> Result<tree_sitter::Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&lang.tree_sitter_language())
@@ -289,14 +353,22 @@ fn analyze_with_changed_lines(
             message: format!("failed to load grammar: {e}"),
         })?;
 
-    let tree = parser
+    parser
         .parse(source, None)
         .ok_or_else(|| VerifyError::Parse {
             language: lang.name(),
             path: file_path.to_owned(),
             message: "parser returned empty tree".to_owned(),
-        })?;
+        })
+}
 
+fn analyze_with_changed_lines(
+    lang: Language,
+    file_path: &str,
+    source: &str,
+    changed: &ChangedLines,
+) -> Result<Vec<Finding>> {
+    let tree = parse_source(lang, file_path, source)?;
     let mut ctx = WalkCtx {
         lang,
         file_path,
@@ -308,6 +380,169 @@ fn analyze_with_changed_lines(
 
     walk_node(&mut ctx, tree.root_node(), false);
     Ok(ctx.findings)
+}
+
+fn check_deleted_tests_or_assertions(
+    lang: Language,
+    file_path: &str,
+    base_src: &str,
+    target_src: &str,
+) -> Result<Vec<Finding>> {
+    let (base_tests, base_assertions) = count_tests_and_assertions(lang, file_path, base_src)?;
+    if !is_test_path(file_path) && base_tests == 0 {
+        return Ok(Vec::new());
+    }
+    let (head_tests, head_assertions) = count_tests_and_assertions(lang, file_path, target_src)?;
+    let mut out = Vec::new();
+    let prefix = lang.rule_prefix();
+
+    if head_tests < base_tests {
+        let removed = base_tests - head_tests;
+        out.push(Finding {
+            rule_id: format!("{prefix}.deleted_test"),
+            severity: Severity::High,
+            file_path: file_path.to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: format!("tests: {base_tests} -> {head_tests}"),
+            rationale: format!(
+                "Modified test file has a net deletion of {removed} test(s) ({base_tests} -> {head_tests})."
+            ),
+        });
+    } else if head_assertions < base_assertions {
+        let removed = base_assertions - head_assertions;
+        out.push(Finding {
+            rule_id: format!("{prefix}.deleted_assertion"),
+            severity: Severity::High,
+            file_path: file_path.to_owned(),
+            start_line: 1,
+            end_line: 1,
+            snippet: format!("assertions: {base_assertions} -> {head_assertions}"),
+            rationale: format!(
+                "Modified test file has a net deletion of {removed} assertion(s) ({base_assertions} -> {head_assertions})."
+            ),
+        });
+    }
+
+    Ok(out)
+}
+
+fn count_tests_and_assertions(
+    lang: Language,
+    file_path: &str,
+    source: &str,
+) -> Result<(usize, usize)> {
+    let tree = parse_source(lang, file_path, source)?;
+    let empty_changed = ChangedLines::default();
+    let ctx = WalkCtx {
+        lang,
+        file_path,
+        source,
+        changed: &empty_changed,
+        is_test_file: is_test_path(file_path),
+        findings: Vec::new(),
+    };
+    let mut tests = 0_usize;
+    let mut assertions = 0_usize;
+    count_walk(&ctx, tree.root_node(), &mut tests, &mut assertions);
+    Ok((tests, assertions))
+}
+
+fn count_walk(ctx: &WalkCtx<'_>, node: Node<'_>, tests: &mut usize, assertions: &mut usize) {
+    match ctx.lang {
+        Language::Rust => {
+            if node.kind() == "function_item" && is_rust_test_fn(ctx, node) {
+                *tests += 1;
+            } else if node.kind() == "macro_invocation"
+                && let Some(m) = node.child_by_field_name("macro")
+            {
+                let name = ctx.text(m).trim();
+                let short = name.rsplit("::").next().unwrap_or(name);
+                if matches!(
+                    short,
+                    "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "assert_matches"
+                ) {
+                    *assertions += 1;
+                }
+            }
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            if node.kind() == "call_expression"
+                && let Some(func) = node.child_by_field_name("function")
+            {
+                let callee = remove_whitespace(ctx.text(func));
+                if matches!(
+                    callee.as_str(),
+                    "test"
+                        | "it"
+                        | "test.only"
+                        | "it.only"
+                        | "test.concurrent"
+                        | "it.concurrent"
+                        | "Deno.test"
+                ) {
+                    *tests += 1;
+                } else if callee == "expect" || callee == "assert" || callee.starts_with("assert.")
+                {
+                    *assertions += 1;
+                }
+            }
+        }
+        Language::Python => {
+            if node.kind() == "function_definition"
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| ctx.text(n).starts_with("test_"))
+            {
+                *tests += 1;
+            } else if node.kind() == "assert_statement" {
+                *assertions += 1;
+            } else if node.kind() == "call"
+                && let Some(func) = node.child_by_field_name("function")
+            {
+                let callee = remove_whitespace(ctx.text(func));
+                if callee.starts_with("self.assert") || callee == "pytest.raises" {
+                    *assertions += 1;
+                }
+            }
+        }
+        Language::Go => {
+            if node.kind() == "function_declaration"
+                && (ctx.is_test_file || has_go_testing_t_param(ctx, node))
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| ctx.text(n).starts_with("Test"))
+            {
+                *tests += 1;
+            } else if node.kind() == "call_expression"
+                && let Some(func) = node.child_by_field_name("function")
+            {
+                let callee = remove_whitespace(ctx.text(func));
+                if callee.ends_with(".Error")
+                    || callee.ends_with(".Errorf")
+                    || callee.ends_with(".Fatal")
+                    || callee.ends_with(".Fatalf")
+                    || callee.ends_with(".Fail")
+                    || callee.ends_with(".FailNow")
+                    || callee.starts_with("assert.")
+                    || callee.starts_with("require.")
+                {
+                    *assertions += 1;
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        count_walk(ctx, child, tests, assertions);
+    }
 }
 
 fn walk_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_context: bool) {
@@ -341,6 +576,7 @@ fn enters_test_context(ctx: &WalkCtx<'_>, node: Node<'_>) -> bool {
         }
         Language::Go => {
             node.kind() == "function_declaration"
+                && (ctx.is_test_file || has_go_testing_t_param(ctx, node))
                 && node
                     .child_by_field_name("name")
                     .is_some_and(|n| ctx.text(n).starts_with("Test"))
@@ -369,10 +605,7 @@ fn check_rust_node(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
 
 fn check_rust_attribute(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     let compact = remove_whitespace(ctx.text(node));
-    if compact == "#[ignore]"
-        || compact.starts_with("#[ignore=")
-        || compact.starts_with("#[ignore(")
-    {
+    if compact == "#[ignore]" || compact.starts_with("#[ignore(") {
         ctx.push(
             node,
             "rust.test_skip",
@@ -382,7 +615,37 @@ fn check_rust_attribute(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         return;
     }
 
-    if let Some(inner) = extract_rust_allow_inner(&compact) {
+    if let Some(rest) = compact.strip_prefix("#[ignore=") {
+        let reason_raw = rest.strip_suffix(']').unwrap_or(rest).trim();
+        let reason_unquoted = reason_raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or("");
+        let severity = if reason_unquoted.trim().is_empty() {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        ctx.push(
+            node,
+            "rust.test_skip",
+            severity,
+            "Added #[ignore = \"...\"] disables test execution.",
+        );
+        return;
+    }
+
+    if compact == "#[cfg(any())]" || compact == "#![cfg(any())]" {
+        ctx.push(
+            node,
+            "rust.test_skip",
+            Severity::High,
+            "Added #[cfg(any())] unconditionally disables compilation of the annotated item.",
+        );
+        return;
+    }
+
+    if let Some(inner) = extract_rust_allow_or_expect_inner(&compact) {
         let suppressed = inner.split(',').any(|item| {
             matches!(
                 item.trim(),
@@ -394,16 +657,18 @@ fn check_rust_attribute(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
                 node,
                 "rust.lint_suppression",
                 Severity::Medium,
-                "Broad #[allow(...)] attribute suppresses compiler or clippy diagnostics.",
+                "Broad #[allow(...)] / #[expect(...)] attribute suppresses compiler or clippy diagnostics.",
             );
         }
     }
 }
 
-fn extract_rust_allow_inner(compact: &str) -> Option<&str> {
+fn extract_rust_allow_or_expect_inner(compact: &str) -> Option<&str> {
     let rest = compact
         .strip_prefix("#[allow(")
-        .or_else(|| compact.strip_prefix("#![allow("))?;
+        .or_else(|| compact.strip_prefix("#![allow("))
+        .or_else(|| compact.strip_prefix("#[expect("))
+        .or_else(|| compact.strip_prefix("#![expect("))?;
     rest.strip_suffix(")]")
 }
 
@@ -445,12 +710,12 @@ fn check_rust_macro(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
                 if parts.len() >= 2 {
                     let lhs = remove_whitespace(&parts[0]);
                     let rhs = remove_whitespace(&parts[1]);
-                    if !lhs.is_empty() && lhs == rhs {
+                    if !lhs.is_empty() && lhs == rhs && is_pure_ident_or_literal(&lhs) {
                         ctx.push(
                             node,
                             "rust.tautological_assert",
                             Severity::High,
-                            "Tautological `assert_eq!(x, x)` compares identical expressions.",
+                            "Tautological `assert_eq!(x, x)` compares identical pure expressions.",
                         );
                     }
                 }
@@ -550,7 +815,7 @@ fn check_rust_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         return;
     };
     let callee = remove_whitespace(ctx.text(func));
-    if callee.ends_with("process::exit") {
+    if callee.ends_with("process::exit") || callee == "exit" {
         let Some(args) = node.child_by_field_name("arguments") else {
             return;
         };
@@ -559,7 +824,7 @@ fn check_rust_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
                 node,
                 "rust.test_process_exit",
                 Severity::High,
-                "Hardcoded `process::exit(0)` inside test code bypasses test assertions.",
+                "Hardcoded `process::exit(0)` / `exit(0)` inside test code bypasses test assertions.",
             );
         }
     }
@@ -583,13 +848,37 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
 
     if matches!(
         callee.as_str(),
-        "test.skip" | "it.skip" | "describe.skip" | "xit" | "xdescribe"
+        "test.skip"
+            | "it.skip"
+            | "describe.skip"
+            | "xit"
+            | "xtest"
+            | "xdescribe"
+            | "test.todo"
+            | "it.todo"
+            | "test.only"
+            | "it.only"
+            | "describe.only"
     ) {
         ctx.push(
             node,
             "ts.test_skip",
             Severity::High,
-            "Skipped test (`test.skip` / `it.skip` / `describe.skip` / `xit` / `xdescribe`).",
+            "Skipped/focused/todo test (`*.skip`, `*.only`, `*.todo`, `xit`, `xtest`, `xdescribe`).",
+        );
+        return;
+    }
+
+    // Empty TS/JS test callback: `test("x", () => {})` or `it("x", function() {})`.
+    if matches!(callee.as_str(), "test" | "it")
+        && let Some(args) = node.child_by_field_name("arguments")
+        && has_empty_ts_test_callback(args)
+    {
+        ctx.push(
+            node,
+            "ts.empty_test_body",
+            Severity::High,
+            "Empty `test(...)` / `it(...)` callback contains no assertions.",
         );
         return;
     }
@@ -607,7 +896,7 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         return;
     }
 
-    // expect(true).toBe(true) / expect(x).toBe(x)
+    // expect(true).toBe(true) / expect(x).toBe(x) (pure identifiers/literals only)
     if func.kind() == "member_expression"
         && let (Some(obj), Some(prop), Some(args)) = (
             func.child_by_field_name("object"),
@@ -626,6 +915,7 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
         && let Some(lhs) = first_call_arg(ctx, expect_args)
         && !lhs.is_empty()
         && lhs == rhs
+        && is_pure_ident_or_literal(&lhs)
     {
         ctx.push(
             node,
@@ -650,17 +940,62 @@ fn check_ts_call(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     }
 }
 
+fn has_empty_ts_test_callback(args_node: Node<'_>) -> bool {
+    let mut cursor = args_node.walk();
+    let named_args: Vec<Node<'_>> = args_node
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect();
+    let Some(&callback) = named_args.get(1) else {
+        return false;
+    };
+    if !matches!(
+        callback.kind(),
+        "arrow_function" | "function_expression" | "function"
+    ) {
+        return false;
+    }
+    let Some(body) = callback.child_by_field_name("body") else {
+        return false;
+    };
+    if body.kind() != "statement_block" {
+        return false;
+    }
+    let mut body_cursor = body.walk();
+    !body
+        .named_children(&mut body_cursor)
+        .any(|c| c.kind() != "comment")
+}
+
 fn check_ts_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
-    let lower = ctx.text(node).to_ascii_lowercase();
-    if lower.contains("@ts-ignore")
-        || lower.contains("@ts-nocheck")
-        || lower.contains("eslint-disable")
-    {
+    let text = ctx.text(node).trim();
+    let body = if let Some(rest) = text.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("/*") {
+        rest.strip_suffix("*/").unwrap_or(rest)
+    } else {
+        text
+    };
+
+    let is_directive = body.lines().any(|line| {
+        let cleaned = line
+            .trim()
+            .trim_start_matches('*')
+            .trim()
+            .to_ascii_lowercase();
+        cleaned.starts_with("@ts-ignore")
+            || cleaned.starts_with("@ts-expect-error")
+            || cleaned.starts_with("@ts-nocheck")
+            || cleaned.starts_with("eslint-disable")
+            || cleaned.starts_with("biome-ignore")
+    });
+
+    if is_directive {
         ctx.push(
             node,
             "ts.lint_suppression",
             Severity::Medium,
-            "Comment suppresses TypeScript type-checking or ESLint diagnostics.",
+            "Comment suppresses TypeScript type-checking, ESLint, or Biome diagnostics.",
         );
     }
 }
@@ -718,6 +1053,16 @@ fn check_python_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         return;
     };
 
+    if matches!(callee.as_str(), "pytest.skip" | "self.skipTest") {
+        ctx.push(
+            node,
+            "python.test_skip",
+            Severity::High,
+            "Runtime test skip (`pytest.skip()` / `self.skipTest()`) bypasses test assertions.",
+        );
+        return;
+    }
+
     if callee == "self.assertTrue" && first_call_arg(ctx, args).as_deref() == Some("True") {
         ctx.push(
             node,
@@ -728,22 +1073,32 @@ fn check_python_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         return;
     }
 
-    if (ctx.is_test_file || in_test_ctx)
-        && matches!(callee.as_str(), "os._exit" | "sys.exit")
-        && first_call_arg(ctx, args).as_deref() == Some("0")
-    {
-        ctx.push(
-            node,
-            "python.test_process_exit",
-            Severity::High,
-            "Hardcoded `os._exit(0)` / `sys.exit(0)` inside test code bypasses test assertions.",
-        );
+    if ctx.is_test_file || in_test_ctx {
+        let first_arg = first_call_arg(ctx, args);
+        let is_zero_exit = (callee == "os._exit" && first_arg.as_deref() == Some("0"))
+            || (callee == "sys.exit" && (first_arg.is_none() || first_arg.as_deref() == Some("0")));
+        if is_zero_exit {
+            ctx.push(
+                node,
+                "python.test_process_exit",
+                Severity::High,
+                "Hardcoded `os._exit(0)` / `sys.exit(0)` / `sys.exit()` inside test code bypasses test assertions.",
+            );
+        }
     }
 }
 
 fn check_python_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
-    let lower = ctx.text(node).to_ascii_lowercase();
-    if lower.contains("noqa") || lower.contains("type: ignore") || lower.contains("type:ignore") {
+    let text = ctx.text(node).trim();
+    let body = text
+        .strip_prefix('#')
+        .unwrap_or(text)
+        .trim()
+        .to_ascii_lowercase();
+    if body.starts_with("noqa")
+        || body.starts_with("type: ignore")
+        || body.starts_with("type:ignore")
+    {
         ctx.push(
             node,
             "python.lint_suppression",
@@ -768,22 +1123,28 @@ fn check_python_except(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
 
     let is_broad = match exc_type.as_deref() {
         None => true,
-        Some(t) => {
-            t == "Exception"
-                || t.starts_with("Exceptionas")
-                || t == "BaseException"
-                || t.starts_with("BaseExceptionas")
-        }
+        Some(t) => is_broad_python_exception_spec(t),
     };
 
-    if is_broad && block_node.is_some_and(|b| is_python_pass_only_block(ctx, b)) {
+    if is_broad && block_node.is_some_and(|b| is_python_stub_only_block(ctx, b)) {
         ctx.push(
             node,
             "python.broad_except_pass",
             Severity::Medium,
-            "Broad `except: pass` / `except Exception: pass` silently swallows errors.",
+            "Broad `except: pass` / `except Exception: ...` silently swallows errors.",
         );
     }
+}
+
+fn is_broad_python_exception_spec(compact: &str) -> bool {
+    let without_as = compact.split("as").next().unwrap_or(compact);
+    let inner = without_as
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(without_as);
+    inner
+        .split(',')
+        .any(|part| matches!(part.trim(), "Exception" | "BaseException"))
 }
 
 fn check_python_raise(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
@@ -801,34 +1162,75 @@ fn check_python_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
-    if is_python_pass_only_block(ctx, body) {
+    if is_python_abstract_or_protocol_method(ctx, node) {
+        return;
+    }
+    if is_python_stub_only_block(ctx, body) {
         ctx.push(
             node,
             "python.stub_pass_body",
             Severity::High,
-            "Function body consists solely of `pass` stub.",
+            "Function body consists solely of a `pass` or `...` stub.",
         );
     }
 }
 
-fn is_python_pass_only_block(ctx: &WalkCtx<'_>, block: Node<'_>) -> bool {
+fn is_python_abstract_or_protocol_method(ctx: &WalkCtx<'_>, func_node: Node<'_>) -> bool {
+    // Exclude `@abstractmethod` and `@overload` decorated functions.
+    if let Some(parent) = func_node.parent()
+        && parent.kind() == "decorated_definition"
+    {
+        let mut cursor = parent.walk();
+        for child in parent.named_children(&mut cursor) {
+            if child.kind() == "decorator" {
+                let text = remove_whitespace(ctx.text(child));
+                if text.contains("abstractmethod") || text.contains("overload") {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Exclude methods inside `class Foo(Protocol):`.
+    let mut anc = func_node.parent();
+    while let Some(node) = anc {
+        if node.kind() == "class_definition"
+            && let Some(supers) = node.child_by_field_name("superclasses")
+        {
+            let text = ctx.text(supers);
+            if text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|ident| ident == "Protocol")
+            {
+                return true;
+            }
+        }
+        anc = node.parent();
+    }
+    false
+}
+
+fn is_python_stub_only_block(ctx: &WalkCtx<'_>, block: Node<'_>) -> bool {
     let mut cursor = block.walk();
-    let mut saw_pass = false;
+    let mut saw_stub = false;
     for child in block.named_children(&mut cursor) {
         match child.kind() {
             "comment" => continue,
-            "pass_statement" => saw_pass = true,
+            "pass_statement" => saw_stub = true,
             "expression_statement" => {
                 let text = ctx.text(child).trim();
-                if text == "..." || is_python_docstring(text) {
+                if text == "..." {
+                    saw_stub = true;
+                } else if is_python_docstring(text) {
                     continue;
+                } else {
+                    return false;
                 }
-                return false;
             }
             _ => return false,
         }
     }
-    saw_pass
+    saw_stub
 }
 
 fn is_python_docstring(text: &str) -> bool {
@@ -852,7 +1254,9 @@ fn check_go_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
         return;
     };
     let callee = remove_whitespace(ctx.text(func));
-    if callee.ends_with(".Skip") || callee.ends_with(".SkipNow") || callee.ends_with(".Skipf") {
+    if (ctx.is_test_file || in_test_ctx)
+        && (callee.ends_with(".Skip") || callee.ends_with(".SkipNow") || callee.ends_with(".Skipf"))
+    {
         ctx.push(
             node,
             "go.test_skip",
@@ -877,6 +1281,9 @@ fn check_go_call(ctx: &mut WalkCtx<'_>, node: Node<'_>, in_test_ctx: bool) {
 }
 
 fn check_go_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
+    if !ctx.is_test_file && !has_go_testing_t_param(ctx, node) {
+        return;
+    }
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -900,19 +1307,61 @@ fn check_go_function(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
     }
 }
 
+fn has_go_testing_t_param(ctx: &WalkCtx<'_>, fn_node: Node<'_>) -> bool {
+    fn_node
+        .child_by_field_name("parameters")
+        .is_some_and(|p| remove_whitespace(ctx.text(p)).contains("*testing.T"))
+}
+
 fn check_go_comment(ctx: &mut WalkCtx<'_>, node: Node<'_>) {
-    let lower = ctx.text(node).to_ascii_lowercase();
-    if lower.contains("//nolint") || lower.contains("// nolint") {
-        ctx.push(
-            node,
-            "go.lint_suppression",
-            Severity::Medium,
-            "Comment suppresses Go linter diagnostics (`//nolint`).",
-        );
+    let text = ctx.text(node).trim();
+    if let Some(rest) = text.strip_prefix("//") {
+        let cleaned = rest.trim_start().to_ascii_lowercase();
+        if cleaned.starts_with("nolint") {
+            ctx.push(
+                node,
+                "go.lint_suppression",
+                Severity::Medium,
+                "Comment suppresses Go linter diagnostics (`//nolint`).",
+            );
+        }
     }
 }
 
 // ---- Shared helpers ----
+
+fn is_pure_ident_or_literal(compact: &str) -> bool {
+    if compact.is_empty() {
+        return false;
+    }
+    if matches!(compact, "true" | "false" | "null" | "undefined" | "None") {
+        return true;
+    }
+    // String or char literal without nested calls/operators.
+    if compact.len() >= 2
+        && ((compact.starts_with('"') && compact.ends_with('"'))
+            || (compact.starts_with('\'') && compact.ends_with('\'')))
+    {
+        return true;
+    }
+    // Numeric literal (int/float/hex).
+    if compact
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
+        && compact
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'-')
+    {
+        return true;
+    }
+    // Pure identifier / field path (no `(` or `[` calls/side-effects).
+    let first = compact.as_bytes()[0];
+    (first.is_ascii_alphabetic() || first == b'_')
+        && compact
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':'))
+}
 
 fn first_call_arg(ctx: &WalkCtx<'_>, args_node: Node<'_>) -> Option<String> {
     let mut cursor = args_node.walk();

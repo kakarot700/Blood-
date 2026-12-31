@@ -112,6 +112,10 @@ impl EphemeralCa {
             KeyUsagePurpose::DigitalSignature,
         ];
 
+        let now = time::OffsetDateTime::now_utc();
+        ca_params.not_before = now - time::Duration::hours(1);
+        ca_params.not_after = now + time::Duration::days(30);
+
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| ProxyError::Ca(format!("failed to generate ECDSA P-256 CA key: {e}")))?;
         let ca_cert = ca_params
@@ -220,6 +224,9 @@ impl EphemeralCa {
         leaf_params.distinguished_name = dn;
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = time::OffsetDateTime::now_utc();
+        leaf_params.not_before = now - time::Duration::hours(1);
+        leaf_params.not_after = now + time::Duration::days(7);
 
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| ProxyError::Ca(format!("failed to generate leaf key: {e}")))?;
@@ -249,7 +256,8 @@ impl EphemeralCa {
     }
 }
 
-/// Normalizes a hostname or authority string by stripping port and IPv6 brackets and lowercasing.
+/// Normalizes a hostname or authority string by stripping port, IPv6 brackets, trailing FQDN
+/// dot, and lowercasing.
 #[must_use]
 pub fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -259,12 +267,14 @@ pub fn normalize_host(raw: &str) -> String {
         return rest[..end].to_ascii_lowercase();
     }
     // Split host:port for non-IPv6 inputs.
-    if trimmed.matches(':').count() == 1
+    let without_port = if trimmed.matches(':').count() == 1
         && let Some((host, _port)) = trimmed.split_once(':')
     {
-        return host.to_ascii_lowercase();
-    }
-    trimmed.to_ascii_lowercase()
+        host
+    } else {
+        trimmed
+    };
+    without_port.trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]

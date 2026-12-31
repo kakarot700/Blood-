@@ -25,16 +25,23 @@ pub enum VcrMode {
     ReplayStrict,
 }
 
-/// Headers excluded from canonical request fingerprinting because they vary across runs or hops.
+/// Headers excluded from canonical request fingerprinting because they vary across runs or hops
+/// or contain sensitive credentials that must never be persisted in VCR artifacts/SQLite.
 const VOLATILE_HEADERS: &[&str] = &[
     "accept-encoding",
+    "api-key",
+    "authorization",
+    "cf-ray",
     "connection",
     "content-length",
+    "cookie",
     "date",
     "host",
+    "idempotency-key",
     "keep-alive",
     "proxy-authorization",
     "proxy-connection",
+    "set-cookie",
     "te",
     "traceparent",
     "tracestate",
@@ -43,9 +50,59 @@ const VOLATILE_HEADERS: &[&str] = &[
     "upgrade",
     "user-agent",
     "x-amzn-trace-id",
+    "x-api-key",
+    "x-correlation-id",
+    "x-goog-api-client",
+    "x-goog-api-key",
     "x-request-id",
-    "cf-ray",
 ];
+
+fn is_excluded_vcr_header(lower_name: &str) -> bool {
+    VOLATILE_HEADERS.contains(&lower_name) || lower_name.starts_with("x-stainless-")
+}
+
+/// Canonicalizes a request path + query string by sorting query parameters deterministically.
+fn canonicalize_path_and_query(raw: &str) -> String {
+    let Some((path, query)) = raw.split_once('?') else {
+        return raw.to_owned();
+    };
+    if query.is_empty() {
+        return path.to_owned();
+    }
+    let mut pairs: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+    pairs.sort_unstable();
+    format!("{path}?{}", pairs.join("&"))
+}
+
+fn canonicalize_json_value(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    sorted.insert(k.clone(), canonicalize_json_value(v));
+                }
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") || lower.contains("+json")
+        })
+}
 
 /// Canonicalized HTTP request identity used for deterministic VCR lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +127,7 @@ impl VcrRequestKey {
         let mut normalized_headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, value) in headers {
             let lower = name.as_str().to_ascii_lowercase();
-            if VOLATILE_HEADERS.contains(&lower.as_str()) {
+            if is_excluded_vcr_header(&lower) {
                 continue;
             }
             if let Ok(val_str) = value.to_str() {
@@ -84,12 +141,22 @@ impl VcrRequestKey {
             values.sort();
         }
 
+        let body_hash = if !body.is_empty()
+            && is_json_content_type(headers)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+            && let Ok(canonical_bytes) = serde_json::to_vec(&canonicalize_json_value(&val))
+        {
+            BlobHash::hash_bytes(&canonical_bytes)
+        } else {
+            BlobHash::hash_bytes(body)
+        };
+
         Self {
             method: method.to_ascii_uppercase(),
             host: normalize_host(host),
-            path: path.to_owned(),
+            path: canonicalize_path_and_query(path),
             normalized_headers,
-            body_hash: BlobHash::hash_bytes(body),
+            body_hash,
         }
     }
 
@@ -169,6 +236,18 @@ impl VcrCassette {
     #[must_use]
     pub fn len(&self) -> usize {
         self.ordered.len()
+    }
+
+    /// Returns the number of unconsumed exchanges still queued for replay.
+    #[must_use]
+    pub fn remaining_len(&self) -> usize {
+        self.queues.values().map(VecDeque::len).sum()
+    }
+
+    /// Returns the number of exchanges replayed so far.
+    #[must_use]
+    pub fn replayed_count(&self) -> usize {
+        self.ordered.len().saturating_sub(self.remaining_len())
     }
 
     /// Returns true if no exchanges have been recorded.

@@ -1,17 +1,25 @@
 //! MCP stdio proxy: wraps a child process's newline-delimited JSON-RPC stdin/stdout
 //! (or arbitrary async streams) to intercept, policy-check, record, mask, and replay MCP calls.
+//!
+//! Uses concurrent bidirectional forwarding with a pending-ID `HashMap<JsonRpcId, JsonRpcRequest>`
+//! so server-initiated notifications/requests (`notifications/progress`, etc.) and out-of-order
+//! pipelined responses work cleanly without deadlocking or crashing.
 
 use crate::error::{McpError, Result};
 use crate::protocol::{
     JsonRpcId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpCassette, PolicyDecision,
-    evaluate_policy, mask_response_secrets, record_mcp_call_step, record_mcp_result_step,
+    evaluate_policy, mask_request_secrets, mask_response_secrets, record_mcp_call_step_masked,
+    record_mcp_result_step,
 };
 use blood_core::PolicyRule;
 use blood_proxy::{PhantomVault, VcrMode};
 use blood_store::BloodStore;
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::process::Command;
 
 /// Configuration for the MCP stdio proxy.
@@ -45,12 +53,12 @@ pub struct StdioProxyStats {
     pub vcr_replayed: usize,
 }
 
-/// Proxies newline-delimited JSON-RPC 2.0 messages between a client stream pair and an optional
-/// MCP server stream pair (in `VcrMode::ReplayStrict`, `server` may be `None`).
+/// Proxies newline-delimited JSON-RPC 2.0 messages concurrently between a client stream pair and
+/// an optional MCP server stream pair (in `VcrMode::ReplayStrict`, `server` may be `None`).
 pub async fn proxy_stdio_streams<CR, CW, SR, SW>(
     client_in: CR,
     mut client_out: CW,
-    mut server: Option<(SR, SW)>,
+    server: Option<(SR, SW)>,
     config: StdioProxyConfig,
 ) -> Result<StdioProxyStats>
 where
@@ -62,124 +70,350 @@ where
     let mut stats = StdioProxyStats::default();
     let mut client_lines = client_in.lines();
 
-    while let Some(line) = client_lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let msg = JsonRpcMessage::parse(trimmed)?;
-        let JsonRpcMessage::Request(req) = msg else {
-            // Forward non-request messages verbatim if a server is attached.
-            if let Some((_, ref mut server_in)) = server {
-                write_json_line(server_in, trimmed).await?;
-            }
-            continue;
-        };
-
-        stats.requests_seen += 1;
-
-        // 1. Policy check.
-        if let PolicyDecision::Deny { rule_id, reason } = evaluate_policy(&req, &config.policies) {
-            stats.policy_blocked += 1;
-            if let Some(id) = req.id.clone() {
-                let err_resp = JsonRpcResponse::err(
-                    id,
-                    -32003,
-                    format!("blocked by policy '{rule_id}': {reason}"),
-                    None,
-                );
-                let serialized = serde_json::to_string(&err_resp)?;
-                write_json_line(&mut client_out, &serialized).await?;
-            }
-            continue;
-        }
-
-        // 2. Record outbound MCP call step if BloodStore is attached.
-        if let Some(store_arc) = &config.store
-            && let Ok(mut store) = store_arc.lock()
-        {
-            let _ = record_mcp_call_step(&mut store, &req)?;
-        }
-
-        // 3. Hermetic replay mode: zero child process / upstream I/O.
-        if config.vcr_mode == VcrMode::ReplayStrict {
-            if req.is_notification() {
+    // Hermetic replay path: no server stream needed.
+    if config.vcr_mode == VcrMode::ReplayStrict {
+        while let Some(line) = client_lines.next_line().await? {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let replayed = config
-                .cassette
-                .lock()
-                .map_err(|_| McpError::Stdio("cassette lock poisoned".to_owned()))?
-                .replay(&req);
+            let msg = JsonRpcMessage::parse(trimmed)?;
+            handle_replay_message(msg, &mut client_out, &config, &mut stats).await?;
+        }
+        client_out.flush().await?;
+        return Ok(stats);
+    }
 
-            let resp = match replayed {
-                Some(r) => {
-                    stats.vcr_replayed += 1;
-                    r
+    let Some((server_out, mut server_in)) = server else {
+        return Err(McpError::Stdio(
+            "no MCP server attached outside ReplayStrict mode".to_owned(),
+        ));
+    };
+
+    let mut server_lines = server_out.lines();
+    let mut pending: HashMap<JsonRpcId, JsonRpcRequest> = HashMap::new();
+    let mut client_eof = false;
+    let mut server_eof = false;
+
+    while !server_eof && !(client_eof && pending.is_empty()) {
+        tokio::select! {
+            res = client_lines.next_line(), if !client_eof => {
+                match res? {
+                    Some(line) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let msg = JsonRpcMessage::parse(trimmed)?;
+                        handle_client_message(
+                            msg,
+                            trimmed,
+                            &mut client_out,
+                            &mut server_in,
+                            &mut pending,
+                            &config,
+                            &mut stats,
+                        ).await?;
+                    }
+                    None => {
+                        client_eof = true;
+                        let _ = server_in.shutdown().await;
+                    }
                 }
-                None => JsonRpcResponse::err(
-                    req.id.clone().unwrap_or(JsonRpcId::Null),
-                    -32001,
-                    format!(
-                        "hermetic MCP VCR miss for '{}' (fingerprint {})",
-                        req.method,
-                        req.vcr_fingerprint()
-                    ),
-                    None,
-                ),
-            };
-            let serialized = serde_json::to_string(&resp)?;
-            write_json_line(&mut client_out, &serialized).await?;
-            stats.responses_forwarded += 1;
-            continue;
+            }
+            res = server_lines.next_line(), if !server_eof => {
+                match res? {
+                    Some(line) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let msg = JsonRpcMessage::parse(trimmed)?;
+                        handle_server_message(
+                            msg,
+                            &mut client_out,
+                            &mut pending,
+                            &config,
+                            &mut stats,
+                        ).await?;
+                    }
+                    None => {
+                        server_eof = true;
+                    }
+                }
+            }
         }
-
-        // 4. Live forwarding to attached MCP server.
-        let Some((ref mut server_out, ref mut server_in)) = server else {
-            return Err(McpError::Stdio(
-                "no MCP server attached outside ReplayStrict mode".to_owned(),
-            ));
-        };
-
-        let req_line = serde_json::to_string(&req)?;
-        write_json_line(server_in, &req_line).await?;
-
-        if req.is_notification() {
-            continue;
-        }
-
-        let Some(resp_line) = read_non_empty_line(server_out).await? else {
-            return Err(McpError::Stdio(
-                "MCP server closed stdout before sending response".to_owned(),
-            ));
-        };
-
-        let resp_msg = JsonRpcMessage::parse(&resp_line)?;
-        let JsonRpcMessage::Response(raw_resp) = resp_msg else {
-            return Err(McpError::Protocol(
-                "expected JSON-RPC response from MCP server".to_owned(),
-            ));
-        };
-
-        let vault_snapshot = config
-            .vault
-            .as_ref()
-            .and_then(|v| v.lock().ok().map(|g| g.clone()));
-
-        let final_resp =
-            record_and_mask_response(&req, &raw_resp, vault_snapshot.as_ref(), &config)?;
-        let out_line = serde_json::to_string(&final_resp)?;
-        write_json_line(&mut client_out, &out_line).await?;
-        stats.responses_forwarded += 1;
     }
 
     client_out.flush().await?;
     Ok(stats)
 }
 
-/// Spawns an MCP server child process with piped stdio and proxies `client_in`/`client_out`
-/// through [`proxy_stdio_streams`].
+async fn handle_replay_message<CW: AsyncWrite + Unpin>(
+    msg: JsonRpcMessage,
+    client_out: &mut CW,
+    config: &StdioProxyConfig,
+    stats: &mut StdioProxyStats,
+) -> Result<()> {
+    match msg {
+        JsonRpcMessage::Request(req) => {
+            if let Some(resp) = process_replay_request(req, config, stats)? {
+                let serialized = serde_json::to_string(&resp)?;
+                write_json_line(client_out, &serialized).await?;
+            }
+        }
+        JsonRpcMessage::Batch(items) => {
+            let mut responses = Vec::new();
+            for item in items {
+                if let JsonRpcMessage::Request(req) = item
+                    && let Some(resp) = process_replay_request(req, config, stats)?
+                {
+                    responses.push(resp);
+                }
+            }
+            if !responses.is_empty() {
+                let serialized = serde_json::to_string(&responses)?;
+                write_json_line(client_out, &serialized).await?;
+            }
+        }
+        JsonRpcMessage::Response(_) => {}
+    }
+    Ok(())
+}
+
+fn process_replay_request(
+    req: JsonRpcRequest,
+    config: &StdioProxyConfig,
+    stats: &mut StdioProxyStats,
+) -> Result<Option<JsonRpcResponse>> {
+    stats.requests_seen += 1;
+
+    if let PolicyDecision::Deny { rule_id, reason } = evaluate_policy(&req, &config.policies) {
+        stats.policy_blocked += 1;
+        return Ok(req.id.map(|id| {
+            JsonRpcResponse::err(
+                id,
+                -32003,
+                format!("blocked by policy '{rule_id}': {reason}"),
+                None,
+            )
+        }));
+    }
+
+    let vault_snapshot = snapshot_vault(config);
+    if let Some(store_arc) = &config.store
+        && let Ok(mut store) = store_arc.lock()
+    {
+        let _ = record_mcp_call_step_masked(&mut store, &req, vault_snapshot.as_ref())?;
+    }
+
+    if req.is_notification() {
+        return Ok(None);
+    }
+
+    let replayed = config
+        .cassette
+        .lock()
+        .map_err(|_| McpError::Stdio("cassette lock poisoned".to_owned()))?
+        .replay(&req);
+
+    let resp = match replayed {
+        Some(r) => {
+            stats.vcr_replayed += 1;
+            r
+        }
+        None => JsonRpcResponse::err(
+            req.id.clone().unwrap_or(JsonRpcId::Null),
+            -32001,
+            format!(
+                "hermetic MCP VCR miss for '{}' (fingerprint {})",
+                req.method,
+                req.vcr_fingerprint()
+            ),
+            None,
+        ),
+    };
+    stats.responses_forwarded += 1;
+    Ok(Some(resp))
+}
+
+async fn handle_client_message<CW: AsyncWrite + Unpin, SW: AsyncWrite + Unpin>(
+    msg: JsonRpcMessage,
+    raw_trimmed: &str,
+    client_out: &mut CW,
+    server_in: &mut SW,
+    pending: &mut HashMap<JsonRpcId, JsonRpcRequest>,
+    config: &StdioProxyConfig,
+    stats: &mut StdioProxyStats,
+) -> Result<()> {
+    match msg {
+        JsonRpcMessage::Response(_) => {
+            // Client replying to a server-initiated JSON-RPC request: forward verbatim.
+            write_json_line(server_in, raw_trimmed).await?;
+        }
+        JsonRpcMessage::Request(req) => {
+            if let Some(forward_req) =
+                prepare_live_request(req, client_out, pending, config, stats).await?
+            {
+                let req_line = serde_json::to_string(&forward_req)?;
+                write_json_line(server_in, &req_line).await?;
+            }
+        }
+        JsonRpcMessage::Batch(items) => {
+            let mut to_forward = Vec::new();
+            let mut blocked_resps = Vec::new();
+            for item in items {
+                match item {
+                    JsonRpcMessage::Request(req) => {
+                        stats.requests_seen += 1;
+                        if let PolicyDecision::Deny { rule_id, reason } =
+                            evaluate_policy(&req, &config.policies)
+                        {
+                            stats.policy_blocked += 1;
+                            if let Some(id) = req.id {
+                                blocked_resps.push(JsonRpcResponse::err(
+                                    id,
+                                    -32003,
+                                    format!("blocked by policy '{rule_id}': {reason}"),
+                                    None,
+                                ));
+                            }
+                            continue;
+                        }
+                        let vault_snapshot = snapshot_vault(config);
+                        if let Some(store_arc) = &config.store
+                            && let Ok(mut store) = store_arc.lock()
+                        {
+                            let _ = record_mcp_call_step_masked(
+                                &mut store,
+                                &req,
+                                vault_snapshot.as_ref(),
+                            )?;
+                        }
+                        if let Some(id) = req.id.clone() {
+                            pending.insert(id, req.clone());
+                        }
+                        to_forward.push(serde_json::to_value(&req)?);
+                    }
+                    JsonRpcMessage::Response(resp) => {
+                        to_forward.push(serde_json::to_value(&resp)?);
+                    }
+                    JsonRpcMessage::Batch(_) => {}
+                }
+            }
+            if !blocked_resps.is_empty() {
+                let err_line = serde_json::to_string(&blocked_resps)?;
+                write_json_line(client_out, &err_line).await?;
+            }
+            if !to_forward.is_empty() {
+                let batch_line = serde_json::to_string(&to_forward)?;
+                write_json_line(server_in, &batch_line).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_live_request<CW: AsyncWrite + Unpin>(
+    req: JsonRpcRequest,
+    client_out: &mut CW,
+    pending: &mut HashMap<JsonRpcId, JsonRpcRequest>,
+    config: &StdioProxyConfig,
+    stats: &mut StdioProxyStats,
+) -> Result<Option<JsonRpcRequest>> {
+    stats.requests_seen += 1;
+
+    if let PolicyDecision::Deny { rule_id, reason } = evaluate_policy(&req, &config.policies) {
+        stats.policy_blocked += 1;
+        if let Some(id) = req.id {
+            let err_resp = JsonRpcResponse::err(
+                id,
+                -32003,
+                format!("blocked by policy '{rule_id}': {reason}"),
+                None,
+            );
+            let serialized = serde_json::to_string(&err_resp)?;
+            write_json_line(client_out, &serialized).await?;
+        }
+        return Ok(None);
+    }
+
+    let vault_snapshot = snapshot_vault(config);
+    if let Some(store_arc) = &config.store
+        && let Ok(mut store) = store_arc.lock()
+    {
+        let _ = record_mcp_call_step_masked(&mut store, &req, vault_snapshot.as_ref())?;
+    }
+
+    if let Some(id) = req.id.clone() {
+        pending.insert(id, req.clone());
+    }
+    Ok(Some(req))
+}
+
+async fn handle_server_message<CW: AsyncWrite + Unpin>(
+    msg: JsonRpcMessage,
+    client_out: &mut CW,
+    pending: &mut HashMap<JsonRpcId, JsonRpcRequest>,
+    config: &StdioProxyConfig,
+    stats: &mut StdioProxyStats,
+) -> Result<()> {
+    let vault_snapshot = snapshot_vault(config);
+    match msg {
+        JsonRpcMessage::Response(raw_resp) => {
+            let final_resp = if let Some(req) = pending.remove(&raw_resp.id) {
+                record_and_mask_response(&req, &raw_resp, vault_snapshot.as_ref(), config)?
+            } else {
+                mask_response_secrets(&raw_resp, vault_snapshot.as_ref())?
+            };
+            let out_line = serde_json::to_string(&final_resp)?;
+            write_json_line(client_out, &out_line).await?;
+            stats.responses_forwarded += 1;
+        }
+        JsonRpcMessage::Request(server_req) => {
+            // Server-initiated notification (e.g. `notifications/progress`) or server-to-client
+            // request (e.g. `sampling/createMessage`): mask secrets and forward cleanly.
+            let masked_req = mask_request_secrets(&server_req, vault_snapshot.as_ref())?;
+            let out_line = serde_json::to_string(&masked_req)?;
+            write_json_line(client_out, &out_line).await?;
+        }
+        JsonRpcMessage::Batch(items) => {
+            let mut out_items = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    JsonRpcMessage::Response(raw_resp) => {
+                        let final_resp = if let Some(req) = pending.remove(&raw_resp.id) {
+                            record_and_mask_response(
+                                &req,
+                                &raw_resp,
+                                vault_snapshot.as_ref(),
+                                config,
+                            )?
+                        } else {
+                            mask_response_secrets(&raw_resp, vault_snapshot.as_ref())?
+                        };
+                        stats.responses_forwarded += 1;
+                        out_items.push(serde_json::to_value(&final_resp)?);
+                    }
+                    JsonRpcMessage::Request(server_req) => {
+                        let masked_req =
+                            mask_request_secrets(&server_req, vault_snapshot.as_ref())?;
+                        out_items.push(serde_json::to_value(&masked_req)?);
+                    }
+                    JsonRpcMessage::Batch(_) => {}
+                }
+            }
+            if !out_items.is_empty() {
+                let out_line = serde_json::to_string(&out_items)?;
+                write_json_line(client_out, &out_line).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Spawns an MCP server child process with piped stdin/stdout/stderr (masking any secrets written
+/// to child stderr) and proxies `client_in`/`client_out` through [`proxy_stdio_streams`].
 pub async fn run_stdio_child_proxy<CR, CW>(
     program: &str,
     args: &[String],
@@ -202,7 +436,7 @@ where
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| McpError::Stdio(format!("failed to spawn MCP server '{program}': {e}")))?;
 
@@ -214,6 +448,41 @@ where
         .stdout
         .take()
         .ok_or_else(|| McpError::Stdio("failed to capture child stdout".to_owned()))?;
+    let child_stderr = child.stderr.take();
+
+    let stderr_mask = snapshot_vault(&config).and_then(|v| {
+        if v.is_empty() {
+            None
+        } else {
+            v.build_output_mask().ok()
+        }
+    });
+    let stderr_task = child_stderr.map(|mut err_reader| {
+        tokio::spawn(async move {
+            let mut sink = tokio::io::stderr();
+            let mut buf = [0u8; 4096];
+            let mut mask = stderr_mask;
+            while let Ok(n) = err_reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let out = match mask.as_mut() {
+                    Some(m) => m.push_chunk(&buf[..n]),
+                    None => buf[..n].to_vec(),
+                };
+                if !out.is_empty() {
+                    let _ = sink.write_all(&out).await;
+                }
+            }
+            if let Some(mut m) = mask {
+                let tail = m.finish();
+                if !tail.is_empty() {
+                    let _ = sink.write_all(&tail).await;
+                }
+            }
+            let _ = sink.flush().await;
+        })
+    });
 
     let stats = proxy_stdio_streams(
         client_in,
@@ -224,7 +493,17 @@ where
     .await?;
 
     let _ = child.wait().await;
+    if let Some(handle) = stderr_task {
+        let _ = handle.await;
+    }
     Ok(stats)
+}
+
+fn snapshot_vault(config: &StdioProxyConfig) -> Option<PhantomVault> {
+    config
+        .vault
+        .as_ref()
+        .and_then(|v| v.lock().ok().map(|g| g.clone()))
 }
 
 fn record_and_mask_response(
@@ -266,19 +545,4 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> R
     writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
-}
-
-async fn read_non_empty_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<String>> {
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        let n = reader.read_line(&mut buf).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = buf.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_owned()));
-        }
-    }
 }

@@ -4,10 +4,11 @@
 use crate::ca::normalize_host;
 use crate::error::{ProxyError, Result};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use base64::Engine as _;
 use hyper::HeaderMap;
 use hyper::header::HeaderValue;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// A single registered secret with its deterministic phantom token and allowed destination hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +114,27 @@ impl PhantomVault {
     /// phantom token is left untouched.
     #[must_use]
     pub fn inject_for_host(&self, host: &str, input: &str) -> InjectedText {
+        self.inject_for_host_with(host, input, |real| real.to_owned())
+    }
+
+    /// Replaces phantom tokens in a URL `path_and_query`, percent-encoding real secret values
+    /// so reserved characters (`&`, `=`, `?`, `#`, `%`, space, etc.) do not corrupt the URI.
+    #[must_use]
+    pub fn inject_url_for_host(&self, host: &str, path_and_query: &str) -> InjectedText {
+        self.inject_for_host_with(host, path_and_query, percent_encode_secret)
+    }
+
+    /// Replaces phantom tokens in a JSON request body, JSON-escaping substituted real secret
+    /// values so `"`, `\`, and control characters / newlines do not break JSON syntax.
+    #[must_use]
+    pub fn inject_json_for_host(&self, host: &str, json_body: &str) -> InjectedText {
+        self.inject_for_host_with(host, json_body, json_escape_string_contents)
+    }
+
+    fn inject_for_host_with<F>(&self, host: &str, input: &str, transform: F) -> InjectedText
+    where
+        F: Fn(&str) -> String,
+    {
         let normalized_host = normalize_host(host);
         let mut output = input.to_owned();
         let mut report = InjectionReport::default();
@@ -122,7 +144,8 @@ impl PhantomVault {
                 continue;
             }
             if host_matches_allowlist(&normalized_host, &entry.allowed_hosts) {
-                output = output.replace(&entry.phantom_token, &entry.real_value);
+                let replacement = transform(&entry.real_value);
+                output = output.replace(&entry.phantom_token, &replacement);
                 if !report.injected.contains(&entry.name) {
                     report.injected.push(entry.name.clone());
                 }
@@ -180,19 +203,73 @@ impl PhantomVault {
     }
 
     /// Builds a streaming `aho-corasick` output mask that redacts all registered real secret
-    /// values back to their deterministic phantom tokens across arbitrary chunk boundaries.
+    /// values (plus JSON-escaped, URL-encoded, and Base64 variants for secrets >= 6 bytes)
+    /// back to their deterministic phantom tokens across arbitrary chunk boundaries.
     pub fn build_output_mask(&self) -> Result<StreamOutputMask> {
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = self
-            .entries
-            .iter()
-            .map(|e| {
-                (
-                    e.real_value.as_bytes().to_vec(),
-                    e.phantom_token.as_bytes().to_vec(),
-                )
-            })
-            .collect();
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+
+        for entry in &self.entries {
+            let repl = entry.phantom_token.as_bytes().to_vec();
+            let raw = entry.real_value.as_bytes().to_vec();
+            if seen.insert(raw.clone()) {
+                pairs.push((raw, repl.clone()));
+            }
+
+            if entry.real_value.len() >= 6 {
+                let json_esc = json_escape_string_contents(&entry.real_value).into_bytes();
+                if seen.insert(json_esc.clone()) {
+                    pairs.push((json_esc, repl.clone()));
+                }
+
+                let url_enc = percent_encode_secret(&entry.real_value).into_bytes();
+                if seen.insert(url_enc.clone()) {
+                    pairs.push((url_enc, repl.clone()));
+                }
+
+                let b64_std = base64::engine::general_purpose::STANDARD
+                    .encode(entry.real_value.as_bytes())
+                    .into_bytes();
+                if seen.insert(b64_std.clone()) {
+                    pairs.push((b64_std, repl.clone()));
+                }
+
+                let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(entry.real_value.as_bytes())
+                    .into_bytes();
+                if seen.insert(b64_url.clone()) {
+                    pairs.push((b64_url, repl));
+                }
+            }
+        }
+
         StreamOutputMask::new(pairs)
+    }
+}
+
+/// Percent-encodes all bytes except RFC 3986 unreserved characters (`A-Za-z0-9-._~`).
+#[must_use]
+pub fn percent_encode_secret(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+/// JSON-escapes string contents without surrounding quotes.
+#[must_use]
+pub fn json_escape_string_contents(input: &str) -> String {
+    match serde_json::to_string(input) {
+        Ok(quoted) if quoted.len() >= 2 => quoted[1..quoted.len() - 1].to_owned(),
+        _ => input.to_owned(),
     }
 }
 

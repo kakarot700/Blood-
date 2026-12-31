@@ -75,6 +75,15 @@ pub const BLOCKED_SYSCALL_NAMES: &[&str] = &[
     "pivot_root",
     "settimeofday",
     "clock_settime",
+    "unshare",
+    "setns",
+    "chroot",
+    "process_vm_readv",
+    "process_vm_writev",
+    "open_by_handle_at",
+    "userfaultfd",
+    "io_uring_setup",
+    "keyctl",
 ];
 
 /// Safely probes host kernel capabilities without mutating process namespaces or requiring
@@ -272,11 +281,14 @@ fn arch_denied_syscalls() -> Result<(TargetArch, &'static [i64])> {
     #[cfg(target_arch = "x86_64")]
     {
         // Linux x86_64 syscall numbers (asm/unistd_64.h):
-        // ptrace=101, pivot_root=155, settimeofday=164, mount=165, umount2=166,
+        // ptrace=101, pivot_root=155, chroot=161, settimeofday=164, mount=165, umount2=166,
         // swapon=167, swapoff=168, reboot=169, init_module=175, delete_module=176,
-        // clock_settime=227, kexec_load=246, finit_module=313, kexec_file_load=320, bpf=321
+        // clock_settime=227, kexec_load=246, keyctl=250, unshare=272, open_by_handle_at=304,
+        // setns=308, process_vm_readv=310, process_vm_writev=311, finit_module=313,
+        // kexec_file_load=320, bpf=321, userfaultfd=323, io_uring_setup=425
         const X86_64_DENIED: &[i64] = &[
-            101, 155, 164, 165, 166, 167, 168, 169, 175, 176, 227, 246, 313, 320, 321,
+            101, 155, 161, 164, 165, 166, 167, 168, 169, 175, 176, 227, 246, 250, 272, 304, 308,
+            310, 311, 313, 320, 321, 323, 425,
         ];
         Ok((TargetArch::x86_64, X86_64_DENIED))
     }
@@ -284,12 +296,14 @@ fn arch_denied_syscalls() -> Result<(TargetArch, &'static [i64])> {
     #[cfg(target_arch = "aarch64")]
     {
         // Linux aarch64 syscall numbers (asm-generic/unistd.h):
-        // umount2=39, mount=40, pivot_root=41, kexec_load=104, init_module=105,
-        // delete_module=106, clock_settime=112, ptrace=117, reboot=142,
-        // settimeofday=170, swapon=224, swapoff=225, finit_module=273, bpf=280,
-        // kexec_file_load=294
+        // umount2=39, mount=40, pivot_root=41, chroot=51, unshare=97, kexec_load=104,
+        // init_module=105, delete_module=106, clock_settime=112, ptrace=117, reboot=142,
+        // settimeofday=170, keyctl=219, swapon=224, swapoff=225, open_by_handle_at=265,
+        // setns=268, process_vm_readv=270, process_vm_writev=271, finit_module=273, bpf=280,
+        // userfaultfd=282, kexec_file_load=294, io_uring_setup=425
         const AARCH64_DENIED: &[i64] = &[
-            39, 40, 41, 104, 105, 106, 112, 117, 142, 170, 224, 225, 273, 280, 294,
+            39, 40, 41, 51, 97, 104, 105, 106, 112, 117, 142, 170, 219, 224, 225, 265, 268, 270,
+            271, 273, 280, 282, 294, 425,
         ];
         Ok((TargetArch::aarch64, AARCH64_DENIED))
     }

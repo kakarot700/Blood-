@@ -6,6 +6,8 @@ use blood_core::{
     BlobHash, BloodConfig, BloodError, FileChange, FileChangeKind, FileEntry, Result, TreeManifest,
 };
 use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::overrides::{Override, OverrideBuilder};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -121,25 +123,82 @@ pub fn normalize_rel_path(rel: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-/// Walks `root` respecting `.gitignore` and always excluding `.blood/` and `.git/`.
+fn build_ignore_overrides(root: &Path, config: &BloodConfig) -> Result<Override> {
+    let mut ov = OverrideBuilder::new(root);
+    // Always exclude .blood and .git.
+    let _ = ov.add("!.blood");
+    let _ = ov.add("!.blood/**");
+    let _ = ov.add("!.git");
+    let _ = ov.add("!.git/**");
+    for pat in &config.ignore_patterns {
+        let trimmed = pat.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let negated = if let Some(stripped) = trimmed.strip_prefix('!') {
+            stripped.to_owned()
+        } else {
+            format!("!{trimmed}")
+        };
+        ov.add(&negated)
+            .map_err(|e| BloodError::Storage(format!("invalid ignore pattern '{trimmed}': {e}")))?;
+        // If pattern is a plain directory/name without glob/slash, also ignore descendants.
+        if !trimmed.contains('/') && !trimmed.contains('*') && !trimmed.starts_with('!') {
+            let _ = ov.add(&format!("!{trimmed}/**"));
+        }
+    }
+    ov.build()
+        .map_err(|e| BloodError::Storage(format!("failed to build ignore overrides: {e}")))
+}
+
+fn build_root_gitignore(root: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(root);
+    let gitignore_path = root.join(".gitignore");
+    if gitignore_path.is_file() {
+        let _ = builder.add(gitignore_path);
+    }
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+fn is_path_ignored(
+    root: &Path,
+    rel_path: &Path,
+    is_dir: bool,
+    overrides: &Override,
+    gitignore: &Gitignore,
+) -> bool {
+    if is_internal_excluded(rel_path) {
+        return true;
+    }
+    if overrides.matched(rel_path, is_dir).is_ignore() {
+        return true;
+    }
+    let full = root.join(rel_path);
+    gitignore
+        .matched_path_or_any_parents(&full, is_dir)
+        .is_ignore()
+}
+
+/// Walks `root` respecting `.gitignore`, `config.ignore_patterns` (including globs via
+/// `OverrideBuilder`), and always excluding `.blood/`, `.git/`, and symlinks.
 pub fn scan_workspace(root: &Path, config: &BloodConfig) -> Result<Vec<PathBuf>> {
-    let ignored_names: HashSet<String> = config.ignore_patterns.iter().cloned().collect();
-    let mut builder = WalkBuilder::new(root);
+    scan_subtree(root, root, config)
+}
+
+fn scan_subtree(root: &Path, target: &Path, config: &BloodConfig) -> Result<Vec<PathBuf>> {
+    let overrides = build_ignore_overrides(root, config)?;
+    let mut builder = WalkBuilder::new(target);
     builder
         .hidden(false)
+        .follow_links(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .require_git(false)
-        .filter_entry(move |entry| {
+        .overrides(overrides)
+        .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            if name == ".blood" || name == ".git" {
-                return false;
-            }
-            if entry.depth() > 0 && ignored_names.contains(name.as_ref()) {
-                return false;
-            }
-            true
+            name != ".blood" && name != ".git"
         });
 
     let mut files = Vec::new();
@@ -148,7 +207,7 @@ pub fn scan_workspace(root: &Path, config: &BloodConfig) -> Result<Vec<PathBuf>>
         let Some(ft) = entry.file_type() else {
             continue;
         };
-        if !ft.is_file() {
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
         let rel = entry
@@ -237,6 +296,8 @@ pub fn capture_snapshot(
 
     let manifest = match (previous_manifest, dirty_paths) {
         (Some(prev), Some(dirty)) => {
+            let overrides = build_ignore_overrides(root, config)?;
+            let gitignore = build_root_gitignore(root);
             let mut entries = prev.entries.clone();
             for rel_path in dirty {
                 if is_internal_excluded(rel_path) {
@@ -245,15 +306,59 @@ pub fn capture_snapshot(
                 let Ok(norm) = normalize_rel_path(rel_path) else {
                     continue;
                 };
-                let full_path = root.join(rel_path);
-                if full_path.is_file() {
-                    let (entry, wrote) = hash_and_store_file(&full_path, &norm, cas, config)?;
-                    if wrote {
-                        blobs_written += 1;
+                let full_path = root.join(&norm);
+                match fs::symlink_metadata(&full_path) {
+                    Ok(meta) => {
+                        let ft = meta.file_type();
+                        if ft.is_symlink() {
+                            // Never follow or archive symlinks; remove any prior entry at this path.
+                            entries.remove(&norm);
+                            continue;
+                        }
+                        if ft.is_dir() {
+                            let dir_prefix = format!("{norm}/");
+                            entries.retain(|k, _| !k.starts_with(&dir_prefix) && k != &norm);
+                            if is_path_ignored(root, Path::new(&norm), true, &overrides, &gitignore)
+                            {
+                                continue;
+                            }
+                            let sub_files = scan_subtree(root, &full_path, config)?;
+                            for sub_rel in sub_files {
+                                let sub_norm = normalize_rel_path(&sub_rel)?;
+                                let sub_full = root.join(&sub_norm);
+                                let (entry, wrote) =
+                                    hash_and_store_file(&sub_full, &sub_norm, cas, config)?;
+                                if wrote {
+                                    blobs_written += 1;
+                                }
+                                entries.insert(sub_norm, entry);
+                            }
+                        } else if ft.is_file() {
+                            if is_path_ignored(
+                                root,
+                                Path::new(&norm),
+                                false,
+                                &overrides,
+                                &gitignore,
+                            ) {
+                                entries.remove(&norm);
+                                continue;
+                            }
+                            let (entry, wrote) =
+                                hash_and_store_file(&full_path, &norm, cas, config)?;
+                            if wrote {
+                                blobs_written += 1;
+                            }
+                            entries.insert(norm, entry);
+                        } else {
+                            entries.remove(&norm);
+                        }
                     }
-                    entries.insert(norm, entry);
-                } else {
-                    entries.remove(&norm);
+                    Err(_) => {
+                        // Path no longer exists: remove exact file or any descendants if it was a dir.
+                        let dir_prefix = format!("{norm}/");
+                        entries.retain(|k, _| k != &norm && !k.starts_with(&dir_prefix));
+                    }
                 }
             }
             TreeManifest {
@@ -266,7 +371,7 @@ pub fn capture_snapshot(
             let mut entries = BTreeMap::new();
             for rel_path in paths {
                 let norm = normalize_rel_path(&rel_path)?;
-                let full_path = root.join(&rel_path);
+                let full_path = root.join(&norm);
                 let (entry, wrote) = hash_and_store_file(&full_path, &norm, cas, config)?;
                 if wrote {
                     blobs_written += 1;
@@ -300,7 +405,12 @@ fn hash_and_store_file(
     cas: &CasStore,
     config: &BloodConfig,
 ) -> Result<(FileEntry, bool)> {
-    let meta = fs::metadata(full_path)?;
+    let meta = fs::symlink_metadata(full_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(BloodError::InvalidPath(format!(
+            "refusing to archive symlink '{norm_path}'"
+        )));
+    }
     let size = meta.len();
     if usize::try_from(size).unwrap_or(usize::MAX) > config.max_blob_bytes {
         return Err(BloodError::Storage(format!(

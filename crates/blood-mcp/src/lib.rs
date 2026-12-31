@@ -11,6 +11,7 @@ pub use http::{HttpMcpProxy, HttpMcpProxyConfig, HttpMcpProxyHandle, MCP_SESSION
 pub use protocol::{
     JSONRPC_VERSION, JsonRpcErrorObject, JsonRpcId, JsonRpcMessage, JsonRpcRequest,
     JsonRpcResponse, MCP_ARTIFACT_KIND, McpCassette, McpExchange, McpMethod, PolicyDecision,
-    evaluate_policy, mask_response_secrets, record_mcp_call_step, record_mcp_result_step,
+    evaluate_policy, mask_json_value, mask_request_secrets, mask_response_secrets,
+    record_mcp_call_step, record_mcp_call_step_masked, record_mcp_result_step,
 };
 pub use stdio::{StdioProxyConfig, StdioProxyStats, proxy_stdio_streams, run_stdio_child_proxy};

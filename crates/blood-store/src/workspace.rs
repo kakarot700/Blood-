@@ -7,17 +7,20 @@ use crate::schema::{configure_connection, run_migrations};
 use crate::snapshot::{capture_snapshot, compute_tree_changes, normalize_rel_path, scan_workspace};
 use blood_core::{
     BlobHash, BloodConfig, BloodError, Branch, BranchId, FileChange, FileChangeKind, FileEntry,
-    LineProvenance, Result, Session, SessionId, Step, StepId, StepKind, TreeManifest, now_ms,
+    LineProvenance, Result, Session, SessionId, Step, StepId, StepKind, TreeManifest,
+    generate_prefixed_id, now_ms,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
-static ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Default mtime grace period (in seconds) during garbage collection so concurrently written
+/// blobs from other processes are never deleted before their SQLite transaction commits.
+pub const DEFAULT_GC_GRACE_SECS: u64 = 60;
 
 const BLOOD_DIR: &str = ".blood";
 const DB_FILE: &str = "blood.db";
@@ -140,7 +143,8 @@ impl BloodStore {
             blood_dir.join(OBJECTS_DIR),
             config.compression_level,
             config.compression_threshold_bytes,
-        );
+        )
+        .with_max_blob_bytes(config.max_blob_bytes as u64);
         cas.ensure_dir()?;
 
         let ts = now_ms();
@@ -203,7 +207,8 @@ impl BloodStore {
             blood_dir.join(OBJECTS_DIR),
             config.compression_level,
             config.compression_threshold_bytes,
-        );
+        )
+        .with_max_blob_bytes(config.max_blob_bytes as u64);
 
         Ok(Self {
             root: root.to_path_buf(),
@@ -298,26 +303,32 @@ impl BloodStore {
         payload: Option<&[u8]>,
         metadata_json: Option<&str>,
     ) -> Result<Step> {
-        let session = self.active_session()?;
-        let branch = self.get_branch_by_id(&session.active_branch)?;
-        let parent_step = branch
-            .head_step_id
-            .as_ref()
-            .map(|id| self.get_step(id))
-            .transpose()?;
-
         let payload_blob = match payload {
             Some(bytes) => Some(self.cas.put_bytes(bytes)?.0),
             None => None,
         };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+
+        let session = active_session_conn(&tx)?;
+        let branch = get_branch_by_id_conn(&tx, &session.active_branch)?;
+        let parent_step = branch
+            .head_step_id
+            .as_ref()
+            .map(|id| get_step_conn(&tx, id))
+            .transpose()?;
         let tree_blob = parent_step.as_ref().and_then(|s| s.tree_blob.clone());
+        let seq = next_seq_conn(&tx, &session.id)?;
 
         let step = Step {
             id: StepId::generate(),
             session_id: session.id.clone(),
             branch_id: branch.id.clone(),
             parent_step_id: branch.head_step_id.clone(),
-            seq: self.next_seq(&session.id)?,
+            seq,
             kind,
             timestamp_ms: now_ms(),
             summary: summary.to_owned(),
@@ -326,10 +337,6 @@ impl BloodStore {
             metadata_json: metadata_json.map(str::to_owned),
         };
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| BloodError::Storage(e.to_string()))?;
         insert_step_tx(&tx, &step)?;
         update_branch_head_tx(&tx, &branch.id, &step.id, &session.id, step.timestamp_ms)?;
         tx.commit()
@@ -346,9 +353,8 @@ impl BloodStore {
         kind: StepKind,
         dirty_paths: Option<&[PathBuf]>,
     ) -> Result<(Step, Vec<FileChange>)> {
-        let session = self.active_session()?;
-        let branch = self.get_branch_by_id(&session.active_branch)?;
-        let prev_manifest = match &branch.head_step_id {
+        let pre_branch = self.active_branch()?;
+        let prev_manifest = match &pre_branch.head_step_id {
             Some(head_id) => self.load_manifest_for_step(head_id)?,
             None => None,
         };
@@ -362,7 +368,6 @@ impl BloodStore {
         )?;
 
         let step_id = StepId::generate();
-        let seq = self.next_seq(&session.id)?;
         let ts = now_ms();
 
         // Pre-compute line provenance for added/modified UTF-8 files before opening the write tx.
@@ -387,7 +392,7 @@ impl BloodStore {
                 None => None,
             };
 
-            let prev_origins = match &branch.head_step_id {
+            let prev_origins = match &pre_branch.head_step_id {
                 Some(head_id) if prev_text_owned.is_some() => {
                     self.load_latest_line_origins(&change.path, head_id)?
                 }
@@ -403,6 +408,15 @@ impl BloodStore {
             provenance_batch.push((change.path.clone(), origins));
         }
 
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+
+        let session = active_session_conn(&tx)?;
+        let branch = get_branch_by_id_conn(&tx, &session.active_branch)?;
+        let seq = next_seq_conn(&tx, &session.id)?;
+
         let step = Step {
             id: step_id,
             session_id: session.id.clone(),
@@ -417,10 +431,6 @@ impl BloodStore {
             metadata_json: None,
         };
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| BloodError::Storage(e.to_string()))?;
         insert_step_tx(&tx, &step)?;
 
         for change in &snap.changes {
@@ -635,34 +645,40 @@ impl BloodStore {
         };
         let target_manifest = self.cas.get_manifest(&target_tree_hash)?;
 
+        // Re-validate every manifest key against path traversal and pre-verify every target blob
+        // before mutating a single byte of the working tree.
+        let mut verified_blobs: HashMap<String, Vec<u8>> =
+            HashMap::with_capacity(target_manifest.entries.len());
+        for (rel_path, target_entry) in &target_manifest.entries {
+            let norm = normalize_rel_path(Path::new(rel_path))?;
+            if norm != *rel_path {
+                return Err(BloodError::InvalidPath(format!(
+                    "non-canonical path in manifest: '{rel_path}'"
+                )));
+            }
+            let bytes = self.cas.get_bytes(&target_entry.blob_hash)?;
+            verified_blobs.insert(rel_path.clone(), bytes);
+        }
+
         let active_branch = self.active_branch()?;
         let head_manifest = match &active_branch.head_step_id {
             Some(head_id) => self.load_manifest_for_step(head_id)?,
             None => None,
         };
-        let working_manifest = self.scan_working_manifest_readonly()?;
-        let dirty_changes = compute_tree_changes(head_manifest.as_ref(), &working_manifest);
-
-        let mut conflicting_paths = Vec::new();
-        for change in &dirty_changes {
-            let work_hash = working_manifest
-                .entries
-                .get(&change.path)
-                .map(|e| &e.blob_hash);
-            let target_hash = target_manifest
-                .entries
-                .get(&change.path)
-                .map(|e| &e.blob_hash);
-
-            let conflicts = match change.kind {
-                FileChangeKind::Modified | FileChangeKind::Deleted => work_hash != target_hash,
-                FileChangeKind::Added => target_hash.is_some() && work_hash != target_hash,
-            };
-            if conflicts {
-                conflicting_paths.push(change.path.clone());
+        if let Some(head_m) = &head_manifest {
+            for rel_path in head_m.entries.keys() {
+                let norm = normalize_rel_path(Path::new(rel_path))?;
+                if norm != *rel_path {
+                    return Err(BloodError::InvalidPath(format!(
+                        "non-canonical path in HEAD manifest: '{rel_path}'"
+                    )));
+                }
             }
         }
-        conflicting_paths.sort();
+
+        let working_manifest = self.scan_working_manifest_readonly()?;
+        let conflicting_paths =
+            compute_rewind_conflicts(head_manifest.as_ref(), &working_manifest, &target_manifest);
 
         let mut stashed_step_id = None;
         if !conflicting_paths.is_empty() {
@@ -685,46 +701,15 @@ impl BloodStore {
             }
         }
 
-        // Apply target manifest to working tree.
-        let mut restored_files = 0_usize;
-        for (rel_path, target_entry) in &target_manifest.entries {
-            let needs_write = match working_manifest.entries.get(rel_path) {
-                Some(work_entry) => {
-                    work_entry.blob_hash != target_entry.blob_hash
-                        || work_entry.executable != target_entry.executable
-                }
-                None => true,
-            };
-            if needs_write {
-                let dest = self.root.join(rel_path);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let bytes = self.cas.get_bytes(&target_entry.blob_hash)?;
-                fs::write(&dest, &bytes)?;
-                apply_file_permissions(&dest, target_entry.mode, target_entry.executable)?;
-                restored_files += 1;
-            }
-        }
+        let (restored_files, removed_files) = sync_working_tree_to_manifest(
+            &self.root,
+            head_manifest.as_ref(),
+            &working_manifest,
+            &target_manifest,
+            &verified_blobs,
+        )?;
 
-        // Remove tracked files from HEAD that are absent in target_manifest.
-        let mut removed_files = 0_usize;
-        if let Some(head_m) = &head_manifest {
-            for rel_path in head_m.entries.keys() {
-                if !target_manifest.entries.contains_key(rel_path) {
-                    let full = self.root.join(rel_path);
-                    if full.is_file() {
-                        fs::remove_file(&full)?;
-                        prune_empty_parents(&full, &self.root);
-                        removed_files += 1;
-                    }
-                }
-            }
-        }
-
-        // Record rewind step pointing at target's tree_blob.
-        let session = self.active_session()?;
-        let branch = self.get_branch_by_id(&session.active_branch)?;
+        // Record rewind step pointing at target's tree_blob inside an IMMEDIATE transaction.
         let ts = now_ms();
         let meta = serde_json::json!({
             "target_step_id": target_step_id.as_str(),
@@ -733,12 +718,21 @@ impl BloodStore {
         })
         .to_string();
 
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+
+        let session = active_session_conn(&tx)?;
+        let branch = get_branch_by_id_conn(&tx, &session.active_branch)?;
+        let seq = next_seq_conn(&tx, &session.id)?;
+
         let rewind_step = Step {
             id: StepId::generate(),
             session_id: session.id.clone(),
             branch_id: branch.id.clone(),
             parent_step_id: branch.head_step_id.clone(),
-            seq: self.next_seq(&session.id)?,
+            seq,
             kind: StepKind::Rewind,
             timestamp_ms: ts,
             summary: format!("Rewind to {target_step_id}"),
@@ -747,10 +741,6 @@ impl BloodStore {
             metadata_json: Some(meta),
         };
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| BloodError::Storage(e.to_string()))?;
         insert_step_tx(&tx, &rewind_step)?;
         update_branch_head_tx(&tx, &branch.id, &rewind_step.id, &session.id, ts)?;
         tx.commit()
@@ -768,6 +758,9 @@ impl BloodStore {
 
     /// Creates a new logical Copy-on-Write branch pointing at `from_step` (or current HEAD)
     /// in O(1) without duplicating any CAS blobs.
+    ///
+    /// When `switch` is `true` and `from_step` has a different tree than current HEAD,
+    /// the working tree is synced to `from_step` with [`RewindMode::Safe`] conflict detection.
     pub fn fork(
         &mut self,
         new_branch_name: &str,
@@ -781,8 +774,71 @@ impl BloodStore {
             });
         }
 
-        let session = self.active_session()?;
-        if self.get_branch_by_name(new_branch_name).is_ok() {
+        // If switching to an explicit historical step whose tree differs from current HEAD,
+        // verify conflicts & sync the working tree before mutating SQLite branch pointers.
+        if switch && let Some(target_id) = from_step {
+            let _ = self.get_step(target_id)?;
+            let current_head = self.active_branch()?.head_step_id;
+            let current_tree = match &current_head {
+                Some(h) => self.resolve_tree_blob_for_step(h)?,
+                None => None,
+            };
+            let target_tree = self.resolve_tree_blob_for_step(target_id)?;
+            if target_tree != current_tree
+                && let Some(target_tree_hash) = target_tree
+            {
+                let target_manifest = self.cas.get_manifest(&target_tree_hash)?;
+                let mut verified_blobs = HashMap::with_capacity(target_manifest.entries.len());
+                for (rel_path, entry) in &target_manifest.entries {
+                    let norm = normalize_rel_path(Path::new(rel_path))?;
+                    if norm != *rel_path {
+                        return Err(BloodError::InvalidPath(format!(
+                            "non-canonical path in manifest: '{rel_path}'"
+                        )));
+                    }
+                    verified_blobs.insert(rel_path.clone(), self.cas.get_bytes(&entry.blob_hash)?);
+                }
+                let head_manifest = match &current_head {
+                    Some(h) => self.load_manifest_for_step(h)?,
+                    None => None,
+                };
+                let working_manifest = self.scan_working_manifest_readonly()?;
+                let conflicts = compute_rewind_conflicts(
+                    head_manifest.as_ref(),
+                    &working_manifest,
+                    &target_manifest,
+                );
+                if !conflicts.is_empty() {
+                    return Err(BloodError::RewindConflict {
+                        target_step: target_id.clone(),
+                        conflicting_paths: conflicts,
+                    });
+                }
+                let _ = sync_working_tree_to_manifest(
+                    &self.root,
+                    head_manifest.as_ref(),
+                    &working_manifest,
+                    &target_manifest,
+                    &verified_blobs,
+                )?;
+            }
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| BloodError::Storage(e.to_string()))?;
+
+        let session = active_session_conn(&tx)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM branches WHERE session_id = ?1 AND name = ?2)",
+                params![session.id.as_str(), new_branch_name],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| BloodError::Storage(e.to_string()))?
+            != 0;
+        if exists {
             return Err(BloodError::AlreadyExists {
                 entity: "branch",
                 id: new_branch_name.to_owned(),
@@ -791,11 +847,10 @@ impl BloodStore {
 
         let base_step_id = match from_step {
             Some(id) => {
-                // Verify target step exists.
-                let _ = self.get_step(id)?;
+                let _ = get_step_conn(&tx, id)?;
                 Some(id.clone())
             }
-            None => self.active_branch()?.head_step_id,
+            None => get_branch_by_id_conn(&tx, &session.active_branch)?.head_step_id,
         };
 
         let ts = now_ms();
@@ -808,10 +863,6 @@ impl BloodStore {
             created_at_ms: ts,
         };
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| BloodError::Storage(e.to_string()))?;
         tx.execute(
             "INSERT INTO branches (id, session_id, name, head_step_id, base_step_id, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -856,6 +907,24 @@ impl BloodStore {
                     id: "active branch has no steps".to_owned(),
                 })?,
         };
+
+        // Check the TreeManifest at start_step first so deleted, empty, and binary files are
+        // handled accurately rather than returning stale historical provenance.
+        if let Some(manifest) = self.load_manifest_for_step(&start_step)? {
+            let Some(entry) = manifest.entries.get(&norm_path) else {
+                return Err(BloodError::NotFound {
+                    entity: "file at step",
+                    id: norm_path,
+                });
+            };
+            if entry.size == 0 {
+                return Ok(Vec::new());
+            }
+            let bytes = self.cas.get_bytes(&entry.blob_hash)?;
+            if std::str::from_utf8(&bytes).is_err() {
+                return Ok(Vec::new());
+            }
+        }
 
         let Some(prov_step_id) = self.find_latest_provenance_step(&norm_path, &start_step)? else {
             return Err(BloodError::NotFound {
@@ -917,20 +986,44 @@ impl BloodStore {
     }
 
     /// Runs mark-and-sweep garbage collection over `.blood/objects/`, deleting blobs
-    /// not referenced in SQLite or any reachable tree manifest (unless `dry_run` is `true`).
+    /// not referenced in SQLite or any reachable tree manifest (unless `dry_run` is `true`),
+    /// skipping blobs newer than [`DEFAULT_GC_GRACE_SECS`] seconds for multi-process safety.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport> {
-        let reachable = self.collect_reachable_blobs()?;
-        let on_disk = self.cas.list_all_hashes()?;
+        self.gc_with_grace(dry_run, DEFAULT_GC_GRACE_SECS)
+    }
+
+    /// Runs mark-and-sweep garbage collection with an explicit mtime grace period (in seconds).
+    /// Pass `grace_secs = 0` to collect freshly written unreferenced blobs immediately.
+    pub fn gc_with_grace(&self, dry_run: bool, grace_secs: u64) -> Result<GcReport> {
+        // 1. Enumerate on-disk CAS blobs BEFORE opening the SQLite read snapshot so any blob
+        // written concurrently by another process after this point will not be falsely swept.
+        let on_disk = self.cas.list_all_hashes_with_mtime()?;
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(grace_secs);
+
+        // 2. Collect reachable blobs inside a single consistent SQLite read transaction.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| BloodError::Storage(format!("failed to open GC read transaction: {e}")))?;
+        let reachable = collect_reachable_blobs_conn(&tx, &self.cas)?;
+        let _ = tx.finish();
 
         let total_blobs_before = on_disk.len();
-        let total_bytes_before: u64 = on_disk.iter().map(|(_, sz)| *sz).sum();
+        let total_bytes_before: u64 = on_disk.iter().map(|(_, sz, _)| *sz).sum();
 
         let mut unreachable_blobs = 0_usize;
         let mut deleted_blobs = 0_usize;
         let mut reclaimed_bytes = 0_u64;
 
-        for (hash, size) in &on_disk {
+        for (hash, size, mtime) in &on_disk {
             if !reachable.contains(hash) {
+                if grace_secs > 0 {
+                    let age = now.duration_since(*mtime).unwrap_or(Duration::ZERO);
+                    if age < grace {
+                        continue;
+                    }
+                }
                 unreachable_blobs += 1;
                 if dry_run {
                     reclaimed_bytes += *size;
@@ -1061,8 +1154,7 @@ impl BloodStore {
         let session = self.active_session()?;
         let (blob_hash, _) = self.cas.put_bytes(data)?;
         let ts = now_ms();
-        let seq = ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let id = format!("art_{}_{}_{}", ts, seq, &blob_hash.as_str()[..12]);
+        let id = generate_prefixed_id("art");
         let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
         self.conn
@@ -1177,18 +1269,6 @@ impl BloodStore {
             })
     }
 
-    fn next_seq(&self, session_id: &SessionId) -> Result<i64> {
-        let max_seq: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM steps WHERE session_id = ?1",
-                params![session_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| BloodError::Storage(e.to_string()))?;
-        Ok(max_seq + 1)
-    }
-
     fn resolve_tree_blob_for_step(&self, step_id: &StepId) -> Result<Option<BlobHash>> {
         let mut visited = HashSet::new();
         let mut current = Some(step_id.clone());
@@ -1218,27 +1298,50 @@ impl BloodStore {
         norm_path: &str,
         start_step: &StepId,
     ) -> Result<Option<StepId>> {
-        let mut visited = HashSet::new();
-        let mut current = Some(start_step.clone());
-        while let Some(id) = current {
-            if !visited.insert(id.clone()) {
-                break;
-            }
-            let count: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM line_provenance WHERE step_id = ?1 AND path = ?2",
-                    params![id.as_str(), norm_path],
-                    |r| r.get(0),
-                )
-                .map_err(|e| BloodError::Storage(e.to_string()))?;
-            if count > 0 {
-                return Ok(Some(id));
-            }
-            let step = self.get_step(&id)?;
-            current = step.parent_step_id;
-        }
-        Ok(None)
+        // Single SQLite recursive CTE that follows `StepKind::Rewind`'s `target_step_id`
+        // so `blame()` after a `rewind()` never attributes lines to rewound-away steps.
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "WITH RECURSIVE lineage(step_id, depth) AS (
+                     SELECT ?1, 0
+                     UNION ALL
+                     SELECT
+                         CASE
+                             WHEN s.kind = 'rewind'
+                                  AND json_valid(s.metadata_json)
+                                  AND json_extract(s.metadata_json, '$.target_step_id') IS NOT NULL
+                             THEN json_extract(s.metadata_json, '$.target_step_id')
+                             ELSE s.parent_step_id
+                         END,
+                         l.depth + 1
+                     FROM lineage l
+                     JOIN steps s ON s.id = l.step_id
+                     WHERE l.depth < 10000
+                       AND (
+                           (s.kind = 'rewind'
+                            AND json_valid(s.metadata_json)
+                            AND json_extract(s.metadata_json, '$.target_step_id') IS NOT NULL)
+                           OR s.parent_step_id IS NOT NULL
+                       )
+                 )
+                 SELECT l.step_id
+                 FROM lineage l
+                 WHERE EXISTS (
+                     SELECT 1 FROM line_provenance lp
+                     WHERE lp.step_id = l.step_id AND lp.path = ?2
+                 )
+                 ORDER BY l.depth ASC
+                 LIMIT 1",
+                params![start_step.as_str(), norm_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                BloodError::Storage(format!("failed to query line provenance lineage: {e}"))
+            })?;
+
+        found.map(StepId::new).transpose()
     }
 
     fn load_latest_line_origins(
@@ -1279,17 +1382,29 @@ impl BloodStore {
         let mut entries = BTreeMap::new();
         for rel_path in paths {
             let norm = normalize_rel_path(&rel_path)?;
-            let full = self.root.join(&rel_path);
-            let meta = fs::metadata(&full)?;
-            let bytes = fs::read(&full)?;
-            let blob_hash = BlobHash::hash_bytes(&bytes);
+            let full = self.root.join(&norm);
+            let meta = fs::symlink_metadata(&full)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let size = meta.len();
+            if usize::try_from(size).unwrap_or(usize::MAX) > self.config.max_blob_bytes {
+                return Err(BloodError::Storage(format!(
+                    "file '{norm}' ({size} bytes) exceeds max_blob_bytes ({})",
+                    self.config.max_blob_bytes
+                )));
+            }
+            let mut file = File::open(&full)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(&mut file)?;
+            let blob_hash = BlobHash::parse(hasher.finalize().to_hex().to_string())?;
             let (mode, executable) = read_permissions(&meta);
             entries.insert(
                 norm.clone(),
                 FileEntry {
                     path: norm,
                     blob_hash,
-                    size: meta.len(),
+                    size,
                     mode,
                     executable,
                 },
@@ -1302,56 +1417,259 @@ impl BloodStore {
     }
 
     fn collect_sqlite_blob_refs(&self) -> Result<HashSet<BlobHash>> {
-        let queries = [
-            "SELECT payload_blob FROM steps WHERE payload_blob IS NOT NULL",
-            "SELECT tree_blob FROM steps WHERE tree_blob IS NOT NULL",
-            "SELECT blob_hash FROM file_snapshots WHERE blob_hash != ''",
-            "SELECT blob_hash FROM artifacts WHERE blob_hash != ''",
-        ];
-        let mut refs = HashSet::new();
-        for sql in queries {
-            let mut stmt = self
-                .conn
-                .prepare(sql)
-                .map_err(|e| BloodError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| BloodError::Storage(e.to_string()))?;
-            for row in rows {
-                let raw = row.map_err(|e| BloodError::Storage(e.to_string()))?;
-                if let Ok(hash) = BlobHash::parse(raw) {
-                    refs.insert(hash);
-                }
-            }
-        }
-        Ok(refs)
+        collect_sqlite_blob_refs_conn(&self.conn)
     }
+}
 
-    fn collect_reachable_blobs(&self) -> Result<HashSet<BlobHash>> {
-        let mut reachable = self.collect_sqlite_blob_refs()?;
+fn active_session_conn(conn: &Connection) -> Result<Session> {
+    conn.query_row(
+        "SELECT id, name, created_at_ms, updated_at_ms, active_branch, metadata_json
+         FROM sessions ORDER BY updated_at_ms DESC LIMIT 1",
+        [],
+        row_to_session,
+    )
+    .map_err(|e| BloodError::Storage(format!("failed to load active session: {e}")))
+}
 
-        // Also mark every file blob referenced inside any reachable TreeManifest.
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT tree_blob FROM steps WHERE tree_blob IS NOT NULL")
+fn get_branch_by_id_conn(conn: &Connection, branch_id: &BranchId) -> Result<Branch> {
+    conn.query_row(
+        "SELECT id, session_id, name, head_step_id, base_step_id, created_at_ms
+         FROM branches WHERE id = ?1",
+        params![branch_id.as_str()],
+        row_to_branch,
+    )
+    .optional()
+    .map_err(|e| BloodError::Storage(e.to_string()))?
+    .ok_or_else(|| BloodError::NotFound {
+        entity: "branch",
+        id: branch_id.to_string(),
+    })
+}
+
+fn get_step_conn(conn: &Connection, step_id: &StepId) -> Result<Step> {
+    conn.query_row(
+        "SELECT id, session_id, branch_id, parent_step_id, seq, kind, timestamp_ms,
+                summary, payload_blob, tree_blob, metadata_json
+         FROM steps WHERE id = ?1",
+        params![step_id.as_str()],
+        row_to_step,
+    )
+    .optional()
+    .map_err(|e| BloodError::Storage(e.to_string()))?
+    .ok_or_else(|| BloodError::NotFound {
+        entity: "step",
+        id: step_id.to_string(),
+    })
+}
+
+fn next_seq_conn(conn: &Connection, session_id: &SessionId) -> Result<i64> {
+    let max_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM steps WHERE session_id = ?1",
+            params![session_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| BloodError::Storage(e.to_string()))?;
+    Ok(max_seq + 1)
+}
+
+fn collect_sqlite_blob_refs_conn(conn: &Connection) -> Result<HashSet<BlobHash>> {
+    let queries = [
+        "SELECT payload_blob FROM steps WHERE payload_blob IS NOT NULL",
+        "SELECT tree_blob FROM steps WHERE tree_blob IS NOT NULL",
+        "SELECT blob_hash FROM file_snapshots WHERE blob_hash != ''",
+        "SELECT blob_hash FROM artifacts WHERE blob_hash != ''",
+    ];
+    let mut refs = HashSet::new();
+    for sql in queries {
+        let mut stmt = conn
+            .prepare(sql)
             .map_err(|e| BloodError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| BloodError::Storage(e.to_string()))?;
-
         for row in rows {
             let raw = row.map_err(|e| BloodError::Storage(e.to_string()))?;
-            if let Ok(tree_hash) = BlobHash::parse(raw)
-                && let Ok(manifest) = self.cas.get_manifest(&tree_hash)
-            {
-                for entry in manifest.entries.values() {
-                    reachable.insert(entry.blob_hash.clone());
+            if let Ok(hash) = BlobHash::parse(raw) {
+                refs.insert(hash);
+            }
+        }
+    }
+    Ok(refs)
+}
+
+fn collect_reachable_blobs_conn(conn: &Connection, cas: &CasStore) -> Result<HashSet<BlobHash>> {
+    let mut reachable = collect_sqlite_blob_refs_conn(conn)?;
+
+    // Mark every file blob referenced inside any reachable TreeManifest, propagating errors
+    // instead of silently swallowing corrupt/missing manifests during GC.
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT tree_blob FROM steps WHERE tree_blob IS NOT NULL")
+        .map_err(|e| BloodError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| BloodError::Storage(e.to_string()))?;
+
+    for row in rows {
+        let raw = row.map_err(|e| BloodError::Storage(e.to_string()))?;
+        let tree_hash = BlobHash::parse(raw)?;
+        let manifest = cas.get_manifest(&tree_hash)?;
+        for entry in manifest.entries.values() {
+            reachable.insert(entry.blob_hash.clone());
+        }
+    }
+
+    Ok(reachable)
+}
+
+fn compute_rewind_conflicts(
+    head_manifest: Option<&TreeManifest>,
+    working_manifest: &TreeManifest,
+    target_manifest: &TreeManifest,
+) -> Vec<String> {
+    let dirty_changes = compute_tree_changes(head_manifest, working_manifest);
+    let mut conflicting_paths = Vec::new();
+    for change in &dirty_changes {
+        let work_hash = working_manifest
+            .entries
+            .get(&change.path)
+            .map(|e| &e.blob_hash);
+        let target_hash = target_manifest
+            .entries
+            .get(&change.path)
+            .map(|e| &e.blob_hash);
+
+        let conflicts = match change.kind {
+            FileChangeKind::Modified | FileChangeKind::Deleted => work_hash != target_hash,
+            FileChangeKind::Added => target_hash.is_some() && work_hash != target_hash,
+        };
+        if conflicts {
+            conflicting_paths.push(change.path.clone());
+        }
+    }
+    conflicting_paths.sort();
+    conflicting_paths
+}
+
+/// Walks every ancestor component of `rel_path` inside `root` using `symlink_metadata`,
+/// rejecting any symlink ancestor so we never traverse outside `root`.
+fn verify_no_symlink_ancestors(root: &Path, rel_path: &str) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(BloodError::InvalidPath(format!(
+                "refusing to traverse symlink ancestor '{}'",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensures parent directories for `rel_path` exist under `root`, rejecting/unlinking symlinks
+/// and removing conflicting regular files in place of directories (file->dir swaps).
+fn ensure_safe_parent_dirs(root: &Path, rel_path: &str) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    // Unlink symlink so we never follow it outside workspace root.
+                    fs::remove_file(&cur)?;
+                    fs::create_dir(&cur)?;
+                } else if !ft.is_dir() {
+                    // File->dir swap: remove conflicting regular file and create dir.
+                    fs::remove_file(&cur)?;
+                    fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(BloodError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Safely synchronizes the working tree under `root` to `target_manifest`.
+/// Removes obsolete tracked files/dirs first, handles file<->directory swaps,
+/// and never follows symlinks outside `root`.
+fn sync_working_tree_to_manifest(
+    root: &Path,
+    head_manifest: Option<&TreeManifest>,
+    working_manifest: &TreeManifest,
+    target_manifest: &TreeManifest,
+    verified_blobs: &HashMap<String, Vec<u8>>,
+) -> Result<(usize, usize)> {
+    // 1. Remove obsolete tracked files from HEAD that are absent in target_manifest FIRST,
+    // so file<->dir swaps don't collide when creating target files/directories.
+    let mut removed_files = 0_usize;
+    if let Some(head_m) = head_manifest {
+        for rel_path in head_m.entries.keys() {
+            if !target_manifest.entries.contains_key(rel_path) {
+                verify_no_symlink_ancestors(root, rel_path)?;
+                let full = root.join(rel_path);
+                if let Ok(meta) = fs::symlink_metadata(&full) {
+                    let ft = meta.file_type();
+                    if ft.is_file() || ft.is_symlink() {
+                        fs::remove_file(&full)?;
+                        prune_empty_parents(&full, root);
+                        removed_files += 1;
+                    }
                 }
             }
         }
-
-        Ok(reachable)
     }
+
+    // 2. Write target manifest entries, handling symlink targets and dir->file swaps safely.
+    let mut restored_files = 0_usize;
+    for (rel_path, target_entry) in &target_manifest.entries {
+        let dest = root.join(rel_path);
+        let dest_meta = fs::symlink_metadata(&dest).ok();
+        let dest_is_symlink_or_dir = dest_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink() || m.file_type().is_dir());
+
+        let needs_write = dest_is_symlink_or_dir
+            || match working_manifest.entries.get(rel_path) {
+                Some(work_entry) => {
+                    work_entry.blob_hash != target_entry.blob_hash
+                        || work_entry.executable != target_entry.executable
+                }
+                None => true,
+            };
+
+        if needs_write {
+            ensure_safe_parent_dirs(root, rel_path)?;
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    fs::remove_file(&dest)?;
+                } else if ft.is_dir() {
+                    fs::remove_dir_all(&dest)?;
+                }
+            }
+            let bytes = verified_blobs
+                .get(rel_path)
+                .ok_or_else(|| BloodError::NotFound {
+                    entity: "pre-verified blob",
+                    id: target_entry.blob_hash.to_string(),
+                })?;
+            fs::write(&dest, bytes)?;
+            apply_file_permissions(&dest, target_entry.mode, target_entry.executable)?;
+            restored_files += 1;
+        }
+    }
+
+    Ok((restored_files, removed_files))
 }
 
 fn insert_step_tx(tx: &rusqlite::Transaction<'_>, step: &Step) -> Result<()> {
@@ -1555,7 +1873,7 @@ fn apply_file_permissions(path: &Path, mode: u32, executable: bool) -> Result<()
         if executable { 0o755 } else { 0o644 }
     } else {
         mode
-    };
+    } & 0o777;
     fs::set_permissions(path, fs::Permissions::from_mode(effective))?;
     Ok(())
 }
@@ -1710,14 +2028,14 @@ mod tests {
         let (orphan_hash, _) = store.cas().put_bytes(b"orphan-blob-data")?;
         assert!(store.cas().exists(&orphan_hash));
 
-        // Dry run detects orphan without deleting it
-        let dry = store.gc(true)?;
+        // Dry run with 0s grace detects fresh orphan without deleting it
+        let dry = store.gc_with_grace(true, 0)?;
         assert_eq!(dry.unreachable_blobs, 1);
         assert_eq!(dry.deleted_blobs, 0);
         assert!(store.cas().exists(&orphan_hash));
 
-        // Real GC removes orphan
-        let real = store.gc(false)?;
+        // Real GC with 0s grace removes orphan
+        let real = store.gc_with_grace(false, 0)?;
         assert_eq!(real.unreachable_blobs, 1);
         assert_eq!(real.deleted_blobs, 1);
         assert!(!store.cas().exists(&orphan_hash));

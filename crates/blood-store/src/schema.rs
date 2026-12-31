@@ -90,50 +90,69 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_blob ON artifacts(blob_hash);
 "#;
 
-/// Applies required SQLite pragmas: WAL mode, foreign keys, synchronous=NORMAL, busy_timeout=5000.
+/// Applies required SQLite pragmas: busy_timeout=5000 FIRST (so WAL switch waits on locks),
+/// then WAL mode, foreign keys, and synchronous=NORMAL.
 pub fn configure_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA synchronous = NORMAL;",
     )
     .map_err(|e| BloodError::Storage(format!("failed to configure SQLite pragmas: {e}")))?;
     Ok(())
 }
 
-/// Runs all pending schema migrations idempotently.
+/// Runs all pending schema migrations idempotently inside a `BEGIN IMMEDIATE` transaction
+/// so concurrent processes opening the database never race on DDL/version writes.
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     configure_connection(conn)?;
 
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
-            applied_at_ms INTEGER NOT NULL,
-            description TEXT NOT NULL
-        ) STRICT;",
-    )
-    .map_err(|e| BloodError::Storage(format!("failed to ensure schema_migrations: {e}")))?;
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| BloodError::Storage(format!("failed to begin migration transaction: {e}")))?;
 
-    let current_version: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
+    let migration_result = (|| -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL,
+                description TEXT NOT NULL
+            ) STRICT;",
         )
-        .map_err(|e| BloodError::Storage(format!("failed to query schema version: {e}")))?;
+        .map_err(|e| BloodError::Storage(format!("failed to ensure schema_migrations: {e}")))?;
 
-    if current_version < 1 {
-        conn.execute_batch(MIGRATION_V1_SQL)
-            .map_err(|e| BloodError::Storage(format!("failed to apply v1 schema: {e}")))?;
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at_ms, description) VALUES (?1, ?2, ?3)",
-            params![1_i64, now_ms(), "Initial 6-table STRICT schema"],
-        )
-        .map_err(|e| BloodError::Storage(format!("failed to record v1 migration: {e}")))?;
+        let current_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| BloodError::Storage(format!("failed to query schema version: {e}")))?;
+
+        if current_version < 1 {
+            conn.execute_batch(MIGRATION_V1_SQL)
+                .map_err(|e| BloodError::Storage(format!("failed to apply v1 schema: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms, description) VALUES (?1, ?2, ?3)",
+                params![1_i64, now_ms(), "Initial 6-table STRICT schema"],
+            )
+            .map_err(|e| BloodError::Storage(format!("failed to record v1 migration: {e}")))?;
+        }
+        Ok(())
+    })();
+
+    match migration_result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| {
+                BloodError::Storage(format!("failed to commit migration transaction: {e}"))
+            })?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

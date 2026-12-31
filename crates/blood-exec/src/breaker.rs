@@ -4,7 +4,26 @@ use crate::error::{ExecError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MICROS_PER_USD: f64 = 1_000_000.0;
+
+fn usd_to_micros(amount: f64, label: &str) -> Result<u64> {
+    if !amount.is_finite() || amount < 0.0 {
+        return Err(ExecError::CircuitBreakerTripped {
+            kind: BreakerKind::MaxCostUsd.as_str().to_owned(),
+            reason: format!("invalid {label}: {amount} (must be finite and non-negative)"),
+        });
+    }
+    let scaled = (amount * MICROS_PER_USD).round();
+    if !scaled.is_finite() || scaled < 0.0 || scaled > (u64::MAX as f64) {
+        return Err(ExecError::CircuitBreakerTripped {
+            kind: BreakerKind::MaxCostUsd.as_str().to_owned(),
+            reason: format!("{label} overflowed microdollar range: {amount}"),
+        });
+    }
+    Ok(scaled as u64)
+}
 
 /// Classification of a tripped circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,8 +87,9 @@ impl Default for CircuitBreakerConfig {
 pub struct CircuitBreakerState {
     config: CircuitBreakerConfig,
     started_at_ms: u64,
+    started_instant: Instant,
     steps: u64,
-    cost_usd: f64,
+    cost_micros: u64,
     consecutive_repeats: usize,
     last_normalized_command: Option<String>,
     recent_commands: VecDeque<String>,
@@ -83,8 +103,9 @@ impl CircuitBreakerState {
         Self {
             config,
             started_at_ms,
+            started_instant: Instant::now(),
             steps: 0,
-            cost_usd: 0.0,
+            cost_micros: 0,
             consecutive_repeats: 0,
             last_normalized_command: None,
             recent_commands: VecDeque::with_capacity(cap),
@@ -111,8 +132,14 @@ impl CircuitBreakerState {
 
     /// Returns cumulative recorded cost in USD.
     #[must_use]
-    pub const fn cost_usd(&self) -> f64 {
-        self.cost_usd
+    pub fn cost_usd(&self) -> f64 {
+        self.cost_micros as f64 / MICROS_PER_USD
+    }
+
+    /// Returns cumulative recorded cost in integer microdollars (`1e-6` USD).
+    #[must_use]
+    pub const fn cost_micros(&self) -> u64 {
+        self.cost_micros
     }
 
     /// Returns the current consecutive repeat count of the last normalized command.
@@ -125,6 +152,12 @@ impl CircuitBreakerState {
     #[must_use]
     pub const fn elapsed_ms(&self, now_ms: u64) -> u64 {
         now_ms.saturating_sub(self.started_at_ms)
+    }
+
+    /// Returns elapsed wall-clock milliseconds measured by the monotonic clock.
+    #[must_use]
+    pub fn monotonic_elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Returns the sliding window of recent normalized commands.
@@ -143,6 +176,46 @@ impl CircuitBreakerState {
                     reason: format!("elapsed wall time {elapsed} ms exceeded limit {limit} ms"),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Checks whether the wall-clock time budget has been exceeded using the monotonic clock.
+    pub fn check_wall_time_monotonic(&self) -> Result<()> {
+        if let Some(limit) = self.config.max_wall_time_ms {
+            let elapsed = self.monotonic_elapsed_ms();
+            if elapsed > limit {
+                return Err(ExecError::CircuitBreakerTripped {
+                    kind: BreakerKind::MaxWallTime.as_str().to_owned(),
+                    reason: format!(
+                        "monotonic elapsed wall time {elapsed} ms exceeded limit {limit} ms"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn add_and_check_cost(&mut self, cost_delta_usd: f64) -> Result<()> {
+        let delta_micros = usd_to_micros(cost_delta_usd, "cost_delta_usd")?;
+        let limit_micros = match self.config.max_cost_usd {
+            Some(limit) => Some(usd_to_micros(limit, "max_cost_usd")?),
+            None => None,
+        };
+
+        self.cost_micros = self.cost_micros.saturating_add(delta_micros);
+
+        if let Some(limit_m) = limit_micros
+            && self.cost_micros > limit_m
+        {
+            return Err(ExecError::CircuitBreakerTripped {
+                kind: BreakerKind::MaxCostUsd.as_str().to_owned(),
+                reason: format!(
+                    "cumulative cost ${:.6} exceeded max_cost_usd limit ${:.6}",
+                    self.cost_usd(),
+                    limit_m as f64 / MICROS_PER_USD
+                ),
+            });
         }
         Ok(())
     }
@@ -167,20 +240,7 @@ impl CircuitBreakerState {
             });
         }
 
-        if cost_delta_usd.is_finite() && cost_delta_usd > 0.0 {
-            self.cost_usd += cost_delta_usd;
-        }
-        if let Some(limit) = self.config.max_cost_usd
-            && self.cost_usd > limit
-        {
-            return Err(ExecError::CircuitBreakerTripped {
-                kind: BreakerKind::MaxCostUsd.as_str().to_owned(),
-                reason: format!(
-                    "cumulative cost ${:.4} exceeded max_cost_usd limit ${limit:.4}",
-                    self.cost_usd
-                ),
-            });
-        }
+        self.add_and_check_cost(cost_delta_usd)?;
 
         if let Some(raw_cmd) = command {
             self.track_command(raw_cmd)?;
@@ -194,9 +254,10 @@ impl CircuitBreakerState {
         self.record_step(Some(command), 0.0, now_ms)
     }
 
-    /// Convenience helper to record an LLM/API cost increment without a command signature.
+    /// Records an LLM/API cost increment without incrementing the step counter.
     pub fn record_cost(&mut self, cost_delta_usd: f64, now_ms: u64) -> Result<()> {
-        self.record_step(None, cost_delta_usd, now_ms)
+        self.check_wall_time(now_ms)?;
+        self.add_and_check_cost(cost_delta_usd)
     }
 
     fn track_command(&mut self, raw_cmd: &str) -> Result<()> {
@@ -220,19 +281,47 @@ impl CircuitBreakerState {
 
         if let Some(limit) = self.config.max_consecutive_repeats
             && limit > 0
-            && self.consecutive_repeats >= limit
         {
-            return Err(ExecError::CircuitBreakerTripped {
-                kind: BreakerKind::ConsecutiveRepeats.as_str().to_owned(),
-                reason: format!(
-                    "command '{normalized}' repeated {} consecutive times (limit {limit})",
-                    self.consecutive_repeats
-                ),
-            });
+            if self.consecutive_repeats >= limit {
+                return Err(ExecError::CircuitBreakerTripped {
+                    kind: BreakerKind::ConsecutiveRepeats.as_str().to_owned(),
+                    reason: format!(
+                        "command '{normalized}' repeated {} consecutive times (limit {limit})",
+                        self.consecutive_repeats
+                    ),
+                });
+            }
+            let min_cycles = limit.max(2);
+            for period in 2..=3 {
+                if detect_repeating_cycle(&self.recent_commands, period, min_cycles) {
+                    return Err(ExecError::CircuitBreakerTripped {
+                        kind: BreakerKind::ConsecutiveRepeats.as_str().to_owned(),
+                        reason: format!(
+                            "alternating command cycle of period {period} repeated {min_cycles} times (limit {limit})"
+                        ),
+                    });
+                }
+            }
         }
 
         Ok(())
     }
+}
+
+fn detect_repeating_cycle(recent: &VecDeque<String>, period: usize, min_cycles: usize) -> bool {
+    let Some(needed) = period.checked_mul(min_cycles) else {
+        return false;
+    };
+    if period < 2 || min_cycles < 2 || recent.len() < needed {
+        return false;
+    }
+    let start = recent.len() - needed;
+    for offset in 0..needed {
+        if recent[start + offset] != recent[start + (offset % period)] {
+            return false;
+        }
+    }
+    true
 }
 
 /// Normalizes a command string by trimming and collapsing internal ASCII whitespace runs.

@@ -2,7 +2,7 @@
 
 use crate::analyzer::{Severity, VerifyReport};
 use crate::diff::collect_step_diffs;
-use crate::error::Result;
+use crate::error::{Result, VerifyError};
 use blood_core::{FileChangeKind, Step, StepId, now_ms};
 use blood_store::{ArtifactRecord, BloodStore};
 use serde::{Deserialize, Serialize};
@@ -16,15 +16,19 @@ pub const PROOF_ARTIFACT_KIND: &str = "proof_bundle";
 
 /// Summary of a changed file included in a [`ProofBundle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangedFileSummary {
     pub path: String,
     pub kind: FileChangeKind,
+    pub old_hash: Option<String>,
+    pub new_hash: Option<String>,
     pub lines_added: usize,
     pub lines_removed: usize,
 }
 
 /// Summary of a policy denial recorded during the session/branch range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDenialRecord {
     pub step_id: String,
     pub timestamp_ms: i64,
@@ -41,6 +45,8 @@ struct CanonicalProofPayload<'a> {
     branch_name: &'a str,
     base_step_id: Option<&'a str>,
     head_step_id: &'a str,
+    base_manifest_hash: Option<&'a str>,
+    head_manifest_hash: Option<&'a str>,
     step_count: usize,
     changed_files: &'a [ChangedFileSummary],
     policy_denials: &'a [PolicyDenialRecord],
@@ -49,6 +55,7 @@ struct CanonicalProofPayload<'a> {
 
 /// Deterministic `blood.proof.v1` PR Proof Bundle with BLAKE3 attestation digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProofBundle {
     pub schema_version: String,
     pub generated_at_ms: i64,
@@ -56,6 +63,8 @@ pub struct ProofBundle {
     pub branch_name: String,
     pub base_step_id: Option<String>,
     pub head_step_id: String,
+    pub base_manifest_hash: Option<String>,
+    pub head_manifest_hash: Option<String>,
     pub step_count: usize,
     pub changed_files: Vec<ChangedFileSummary>,
     pub policy_denials: Vec<PolicyDenialRecord>,
@@ -64,7 +73,7 @@ pub struct ProofBundle {
 }
 
 impl ProofBundle {
-    /// Builds a `blood.proof.v1` [`ProofBundle`] from `store` across `[base_step..head_step]`.
+    /// Builds a `blood.proof.v1` [`ProofBundle`] from `store` across `(base_step, head_step]`.
     pub fn build(
         store: &BloodStore,
         base_step: Option<&StepId>,
@@ -76,11 +85,27 @@ impl ProofBundle {
         let steps_in_range = collect_steps_in_range(store, base_step, head_step)?;
         let diffs = collect_step_diffs(store, base_step, head_step)?;
 
+        let base_manifest_hash = match base_step {
+            Some(id) => store
+                .get_step(id)?
+                .tree_blob
+                .as_ref()
+                .map(ToString::to_string),
+            None => None,
+        };
+        let head_manifest_hash = store
+            .get_step(head_step)?
+            .tree_blob
+            .as_ref()
+            .map(ToString::to_string);
+
         let mut changed_files: Vec<ChangedFileSummary> = diffs
             .into_iter()
             .map(|d| ChangedFileSummary {
                 path: d.path,
                 kind: d.kind,
+                old_hash: d.old_hash,
+                new_hash: d.new_hash,
                 lines_added: d.changed.lines_added,
                 lines_removed: d.changed.lines_removed,
             })
@@ -96,6 +121,8 @@ impl ProofBundle {
             branch_name: branch.name,
             base_step_id: base_step.map(ToString::to_string),
             head_step_id: head_step.to_string(),
+            base_manifest_hash,
+            head_manifest_hash,
             step_count: steps_in_range.len(),
             changed_files,
             policy_denials,
@@ -116,6 +143,8 @@ impl ProofBundle {
             branch_name: &self.branch_name,
             base_step_id: self.base_step_id.as_deref(),
             head_step_id: &self.head_step_id,
+            base_manifest_hash: self.base_manifest_hash.as_deref(),
+            head_manifest_hash: self.head_manifest_hash.as_deref(),
             step_count: self.step_count,
             changed_files: &self.changed_files,
             policy_denials: &self.policy_denials,
@@ -170,7 +199,7 @@ impl ProofBundle {
         let mut out = String::new();
         out.push_str(&format!(
             "# Blood PR Proof Bundle (`{}`)\n\n",
-            self.schema_version
+            escape_md_cell(&self.schema_version)
         ));
         out.push_str(&format!(
             "**Verification Status:** `{status_badge}` (strict={})\n\n",
@@ -178,11 +207,19 @@ impl ProofBundle {
         ));
 
         out.push_str("## Causal Session Summary\n\n");
-        out.push_str(&format!("- **Session:** `{}`\n", self.session_id));
-        out.push_str(&format!("- **Branch:** `{}`\n", self.branch_name));
+        out.push_str(&format!(
+            "- **Session:** `{}`\n",
+            escape_md_cell(&self.session_id)
+        ));
+        out.push_str(&format!(
+            "- **Branch:** `{}`\n",
+            escape_md_cell(&self.branch_name)
+        ));
         out.push_str(&format!(
             "- **Step Range:** `{}` -> `{}` ({} step(s))\n",
-            base_display, self.head_step_id, self.step_count
+            escape_md_cell(base_display),
+            escape_md_cell(&self.head_step_id),
+            self.step_count
         ));
         out.push_str(&format!(
             "- **Policy Denials:** {}\n",
@@ -202,7 +239,7 @@ impl ProofBundle {
             for f in &self.changed_files {
                 out.push_str(&format!(
                     "| `{}` | `{}` | +{} | -{} |\n",
-                    f.path,
+                    escape_md_cell(&f.path),
                     f.kind.as_str(),
                     f.lines_added,
                     f.lines_removed
@@ -223,11 +260,11 @@ impl ProofBundle {
                 out.push_str(&format!(
                     "| `{}` | `{}` | `{}:{}-{}` | {} |\n",
                     finding.severity.as_str(),
-                    finding.rule_id,
-                    finding.file_path,
+                    escape_md_cell(&finding.rule_id),
+                    escape_md_cell(&finding.file_path),
                     finding.start_line,
                     finding.end_line,
-                    finding.rationale
+                    escape_md_cell(&finding.rationale)
                 ));
             }
             out.push('\n');
@@ -238,17 +275,22 @@ impl ProofBundle {
             for denial in &self.policy_denials {
                 out.push_str(&format!(
                     "- `{}`: {} ({})\n",
-                    denial.step_id, denial.summary, denial.reason
+                    escape_md_cell(&denial.step_id),
+                    escape_md_cell(&denial.summary),
+                    escape_md_cell(&denial.reason)
                 ));
             }
             out.push('\n');
         }
 
         out.push_str("## Attestation\n\n");
-        out.push_str(&format!("- **Schema:** `{}`\n", self.schema_version));
+        out.push_str(&format!(
+            "- **Schema:** `{}`\n",
+            escape_md_cell(&self.schema_version)
+        ));
         out.push_str(&format!(
             "- **BLAKE3 Digest:** `{}`\n",
-            self.attestation_hash
+            escape_md_cell(&self.attestation_hash)
         ));
         out
     }
@@ -260,7 +302,11 @@ impl ProofBundle {
         step_id: Option<&StepId>,
     ) -> Result<ArtifactRecord> {
         let json = self.to_canonical_json()?;
-        let name = format!("proof-{}.json", &self.attestation_hash[..16]);
+        let prefix = self
+            .attestation_hash
+            .get(..16)
+            .unwrap_or(&self.attestation_hash);
+        let name = format!("proof-{prefix}.json");
         let meta = serde_json::json!({
             "schema_version": self.schema_version,
             "attestation_hash": self.attestation_hash,
@@ -279,6 +325,12 @@ impl ProofBundle {
     }
 }
 
+fn escape_md_cell(raw: &str) -> String {
+    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// Collects steps in the half-open range `(base_step, head_step]` in chronological order.
+/// Returns `VerifyError::InvalidRange` if `base_step` is `Some` and is not an ancestor of `head_step`.
 fn collect_steps_in_range(
     store: &BloodStore,
     base_step: Option<&StepId>,
@@ -287,19 +339,28 @@ fn collect_steps_in_range(
     let mut steps = Vec::new();
     let mut visited = HashSet::new();
     let mut current = Some(head_step.clone());
+    let mut found_base = base_step.is_none();
 
     while let Some(id) = current {
         if !visited.insert(id.clone()) {
             break;
         }
-        let step = store.get_step(&id)?;
-        let reached_base = base_step.is_some_and(|b| b == &step.id);
-        let parent = step.parent_step_id.clone();
-        steps.push(step);
-        if reached_base {
+        if base_step.is_some_and(|b| b == &id) {
+            found_base = true;
             break;
         }
+        let step = store.get_step(&id)?;
+        let parent = step.parent_step_id.clone();
+        steps.push(step);
         current = parent;
+    }
+
+    if let Some(b) = base_step
+        && !found_base
+    {
+        return Err(VerifyError::InvalidRange(format!(
+            "base step '{b}' is not an ancestor of head step '{head_step}'"
+        )));
     }
 
     steps.reverse();

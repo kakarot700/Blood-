@@ -23,7 +23,12 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use nix::sys::signal::{Signal, killpg};
 #[cfg(unix)]
+use nix::sys::wait::{WaitPidFlag, waitpid};
+#[cfg(unix)]
 use nix::unistd::Pid;
+
+/// Maximum captured stdout/stderr bytes per command (10 MiB) to bound memory usage.
+pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Execution transport mode for the supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -82,7 +87,7 @@ impl ExecRequest {
             clear_inherited_env: false,
             pty_rows: 24,
             pty_cols: 120,
-            apply_seccomp: false,
+            apply_seccomp: cfg!(target_os = "linux"),
             cancel_flag: None,
         }
     }
@@ -191,22 +196,28 @@ impl CommandSupervisor {
     ) -> Result<ExecOutcome> {
         let display_cmd = format_display_command(request);
 
-        // 1. Policy pre-check before spawn (shell commands).
-        if request.args.is_none()
-            && let Some(guard) = &self.policy_guard
-        {
-            guard.evaluate(&request.command)?.into_result()?;
+        // 1. Policy pre-check before spawn (both shell commands and direct argv).
+        if let Some(guard) = &self.policy_guard {
+            match &request.args {
+                None => guard.evaluate(&request.command)?.into_result()?,
+                Some(args) => guard.evaluate_argv(&request.command, args)?.into_result()?,
+            }
         }
 
-        // 2. Circuit-breaker pre-check before spawn.
+        // 2. Circuit-breaker pre-check before spawn (check monotonic wall-time too).
         if let Some(cb) = breaker {
+            cb.check_wall_time_monotonic()?;
             cb.record_command(&display_cmd, current_time_ms())?;
         }
 
         // 3. Execute in PTY or Piped mode with guaranteed PGID teardown.
         let started = Instant::now();
-        let (exit_code, raw_masked_output, pgid) = match request.mode {
-            ExecMode::Pty => self.run_pty(request, started)?,
+        let (exit_code, raw_masked_output, pgid, enforced_tier) = match request.mode {
+            ExecMode::Pty => {
+                let (code, out, pgid) = self.run_pty(request, started)?;
+                // PTY mode does not install seccomp-bpf or namespaces.
+                (code, out, pgid, IsolationTier::ProcessGroupOnly)
+            }
             ExecMode::Piped => self.run_piped(request, started)?,
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -226,7 +237,7 @@ impl CommandSupervisor {
             exit_code,
             duration_ms,
             output: raw_masked_output,
-            isolation_tier: self.isolation_tier,
+            isolation_tier: enforced_tier,
             pgid,
             step_id,
         })
@@ -287,10 +298,7 @@ impl CommandSupervisor {
                 terminate_process_group(child_pid, grace);
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(ExecError::CircuitBreakerTripped {
-                    kind: "cancelled".to_owned(),
-                    reason: "execution cancelled via cancel_flag".to_owned(),
-                });
+                break Err(ExecError::Cancelled);
             }
 
             if let Some(limit) = timeout
@@ -332,7 +340,7 @@ impl CommandSupervisor {
         &self,
         request: &ExecRequest,
         started: Instant,
-    ) -> Result<(i32, String, Option<u32>)> {
+    ) -> Result<(i32, String, Option<u32>, IsolationTier)> {
         let mut cmd = build_std_command(request);
         cmd.current_dir(&request.cwd)
             .stdin(Stdio::null())
@@ -340,7 +348,9 @@ impl CommandSupervisor {
             .stderr(Stdio::piped());
 
         #[cfg(unix)]
-        configure_unix_child_hooks(&mut cmd, request.apply_seccomp)?;
+        let enforced_tier = configure_unix_child_hooks(&mut cmd, request.apply_seccomp)?;
+        #[cfg(not(unix))]
+        let enforced_tier = IsolationTier::ProcessGroupOnly;
 
         let mut child = cmd.spawn()?;
         let child_pid = Some(child.id());
@@ -372,10 +382,7 @@ impl CommandSupervisor {
                 let _ = child.kill();
                 let _ = child.wait();
                 pgid_guard.disarm();
-                break Err(ExecError::CircuitBreakerTripped {
-                    kind: "cancelled".to_owned(),
-                    reason: "execution cancelled via cancel_flag".to_owned(),
-                });
+                break Err(ExecError::Cancelled);
             }
 
             if let Some(limit) = timeout
@@ -410,7 +417,7 @@ impl CommandSupervisor {
         let output = String::from_utf8_lossy(&combined).into_owned();
         let exit_code = exit_status.code().unwrap_or(1);
 
-        Ok((exit_code, output, child_pid))
+        Ok((exit_code, output, child_pid, enforced_tier))
     }
 }
 
@@ -478,22 +485,31 @@ fn build_std_command(request: &ExecRequest) -> Command {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<()> {
+fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<IsolationTier> {
     use std::os::unix::process::CommandExt;
 
     #[cfg(target_os = "linux")]
-    let bpf_program = if apply_seccomp {
-        Some(crate::isolation::build_default_seccomp_filter()?)
+    let (bpf_program, enforced_tier) = if apply_seccomp {
+        (
+            Some(crate::isolation::build_default_seccomp_filter()?),
+            IsolationTier::SeccompOnly,
+        )
     } else {
-        None
+        (None, IsolationTier::ProcessGroupOnly)
     };
 
     #[cfg(not(target_os = "linux"))]
-    let _ = apply_seccomp;
+    let enforced_tier = {
+        let _ = apply_seccomp;
+        IsolationTier::ProcessGroupOnly
+    };
+
+    #[cfg(target_os = "linux")]
+    let parent_pid = nix::unistd::getpid();
 
     // SAFETY: `pre_exec` runs in the forked child before `exec`. Only async-signal-safe
-    // syscalls (`setpgid`, Linux `prctl(PR_SET_PDEATHSIG)`, and `seccomp` BPF install)
-    // are invoked; no heap allocations or locks are acquired in the closure.
+    // syscalls (`setpgid`, Linux `prctl(PR_SET_PDEATHSIG)`, `getppid`, and `seccomp` BPF install)
+    // are invoked; no heap allocations, formatting, or locks occur in the closure.
     unsafe {
         cmd.pre_exec(move || {
             nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))
@@ -504,10 +520,19 @@ fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<
                 nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)
                     .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
 
-                if let Some(ref program) = bpf_program {
-                    seccompiler::apply_filter(program).map_err(|e| {
-                        std::io::Error::other(format!("seccomp apply_filter failed: {e}"))
-                    })?;
+                // Guard against the race where parent exited between fork() and prctl(PR_SET_PDEATHSIG).
+                if nix::unistd::getppid() != parent_pid {
+                    return Err(std::io::Error::from_raw_os_error(
+                        nix::errno::Errno::EPIPE as i32,
+                    ));
+                }
+
+                if let Some(ref program) = bpf_program
+                    && seccompiler::apply_filter(program).is_err()
+                {
+                    return Err(std::io::Error::from_raw_os_error(
+                        nix::errno::Errno::EPERM as i32,
+                    ));
                 }
             }
 
@@ -515,20 +540,32 @@ fn configure_unix_child_hooks(cmd: &mut Command, apply_seccomp: bool) -> Result<
         });
     }
 
-    Ok(())
+    Ok(enforced_tier)
 }
 
 fn read_all_masked<R: Read>(mut reader: R, mut mask: Option<StreamOutputMask>) -> Vec<u8> {
     let mut output = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut truncated = false;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if truncated {
+                    // Drain pipe without buffering so the child never deadlocks on a full pipe.
+                    continue;
+                }
                 let chunk = &buf[..n];
-                match mask.as_mut() {
-                    Some(m) => output.extend_from_slice(&m.push_chunk(chunk)),
-                    None => output.extend_from_slice(chunk),
+                let masked_bytes = match mask.as_mut() {
+                    Some(m) => m.push_chunk(chunk),
+                    None => chunk.to_vec(),
+                };
+                if output.len().saturating_add(masked_bytes.len()) <= MAX_CAPTURED_OUTPUT_BYTES {
+                    output.extend_from_slice(&masked_bytes);
+                } else {
+                    let remaining = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(output.len());
+                    output.extend_from_slice(&masked_bytes[..remaining]);
+                    truncated = true;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -537,14 +574,17 @@ fn read_all_masked<R: Read>(mut reader: R, mut mask: Option<StreamOutputMask>) -
             Err(_) => break,
         }
     }
-    if let Some(mut m) = mask {
-        output.extend_from_slice(&m.finish());
+    if !truncated && let Some(mut m) = mask {
+        let tail = m.finish();
+        let remaining = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(output.len());
+        let take = tail.len().min(remaining);
+        output.extend_from_slice(&tail[..take]);
     }
     output
 }
 
 /// Terminates an entire Unix process group (`PGID`) using `SIGTERM`, waiting up to
-/// `grace_period` for processes to exit, and escalating to `SIGKILL`.
+/// `grace_period` for processes to exit (reaping any exited zombies), and escalating to `SIGKILL`.
 pub fn terminate_process_group(pgid: Option<u32>, grace_period: Duration) {
     #[cfg(unix)]
     {
@@ -566,6 +606,9 @@ pub fn terminate_process_group(pgid: Option<u32>, grace_period: Duration) {
 
         let deadline = Instant::now() + grace_period;
         while Instant::now() < deadline {
+            // Reap any direct zombie child in this process group so killpg(pgid, 0) doesn't
+            // report a zombie as still alive for the entire grace period.
+            let _ = waitpid(Pid::from_raw(-pgid_i32), Some(WaitPidFlag::WNOHANG));
             if !process_group_alive(raw_pgid) {
                 return;
             }
@@ -574,6 +617,7 @@ pub fn terminate_process_group(pgid: Option<u32>, grace_period: Duration) {
 
         // Escalate to SIGKILL for any surviving processes in the group.
         let _ = killpg(target, Signal::SIGKILL);
+        let _ = waitpid(Pid::from_raw(-pgid_i32), Some(WaitPidFlag::WNOHANG));
     }
 
     #[cfg(not(unix))]

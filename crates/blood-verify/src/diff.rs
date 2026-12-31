@@ -59,6 +59,8 @@ impl ChangedLines {
 pub struct FileDiff {
     pub path: String,
     pub kind: FileChangeKind,
+    pub old_hash: Option<String>,
+    pub new_hash: Option<String>,
     pub base_content: Option<String>,
     pub target_content: String,
     pub changed: ChangedLines,
@@ -143,10 +145,13 @@ pub fn resolve_step_range(
         }
         None => {
             if let Some(b) = branch.base_step_id {
-                Some(b)
+                if b == head_id { None } else { Some(b) }
             } else {
                 let history = store.log(Some(&branch.name), None)?;
-                history.last().map(|s| s.id.clone())
+                history
+                    .last()
+                    .map(|s| s.id.clone())
+                    .filter(|earliest| earliest != &head_id)
             }
         }
     };
@@ -154,7 +159,7 @@ pub fn resolve_step_range(
     Ok((base_id, head_id))
 }
 
-/// Collects per-file UTF-8 text diffs between `base_step` and `head_step` in `store`.
+/// Collects per-file UTF-8 text diffs (including deleted files) between `base_step` and `head_step` in `store`.
 pub fn collect_step_diffs(
     store: &BloodStore,
     base_step: Option<&StepId>,
@@ -173,6 +178,23 @@ pub fn collect_step_diffs(
 
     for change in changes {
         if change.kind == FileChangeKind::Deleted {
+            let base_content = match &change.old_hash {
+                Some(old_hash) => {
+                    let old_bytes = store.cas().get_bytes(old_hash)?;
+                    String::from_utf8(old_bytes).ok()
+                }
+                None => None,
+            };
+            let changed = compute_changed_lines(base_content.as_deref(), "");
+            diffs.push(FileDiff {
+                path: change.path,
+                kind: change.kind,
+                old_hash: change.old_hash.as_ref().map(ToString::to_string),
+                new_hash: None,
+                base_content,
+                target_content: String::new(),
+                changed,
+            });
             continue;
         }
         let Some(new_hash) = &change.new_hash else {
@@ -195,6 +217,8 @@ pub fn collect_step_diffs(
         diffs.push(FileDiff {
             path: change.path,
             kind: change.kind,
+            old_hash: change.old_hash.as_ref().map(ToString::to_string),
+            new_hash: change.new_hash.as_ref().map(ToString::to_string),
             base_content,
             target_content,
             changed,

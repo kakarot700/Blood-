@@ -19,10 +19,21 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn generate_prefixed_id(prefix: &str) -> String {
+/// Generates a sortable, collision-resistant prefixed identifier containing
+/// millisecond timestamp, process ID, monotonic sequence, and OS random entropy.
+#[must_use]
+pub fn generate_prefixed_id(prefix: &str) -> String {
     let ts = now_ms();
+    let pid = std::process::id();
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{ts:013x}_{seq:06x}")
+    let mut entropy = [0u8; 4];
+    let rand_u32 = if getrandom::getrandom(&mut entropy).is_ok() {
+        u32::from_be_bytes(entropy)
+    } else {
+        // Fallback mix if OS RNG is temporarily unavailable.
+        (seq as u32).wrapping_mul(0x9e37_79b9) ^ pid
+    };
+    format!("{prefix}_{ts:013x}_{pid:05x}_{seq:06x}_{rand_u32:08x}")
 }
 
 fn validate_non_empty(kind: &'static str, value: impl Into<String>) -> Result<String> {

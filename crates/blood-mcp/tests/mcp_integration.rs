@@ -134,12 +134,20 @@ async fn stdio_proxy_records_masks_enforces_policy_and_replays_hermetically() ->
     assert_eq!(responses.len(), 3);
 
     // Response 2 must have real secret masked to phantom token!
-    let resp2_json = serde_json::to_string(&responses[1])?;
+    let resp2 = responses
+        .iter()
+        .find(|r| r.id == JsonRpcId::Number(2))
+        .ok_or_else(|| McpError::Stdio("missing response 2".to_owned()))?;
+    let resp2_json = serde_json::to_string(resp2)?;
     assert!(!resp2_json.contains("secret-stdio-token-123"));
     assert!(resp2_json.contains(&phantom));
 
     // Response 3 must be policy-denied (-32003).
-    assert_eq!(responses[2].error.as_ref().map(|e| e.code), Some(-32003));
+    let resp3 = responses
+        .iter()
+        .find(|r| r.id == JsonRpcId::Number(3))
+        .ok_or_else(|| McpError::Stdio("missing response 3".to_owned()))?;
+    assert_eq!(resp3.error.as_ref().map(|e| e.code), Some(-32003));
 
     // Verify BloodStore recorded McpCall and ToolResult steps.
     let loaded_cassette = {
@@ -196,7 +204,7 @@ async fn stdio_proxy_records_masks_enforces_policy_and_replays_hermetically() ->
         return Err(McpError::Protocol("expected response".to_owned()));
     };
     assert_eq!(replayed_resp.id, JsonRpcId::Number(99));
-    assert_eq!(replayed_resp.result, responses[1].result);
+    assert_eq!(replayed_resp.result, resp2.result);
 
     let replay_stats = replay_task
         .await
@@ -364,6 +372,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
         cassette: Arc::new(Mutex::new(McpCassette::new())),
         store: Some(Arc::clone(&store)),
         vault: None,
+        upstream_tls_roots: None,
     })
     .await?;
 
@@ -421,6 +430,7 @@ async fn streamable_http_proxy_records_json_and_sse_and_replays_offline() -> Res
         cassette: Arc::new(Mutex::new(loaded_cassette)),
         store: None,
         vault: None,
+        upstream_tls_roots: None,
     })
     .await?;
 

@@ -208,19 +208,42 @@ pub enum McpMethod {
     Other(String),
 }
 
-/// Parsed JSON-RPC 2.0 message distinguishing requests, notifications, and responses.
+/// Parsed JSON-RPC 2.0 message distinguishing single requests/responses and batch arrays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonRpcMessage {
     Request(JsonRpcRequest),
     Response(JsonRpcResponse),
+    Batch(Vec<JsonRpcMessage>),
 }
 
 impl JsonRpcMessage {
-    /// Parses a JSON-RPC 2.0 message from a JSON string.
+    /// Parses a JSON-RPC 2.0 message (single object or non-empty batch array) from a JSON string.
     pub fn parse(raw: &str) -> Result<Self> {
         let val: Value = serde_json::from_str(raw)?;
+        Self::from_value(val)
+    }
+
+    fn from_value(val: Value) -> Result<Self> {
+        if let Value::Array(items) = val {
+            if items.is_empty() {
+                return Err(McpError::Protocol(
+                    "JSON-RPC batch array must not be empty".to_owned(),
+                ));
+            }
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                if item.is_array() {
+                    return Err(McpError::Protocol(
+                        "nested JSON-RPC batch arrays are not allowed".to_owned(),
+                    ));
+                }
+                parsed.push(Self::from_value(item)?);
+            }
+            return Ok(Self::Batch(parsed));
+        }
+
         let obj = val.as_object().ok_or_else(|| {
-            McpError::Protocol("JSON-RPC payload must be a JSON object".to_owned())
+            McpError::Protocol("JSON-RPC payload must be a JSON object or batch array".to_owned())
         })?;
 
         if obj.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
@@ -253,29 +276,40 @@ pub enum PolicyDecision {
 
 /// Evaluates `rules` against an MCP request's [`JsonRpcRequest::policy_target`].
 /// Pattern matching supports exact match, `*` wildcard, or trailing `*` prefix match.
+/// All `Deny` rules are evaluated before any `Allow` or `Warn` rule so an earlier `Allow`
+/// can never bypass a later `Deny`.
 #[must_use]
 pub fn evaluate_policy(req: &JsonRpcRequest, rules: &[PolicyRule]) -> PolicyDecision {
     let target = req.policy_target();
-    let mut warn_match: Option<(String, String)> = None;
 
+    // Pass 1: Deny always takes precedence over Allow/Warn regardless of rule ordering.
     for rule in rules {
-        if !rule.enabled {
+        if rule.enabled
+            && rule.effect == PolicyEffect::Deny
+            && policy_pattern_matches(&rule.pattern, &target)
+        {
+            return PolicyDecision::Deny {
+                rule_id: rule.id.clone(),
+                reason: rule.description.clone(),
+            };
+        }
+    }
+
+    // Pass 2: Evaluate Allow and Warn rules.
+    let mut warn_match: Option<(String, String)> = None;
+    for rule in rules {
+        if !rule.enabled || rule.effect == PolicyEffect::Deny {
             continue;
         }
         if policy_pattern_matches(&rule.pattern, &target) {
             match rule.effect {
-                PolicyEffect::Deny => {
-                    return PolicyDecision::Deny {
-                        rule_id: rule.id.clone(),
-                        reason: rule.description.clone(),
-                    };
-                }
                 PolicyEffect::Warn => {
                     if warn_match.is_none() {
                         warn_match = Some((rule.id.clone(), rule.description.clone()));
                     }
                 }
                 PolicyEffect::Allow => return PolicyDecision::Allow,
+                PolicyEffect::Deny => {}
             }
         }
     }
@@ -397,7 +431,30 @@ impl McpCassette {
     }
 }
 
-/// Masks any real vault secrets appearing anywhere in a JSON-RPC response payload.
+/// Recursively masks all `serde_json::Value::String` leaves using `mask`, preserving valid JSON
+/// structure even when secrets contain quotes, backslashes, or newlines.
+pub fn mask_json_value(val: &mut Value, mask: &blood_proxy::StreamOutputMask) {
+    match val {
+        Value::String(s) => {
+            let masked = mask.mask_all(s.as_bytes());
+            *s = String::from_utf8_lossy(&masked).into_owned();
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_json_value(item, mask);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                mask_json_value(v, mask);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Masks any real vault secrets appearing anywhere in a JSON-RPC response payload by recursively
+/// masking all string leaves (never corrupting JSON syntax).
 pub fn mask_response_secrets(
     response: &JsonRpcResponse,
     vault: Option<&PhantomVault>,
@@ -409,21 +466,59 @@ pub fn mask_response_secrets(
         return Ok(response.clone());
     }
     let mask = v.build_output_mask()?;
-    let raw = serde_json::to_vec(response)?;
-    let masked = mask.mask_all(&raw);
-    let parsed: JsonRpcResponse = serde_json::from_slice(&masked)?;
-    Ok(parsed)
+    let mut cloned = response.clone();
+    if let Some(res) = cloned.result.as_mut() {
+        mask_json_value(res, &mask);
+    }
+    if let Some(err) = cloned.error.as_mut() {
+        let masked_msg = mask.mask_all(err.message.as_bytes());
+        err.message = String::from_utf8_lossy(&masked_msg).into_owned();
+        if let Some(data) = err.data.as_mut() {
+            mask_json_value(data, &mask);
+        }
+    }
+    Ok(cloned)
 }
 
-/// Records an outbound MCP request as `StepKind::McpCall` in `BloodStore`.
+/// Masks any real vault secrets appearing anywhere in a JSON-RPC request payload.
+pub fn mask_request_secrets(
+    request: &JsonRpcRequest,
+    vault: Option<&PhantomVault>,
+) -> Result<JsonRpcRequest> {
+    let Some(v) = vault else {
+        return Ok(request.clone());
+    };
+    if v.is_empty() {
+        return Ok(request.clone());
+    }
+    let mask = v.build_output_mask()?;
+    let mut cloned = request.clone();
+    if let Some(params) = cloned.params.as_mut() {
+        mask_json_value(params, &mask);
+    }
+    Ok(cloned)
+}
+
+/// Records an outbound MCP request as `StepKind::McpCall` in `BloodStore` (without vault masking).
 pub fn record_mcp_call_step(store: &mut BloodStore, request: &JsonRpcRequest) -> Result<StepId> {
-    let payload = serde_json::to_vec(request)?;
-    let target = request.policy_target();
+    record_mcp_call_step_masked(store, request, None)
+}
+
+/// Records an outbound MCP request as `StepKind::McpCall` in `BloodStore`, masking any real vault
+/// secrets in the recorded payload and summary metadata.
+pub fn record_mcp_call_step_masked(
+    store: &mut BloodStore,
+    request: &JsonRpcRequest,
+    vault: Option<&PhantomVault>,
+) -> Result<StepId> {
+    let masked_req = mask_request_secrets(request, vault)?;
+    let payload = serde_json::to_vec(&masked_req)?;
+    let target = masked_req.policy_target();
     let summary = format!("MCP call {target}");
     let meta = serde_json::json!({
-        "method": request.method,
+        "method": masked_req.method,
         "policy_target": target,
-        "fingerprint": request.vcr_fingerprint().as_str(),
+        "fingerprint": masked_req.vcr_fingerprint().as_str(),
     })
     .to_string();
     let step = store.record_step(StepKind::McpCall, &summary, Some(&payload), Some(&meta))?;

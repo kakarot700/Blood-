@@ -1,28 +1,35 @@
-//! MCP Streamable-HTTP proxy built on `hyper 1.13.1` + `hyper-util 0.1.23`.
+//! MCP Streamable-HTTP proxy built on `hyper 1.13.1`, `hyper-util 0.1.23`, and `tokio-rustls`
+//! (`ring` + `webpki-roots`).
 //!
-//! Proxies `POST` JSON-RPC 2.0 requests (preserving `Mcp-Session-Id`) to an upstream MCP server
-//! or serves deterministic recorded responses from an [`McpCassette`] in `VcrMode::ReplayStrict`.
-//! Supports both `application/json` and `text/event-stream` (SSE) MCP responses.
+//! Proxies `POST` (JSON-RPC 2.0 single & batch), `GET` (SSE passthrough), and `DELETE` requests
+//! to HTTP or HTTPS upstream MCP servers while preserving `Mcp-Session-Id`, `Authorization`,
+//! `MCP-Protocol-Version`, `Last-Event-ID`, and non-hop-by-hop headers, or serves deterministic
+//! recorded responses from an [`McpCassette`] in `VcrMode::ReplayStrict`.
 
 use crate::error::{McpError, Result};
 use crate::protocol::{
     JsonRpcId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpCassette, PolicyDecision,
-    evaluate_policy, mask_response_secrets, record_mcp_call_step, record_mcp_result_step,
+    evaluate_policy, mask_response_secrets, record_mcp_call_step_masked, record_mcp_result_step,
 };
 use blood_core::PolicyRule;
-use blood_proxy::{PhantomVault, VcrMode};
+use blood_proxy::{PhantomVault, VcrMode, ensure_ring_provider, ring_crypto_provider};
 use blood_store::BloodStore;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
-use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{
+    ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
-use std::net::SocketAddr;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type HttpBody = BoxBody<Bytes, BoxError>;
@@ -34,14 +41,16 @@ pub const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 #[derive(Clone)]
 pub struct HttpMcpProxyConfig {
     pub listen_addr: SocketAddr,
-    /// Upstream Streamable-HTTP endpoint URL (e.g. `http://127.0.0.1:8080/mcp`).
-    /// May be `None` in `VcrMode::ReplayStrict`.
+    /// Upstream Streamable-HTTP endpoint URL (e.g. `https://mcp.example.com/mcp` or
+    /// `http://127.0.0.1:8080/mcp`). May be `None` in `VcrMode::ReplayStrict`.
     pub upstream_url: Option<String>,
     pub vcr_mode: VcrMode,
     pub policies: Vec<PolicyRule>,
     pub cassette: Arc<Mutex<McpCassette>>,
     pub store: Option<Arc<Mutex<BloodStore>>>,
     pub vault: Option<Arc<Mutex<PhantomVault>>>,
+    /// Optional custom TLS root store for verifying HTTPS upstreams (defaults to WebPKI roots).
+    pub upstream_tls_roots: Option<Arc<RootCertStore>>,
 }
 
 impl Default for HttpMcpProxyConfig {
@@ -54,6 +63,7 @@ impl Default for HttpMcpProxyConfig {
             cassette: Arc::new(Mutex::new(McpCassette::new())),
             store: None,
             vault: None,
+            upstream_tls_roots: None,
         }
     }
 }
@@ -94,16 +104,25 @@ impl HttpMcpProxyHandle {
     }
 }
 
+struct SharedHttpState {
+    config: HttpMcpProxyConfig,
+    tls_config: Arc<ClientConfig>,
+}
+
 /// Local `hyper` Streamable-HTTP MCP proxy server.
 pub struct HttpMcpProxy;
 
 impl HttpMcpProxy {
     /// Starts the local Streamable-HTTP MCP proxy and returns a handle.
     pub async fn start(config: HttpMcpProxyConfig) -> Result<HttpMcpProxyHandle> {
+        ensure_ring_provider();
+        let tls_config = Arc::new(build_upstream_tls_config(
+            config.upstream_tls_roots.as_ref(),
+        )?);
         let listener = TcpListener::bind(config.listen_addr).await?;
         let addr = listener.local_addr()?;
         let cassette = Arc::clone(&config.cassette);
-        let shared = Arc::new(config);
+        let shared = Arc::new(SharedHttpState { config, tls_config });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
         let join_handle = tokio::spawn(async move {
@@ -114,11 +133,11 @@ impl HttpMcpProxy {
                         let Ok((stream, _peer)) = accepted else {
                             break;
                         };
-                        let cfg = Arc::clone(&shared);
+                        let st = Arc::clone(&shared);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
-                                handle_mcp_http(req, Arc::clone(&cfg))
+                                handle_mcp_http(req, Arc::clone(&st))
                             });
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .serve_connection(io, svc)
@@ -140,22 +159,108 @@ impl HttpMcpProxy {
 
 async fn handle_mcp_http(
     req: Request<Incoming>,
-    config: Arc<HttpMcpProxyConfig>,
+    state: Arc<SharedHttpState>,
 ) -> std::result::Result<Response<HttpBody>, hyper::Error> {
-    if req.method() != Method::POST {
-        return Ok(json_error_response(
+    let method = req.method().clone();
+    match method {
+        Method::POST => handle_mcp_post(req, state).await,
+        Method::GET | Method::DELETE => handle_mcp_passthrough(req, method, state).await,
+        _ => Ok(json_error_response(
             StatusCode::METHOD_NOT_ALLOWED,
-            "MCP Streamable-HTTP proxy expects POST",
+            "MCP Streamable-HTTP proxy expects POST, GET, or DELETE",
+        )),
+    }
+}
+
+async fn handle_mcp_passthrough(
+    req: Request<Incoming>,
+    method: Method,
+    state: Arc<SharedHttpState>,
+) -> std::result::Result<Response<HttpBody>, hyper::Error> {
+    let config = &state.config;
+    let req_headers = req.headers().clone();
+
+    if config.vcr_mode == VcrMode::ReplayStrict {
+        let status = if method == Method::DELETE {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        if status == StatusCode::NO_CONTENT {
+            let body: HttpBody = Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed();
+            let mut resp = Response::new(body);
+            *resp.status_mut() = StatusCode::NO_CONTENT;
+            return Ok(resp);
+        }
+        return Ok(json_error_response(
+            StatusCode::BAD_GATEWAY,
+            "GET SSE stream is unavailable in ReplayStrict mode",
         ));
     }
 
-    let session_id = req
-        .headers()
+    let Some(upstream_url) = config.upstream_url.as_deref() else {
+        return Ok(json_error_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream_url not configured",
+        ));
+    };
+
+    let upstream_resp = match forward_to_upstream(
+        upstream_url,
+        method,
+        &req_headers,
+        Bytes::new(),
+        &state.tls_config,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                &err.to_string(),
+            ));
+        }
+    };
+
+    let status = upstream_resp.status();
+    let mut resp_headers = upstream_resp.headers().clone();
+    strip_hop_by_hop_headers(&mut resp_headers);
+    resp_headers.remove(CONTENT_LENGTH);
+
+    let raw_body = match upstream_resp.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(err) => {
+            return Ok(json_error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("failed to read upstream response: {err}"),
+            ));
+        }
+    };
+
+    let masked_bytes = mask_raw_bytes(&raw_body, config);
+    let body: HttpBody = Full::new(masked_bytes)
+        .map_err(|never| match never {})
+        .boxed();
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = resp_headers;
+    Ok(resp)
+}
+
+async fn handle_mcp_post(
+    req: Request<Incoming>,
+    state: Arc<SharedHttpState>,
+) -> std::result::Result<Response<HttpBody>, hyper::Error> {
+    let config = &state.config;
+    let req_headers = req.headers().clone();
+    let session_id = req_headers
         .get(MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let accept_hdr = req
-        .headers()
+    let accept_hdr = req_headers
         .get(ACCEPT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
@@ -177,18 +282,32 @@ async fn handle_mcp_http(
         ));
     };
 
-    let parsed = match JsonRpcMessage::parse(body_str) {
-        Ok(JsonRpcMessage::Request(r)) => r,
-        Ok(JsonRpcMessage::Response(_)) => {
-            return Ok(json_error_response(
-                StatusCode::BAD_REQUEST,
-                "expected JSON-RPC request",
-            ));
-        }
+    let parsed_msg = match JsonRpcMessage::parse(body_str) {
+        Ok(m) => m,
         Err(err) => {
             return Ok(json_error_response(
                 StatusCode::BAD_REQUEST,
                 &err.to_string(),
+            ));
+        }
+    };
+
+    let parsed = match parsed_msg {
+        JsonRpcMessage::Request(r) => r,
+        JsonRpcMessage::Batch(items) => {
+            return Ok(handle_mcp_post_batch(
+                items,
+                &req_headers,
+                body_bytes,
+                session_id.as_deref(),
+                &state,
+            )
+            .await);
+        }
+        JsonRpcMessage::Response(_) => {
+            return Ok(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "expected JSON-RPC request",
             ));
         }
     };
@@ -208,15 +327,24 @@ async fn handle_mcp_http(
         ));
     }
 
-    // 2. Record outbound MCP call step.
+    let vault_snapshot = config
+        .vault
+        .as_ref()
+        .and_then(|v| v.lock().ok().map(|g| g.clone()));
+
+    // 2. Record outbound MCP call step (with secret masking).
     if let Some(store_arc) = &config.store
         && let Ok(mut store) = store_arc.lock()
     {
-        let _ = record_mcp_call_step(&mut store, &parsed);
+        let _ = record_mcp_call_step_masked(&mut store, &parsed, vault_snapshot.as_ref());
     }
 
     // 3. Hermetic VCR replay mode (zero network access).
     if config.vcr_mode == VcrMode::ReplayStrict {
+        if parsed.is_notification() {
+            return Ok(accepted_notification_response(session_id.as_deref()));
+        }
+
         let replayed = config
             .cassette
             .lock()
@@ -268,9 +396,10 @@ async fn handle_mcp_http(
 
     let upstream_resp = match forward_to_upstream(
         upstream_url,
-        &body_bytes,
-        session_id.as_deref(),
-        accept_hdr.as_deref(),
+        Method::POST,
+        &req_headers,
+        body_bytes,
+        &state.tls_config,
     )
     .await
     {
@@ -306,11 +435,6 @@ async fn handle_mcp_http(
         }
     };
 
-    let vault_snapshot = config
-        .vault
-        .as_ref()
-        .and_then(|v| v.lock().ok().map(|g| g.clone()));
-
     let rpc_resp = if is_sse {
         extract_jsonrpc_from_sse(&raw_body)
     } else {
@@ -320,8 +444,7 @@ async fn handle_mcp_http(
     };
 
     if let Some(raw_rpc) = rpc_resp {
-        let final_rpc = match persist_and_mask(&parsed, &raw_rpc, vault_snapshot.as_ref(), &config)
-        {
+        let final_rpc = match persist_and_mask(&parsed, &raw_rpc, vault_snapshot.as_ref(), config) {
             Ok(r) => r,
             Err(err) => {
                 return Ok(json_error_response(
@@ -340,18 +463,163 @@ async fn handle_mcp_http(
         ));
     }
 
-    // Fallback for non-JSON-RPC responses (e.g. 202 Accepted for notifications).
+    // Fallback for non-JSON-RPC responses (e.g. 202 Accepted or plain text): mask secrets!
+    let masked_fallback = mask_raw_bytes(&raw_body, config);
     let mut headers = HeaderMap::new();
     if let Some(sid) = resp_session
         && let Ok(hv) = HeaderValue::from_str(&sid)
     {
         headers.insert(HeaderName::from_static(MCP_SESSION_ID_HEADER), hv);
     }
-    let body: HttpBody = Full::new(raw_body).map_err(|never| match never {}).boxed();
+    let body: HttpBody = Full::new(masked_fallback)
+        .map_err(|never| match never {})
+        .boxed();
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
     Ok(resp)
+}
+
+async fn handle_mcp_post_batch(
+    items: Vec<JsonRpcMessage>,
+    req_headers: &HeaderMap,
+    raw_body: Bytes,
+    session_id: Option<&str>,
+    state: &SharedHttpState,
+) -> Response<HttpBody> {
+    let config = &state.config;
+    let vault_snapshot = config
+        .vault
+        .as_ref()
+        .and_then(|v| v.lock().ok().map(|g| g.clone()));
+
+    let mut requests = Vec::new();
+    for item in items {
+        let JsonRpcMessage::Request(req) = item else {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "JSON-RPC batch POST must contain only requests/notifications",
+            );
+        };
+        if let PolicyDecision::Deny { rule_id, reason } = evaluate_policy(&req, &config.policies) {
+            let err_resp = JsonRpcResponse::err(
+                req.id.unwrap_or(JsonRpcId::Null),
+                -32003,
+                format!("blocked by policy '{rule_id}': {reason}"),
+                None,
+            );
+            return json_rpc_http_response(StatusCode::FORBIDDEN, &err_resp, session_id);
+        }
+        if let Some(store_arc) = &config.store
+            && let Ok(mut store) = store_arc.lock()
+        {
+            let _ = record_mcp_call_step_masked(&mut store, &req, vault_snapshot.as_ref());
+        }
+        requests.push(req);
+    }
+
+    if config.vcr_mode == VcrMode::ReplayStrict {
+        let mut responses = Vec::new();
+        for req in &requests {
+            if req.is_notification() {
+                continue;
+            }
+            let replayed = config.cassette.lock().ok().and_then(|mut c| c.replay(req));
+            match replayed {
+                Some(r) => responses.push(r),
+                None => responses.push(JsonRpcResponse::err(
+                    req.id.clone().unwrap_or(JsonRpcId::Null),
+                    -32001,
+                    format!(
+                        "hermetic MCP VCR miss for '{}' (fingerprint {})",
+                        req.method,
+                        req.vcr_fingerprint()
+                    ),
+                    None,
+                )),
+            }
+        }
+        if responses.is_empty() {
+            return accepted_notification_response(session_id);
+        }
+        let bytes = serde_json::to_vec(&responses).unwrap_or_default();
+        return raw_json_http_response(StatusCode::OK, Bytes::from(bytes), session_id);
+    }
+
+    let Some(upstream_url) = config.upstream_url.as_deref() else {
+        return json_error_response(StatusCode::BAD_GATEWAY, "upstream_url not configured");
+    };
+
+    let upstream_resp = match forward_to_upstream(
+        upstream_url,
+        Method::POST,
+        req_headers,
+        raw_body,
+        &state.tls_config,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => return json_error_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+    };
+
+    let status = upstream_resp.status();
+    let resp_session = upstream_resp
+        .headers()
+        .get(MCP_SESSION_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| session_id.map(str::to_owned));
+    let upstream_bytes = match upstream_resp.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(err) => {
+            return json_error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("failed to read upstream batch response: {err}"),
+            );
+        }
+    };
+
+    if let Ok(raw_resps) = serde_json::from_slice::<Vec<JsonRpcResponse>>(&upstream_bytes) {
+        let mut final_resps = Vec::with_capacity(raw_resps.len());
+        for raw_rpc in &raw_resps {
+            if let Some(matching_req) = requests.iter().find(|r| r.id.as_ref() == Some(&raw_rpc.id))
+            {
+                match persist_and_mask(matching_req, raw_rpc, vault_snapshot.as_ref(), config) {
+                    Ok(masked) => final_resps.push(masked),
+                    Err(err) => {
+                        return json_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &err.to_string(),
+                        );
+                    }
+                }
+            } else if let Ok(masked) = mask_response_secrets(raw_rpc, vault_snapshot.as_ref()) {
+                final_resps.push(masked);
+            }
+        }
+        let bytes = serde_json::to_vec(&final_resps).unwrap_or_default();
+        return raw_json_http_response(status, Bytes::from(bytes), resp_session.as_deref());
+    }
+
+    let masked_fallback = mask_raw_bytes(&upstream_bytes, config);
+    raw_json_http_response(status, masked_fallback, resp_session.as_deref())
+}
+
+fn mask_raw_bytes(raw: &Bytes, config: &HttpMcpProxyConfig) -> Bytes {
+    let Some(vault_arc) = &config.vault else {
+        return raw.clone();
+    };
+    let Ok(vault) = vault_arc.lock() else {
+        return raw.clone();
+    };
+    if vault.is_empty() {
+        return raw.clone();
+    }
+    let Ok(mask) = vault.build_output_mask() else {
+        return raw.clone();
+    };
+    Bytes::from(mask.mask_all(raw))
 }
 
 fn persist_and_mask(
@@ -390,51 +658,145 @@ fn persist_and_mask(
 
 async fn forward_to_upstream(
     upstream_url: &str,
-    body: &Bytes,
-    session_id: Option<&str>,
-    accept: Option<&str>,
+    method: Method,
+    incoming_headers: &HeaderMap,
+    body: Bytes,
+    tls_config: &Arc<ClientConfig>,
 ) -> Result<Response<Incoming>> {
     let uri: Uri = upstream_url
         .parse()
         .map_err(|e| McpError::Http(format!("invalid upstream URL '{upstream_url}': {e}")))?;
+    let is_https = uri.scheme_str() == Some("https");
     let host = uri
         .host()
         .ok_or_else(|| McpError::Http(format!("upstream URL missing host: '{upstream_url}'")))?;
-    let port = uri.port_u16().unwrap_or(80);
+    let default_port = if is_https { 443 } else { 80 };
+    let port = uri.port_u16().unwrap_or(default_port);
     let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
 
-    let tcp = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| McpError::Http(format!("failed to connect upstream {host}:{port}: {e}")))?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-        .await
-        .map_err(|e| McpError::Http(format!("upstream handshake failed: {e}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let mut out_headers = incoming_headers.clone();
+    strip_hop_by_hop_headers(&mut out_headers);
+    out_headers.remove(CONTENT_LENGTH);
+    out_headers.remove(HOST);
 
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(HOST, format!("{host}:{port}"))
-        .header(CONTENT_TYPE, "application/json")
-        .header(
+    let host_header = if port == default_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    if let Ok(hv) = HeaderValue::from_str(&host_header) {
+        out_headers.insert(HOST, hv);
+    }
+    if method == Method::POST && !out_headers.contains_key(CONTENT_TYPE) {
+        out_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    if !out_headers.contains_key(ACCEPT) {
+        out_headers.insert(
             ACCEPT,
-            accept.unwrap_or("application/json, text/event-stream"),
+            HeaderValue::from_static("application/json, text/event-stream"),
         );
-
-    if let Some(sid) = session_id {
-        builder = builder.header(MCP_SESSION_ID_HEADER, sid);
     }
 
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(hdrs) = builder.headers_mut() {
+        *hdrs = out_headers;
+    }
     let req = builder
-        .body(Full::new(body.clone()))
+        .body(Full::new(body))
         .map_err(|e| McpError::Http(format!("failed to build upstream request: {e}")))?;
 
-    sender
-        .send_request(req)
+    let connect_host = host.trim_matches(|c| c == '[' || c == ']');
+    let tcp = TcpStream::connect((connect_host, port))
         .await
-        .map_err(|e| McpError::Http(format!("upstream MCP request failed: {e}")))
+        .map_err(|e| McpError::Http(format!("failed to connect upstream {host}:{port}: {e}")))?;
+
+    if is_https {
+        let connector = TlsConnector::from(Arc::clone(tls_config));
+        let server_name = parse_server_name(connect_host)?;
+        let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+            McpError::Http(format!(
+                "upstream TLS handshake failed for {host}:{port}: {e}"
+            ))
+        })?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|e| McpError::Http(format!("upstream HTTPS handshake failed: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| McpError::Http(format!("upstream MCP HTTPS request failed: {e}")))
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| McpError::Http(format!("upstream handshake failed: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| McpError::Http(format!("upstream MCP request failed: {e}")))
+    }
+}
+
+fn build_upstream_tls_config(custom_roots: Option<&Arc<RootCertStore>>) -> Result<ClientConfig> {
+    let provider = Arc::new(ring_crypto_provider());
+    let roots = match custom_roots {
+        Some(store) => (**store).clone(),
+        None => {
+            let mut store = RootCertStore::empty();
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            store
+        }
+    };
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| McpError::Http(format!("failed to select client TLS versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
+fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(host.to_owned())
+        .map_err(|e| McpError::Http(format!("invalid TLS server name '{host}': {e}")))
+}
+
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let nominated: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderName::from_bytes(s.as_bytes()).ok())
+        .collect();
+
+    const HOP: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    for name in HOP {
+        headers.remove(*name);
+    }
+    for name in nominated {
+        headers.remove(&name);
+    }
 }
 
 fn extract_jsonrpc_from_sse(raw: &[u8]) -> Option<JsonRpcResponse> {
@@ -451,12 +813,27 @@ fn extract_jsonrpc_from_sse(raw: &[u8]) -> Option<JsonRpcResponse> {
     None
 }
 
-fn json_rpc_http_response(
+fn accepted_notification_response(session_id: Option<&str>) -> Response<HttpBody> {
+    let mut headers = HeaderMap::new();
+    if let Some(sid) = session_id
+        && let Ok(hv) = HeaderValue::from_str(sid)
+    {
+        headers.insert(HeaderName::from_static(MCP_SESSION_ID_HEADER), hv);
+    }
+    let body: HttpBody = Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed();
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    *resp.headers_mut() = headers;
+    resp
+}
+
+fn raw_json_http_response(
     status: StatusCode,
-    rpc: &JsonRpcResponse,
+    bytes: Bytes,
     session_id: Option<&str>,
 ) -> Response<HttpBody> {
-    let bytes = serde_json::to_vec(rpc).unwrap_or_default();
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Some(sid) = session_id
@@ -464,13 +841,20 @@ fn json_rpc_http_response(
     {
         headers.insert(HeaderName::from_static(MCP_SESSION_ID_HEADER), hv);
     }
-    let body: HttpBody = Full::new(Bytes::from(bytes))
-        .map_err(|never| match never {})
-        .boxed();
+    let body: HttpBody = Full::new(bytes).map_err(|never| match never {}).boxed();
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
     resp
+}
+
+fn json_rpc_http_response(
+    status: StatusCode,
+    rpc: &JsonRpcResponse,
+    session_id: Option<&str>,
+) -> Response<HttpBody> {
+    let bytes = serde_json::to_vec(rpc).unwrap_or_default();
+    raw_json_http_response(status, Bytes::from(bytes), session_id)
 }
 
 fn sse_rpc_http_response(rpc: &JsonRpcResponse, session_id: Option<&str>) -> Response<HttpBody> {

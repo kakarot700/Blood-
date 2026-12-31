@@ -16,9 +16,12 @@ pub use ca::{
 pub use error::{ProxyError, Result};
 pub use proxy::{
     DEFAULT_NO_PROXY, MitmProxy, ProxyConfig, ProxyHandle, ProxyState, build_child_proxy_env,
-    should_bypass_proxy,
+    should_bypass_proxy, should_bypass_proxy_for_port,
 };
-pub use sse::{CapturedToolCall, LlmProvider, SseParser, SseSummary, SseTeeBody, TokenUsage};
+pub use sse::{
+    CapturedToolCall, LlmProvider, ResponseEncoding, SseParser, SseSummary, SseTeeBody, TokenUsage,
+    decompress_body,
+};
 pub use vault::{
     InjectedText, InjectionReport, PhantomVault, SecretEntry, StreamOutputMask,
     deterministic_phantom_token, host_matches_allowlist,
