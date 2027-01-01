@@ -5,16 +5,25 @@
 //! - `--no-proxy`, `--no-shims`, and parent `NO_PROXY` merging
 
 use anyhow::Result;
+#[cfg(unix)]
 use blood_core::{ExitCode, StepKind};
+#[cfg(unix)]
 use blood_store::BloodStore;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
