@@ -544,6 +544,7 @@ for line in sys.stdin:
 "#;
 
     let bin = env!("CARGO_BIN_EXE_blood");
+    let python_bin = if cfg!(windows) { "python" } else { "python3" };
     let mut child = Command::new(bin)
         .arg("--dir")
         .arg(root)
@@ -552,7 +553,7 @@ for line in sys.stdin:
             "stdio",
             "--vcr-record",
             "--",
-            "python3",
+            python_bin,
             "-u",
             "-c",
             mcp_server,

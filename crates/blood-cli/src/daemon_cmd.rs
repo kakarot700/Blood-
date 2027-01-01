@@ -217,6 +217,13 @@ pub fn execute_daemon_start(opts: DaemonStartOptions) -> Result<DaemonOutput> {
         })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
 
     let mut child = cmd.spawn().context("failed to spawn background daemon")?;
     if has_secrets && let Some(mut stdin) = child.stdin.take() {
@@ -231,7 +238,7 @@ pub fn execute_daemon_start(opts: DaemonStartOptions) -> Result<DaemonOutput> {
     }
     let child_pid = child.id();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             bail!("background daemon exited prematurely with status {status}");
@@ -459,6 +466,9 @@ fn cleanup_daemon_files(blood_home: &Path, state: Option<&DaemonState>) {
 fn terminate_pid(pid: u32) -> Result<()> {
     let status = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .context("failed to send SIGTERM to daemon")?;
     if !status.success() && process_alive(pid) {
@@ -471,6 +481,9 @@ fn terminate_pid(pid: u32) -> Result<()> {
 fn force_kill_pid(pid: u32) {
     let _ = Command::new("kill")
         .args(["-KILL", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
@@ -478,6 +491,9 @@ fn force_kill_pid(pid: u32) {
 fn terminate_pid(pid: u32) -> Result<()> {
     let _ = Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     Ok(())
 }

@@ -389,17 +389,28 @@ fn daemon_lifecycle_healthz_and_stale_pid_cleanup() -> Result<()> {
     assert!(!blood_home.join("daemon.json").exists());
 
     // 2. Start daemon
-    let start_out = Command::new(blood_bin())
+    // Capture stdout/stderr via temp files rather than pipes: on Windows, `std::process::Command`
+    // spawns children with `bInheritHandles = TRUE`, so the detached background daemon inherits
+    // pipe handles and would block `Command::output()` waiting for pipe EOF.
+    let start_stdout_path = tmp.path().join("daemon_start.stdout");
+    let start_stderr_path = tmp.path().join("daemon_start.stderr");
+    let start_stdout_file = fs::File::create(&start_stdout_path)?;
+    let start_stderr_file = fs::File::create(&start_stderr_path)?;
+    let start_status = Command::new(blood_bin())
         .env("BLOOD_HOME", &blood_home)
         .args(["--json", "daemon", "start"])
-        .output()?;
+        .stdout(Stdio::from(start_stdout_file))
+        .stderr(Stdio::from(start_stderr_file))
+        .status()?;
+    let start_stdout = fs::read(&start_stdout_path)?;
+    let start_stderr = fs::read(&start_stderr_path)?;
     assert_eq!(
-        start_out.status.code(),
+        start_status.code(),
         Some(ExitCode::OK),
         "daemon start stderr: {}",
-        String::from_utf8_lossy(&start_out.stderr)
+        String::from_utf8_lossy(&start_stderr)
     );
-    let start_val: Value = serde_json::from_slice(&start_out.stdout)?;
+    let start_val: Value = serde_json::from_slice(&start_stdout)?;
     assert_eq!(start_val["running"], true);
     let proxy_addr = start_val["state"]["proxy_addr"]
         .as_str()
