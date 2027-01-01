@@ -141,7 +141,7 @@ impl EphemeralCa {
     }
 
     /// Returns a combined PEM trust bundle containing the host's system root CAs (or a
-    /// fallback derived from `webpki_roots::TLS_SERVER_ROOTS`) concatenated with this
+    /// fallback derived from `webpki_root_certs::TLS_SERVER_ROOT_CERTS`) concatenated with this
     /// ephemeral MITM root CA.
     ///
     /// Use this bundle for environment variables that *replace* the default OS trust store
@@ -305,9 +305,28 @@ fn load_system_root_cas_pem() -> String {
         }
     }
 
-    // Do not emit invalid `BEGIN PUBLIC KEY` PEM blocks if no system certificate bundle exists;
-    // `ca_bundle_pem` will still contain the valid ephemeral MITM root CA certificate.
-    String::new()
+    // Fallback for Windows and minimal containers where no Unix PEM bundle file exists:
+    // PEM-encode Mozilla's trusted X.509 root CA certificates from `webpki-root-certs`.
+    encode_webpki_root_certs_pem()
+}
+
+fn encode_webpki_root_certs_pem() -> String {
+    use base64::Engine as _;
+
+    let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+    let mut out = String::with_capacity(certs.len() * 1400);
+    for cert in certs {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(cert.as_ref());
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+    }
+    out
 }
 
 /// Normalizes a hostname or authority string by strictly parsing as an IP address or RFC 3986
@@ -395,6 +414,42 @@ mod tests {
         let bundle = ca.ca_bundle_pem();
         assert!(bundle.contains("BEGIN CERTIFICATE"));
         assert!(!bundle.contains("BEGIN PUBLIC KEY"));
+        Ok(())
+    }
+
+    #[test]
+    fn webpki_root_certs_fallback_emits_valid_x509_certificates() -> Result<()> {
+        use base64::Engine as _;
+
+        let pem = encode_webpki_root_certs_pem();
+        let begin_count = pem.matches("-----BEGIN CERTIFICATE-----").count();
+        let end_count = pem.matches("-----END CERTIFICATE-----").count();
+        assert_eq!(begin_count, webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+        assert_eq!(begin_count, end_count);
+        assert!(
+            begin_count >= 100,
+            "expected Mozilla root CA set, got {begin_count} certs"
+        );
+        assert!(!pem.contains("BEGIN PUBLIC KEY"));
+
+        // Verify the first PEM block decodes back to a valid X.509 DER cert accepted by rustls.
+        let first_block = pem
+            .split("-----BEGIN CERTIFICATE-----\n")
+            .nth(1)
+            .and_then(|rest| rest.split("-----END CERTIFICATE-----").next())
+            .ok_or_else(|| ProxyError::Ca("missing PEM block".to_owned()))?;
+        let compact: String = first_block
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .map_err(|e| ProxyError::Ca(format!("invalid base64 in PEM fallback: {e}")))?;
+        let mut store = RootCertStore::empty();
+        store
+            .add(CertificateDer::from(der))
+            .map_err(|e| ProxyError::Tls(format!("fallback root cert rejected by rustls: {e}")))?;
+        assert_eq!(store.len(), 1);
         Ok(())
     }
 }

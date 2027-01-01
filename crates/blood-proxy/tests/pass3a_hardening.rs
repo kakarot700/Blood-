@@ -33,16 +33,11 @@ fn combined_ca_bundle_tls_env_vars_and_wildcard_no_proxy() -> Result<()> {
     let ca = EphemeralCa::generate()?;
     let bundle = ca.ca_bundle_pem();
     let cert_count = bundle.matches("-----BEGIN CERTIFICATE-----").count();
-    #[cfg(unix)]
     assert!(
         cert_count >= 2,
-        "expected ephemeral CA + system roots in ca_bundle_pem, got {cert_count} certs"
+        "expected ephemeral CA + system/webpki roots in ca_bundle_pem, got {cert_count} certs"
     );
-    #[cfg(not(unix))]
-    assert!(
-        cert_count >= 1,
-        "expected at least ephemeral CA in ca_bundle_pem, got {cert_count} certs"
-    );
+    assert!(!bundle.contains("BEGIN PUBLIC KEY"));
     assert!(bundle.contains(ca.ca_cert_pem()));
 
     let env = build_child_proxy_env_with_bundle(
