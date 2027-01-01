@@ -323,14 +323,15 @@ fn license_is_spdx_201_lines_and_action_upload_sarif_is_sha_pinned()
 
     let action = fs::read_to_string(repo_root.join("action.yml"))?;
     assert!(
-        !action.contains("uses: github/codeql-action/upload-sarif@v3"),
-        "action.yml must not use floating @v3 tag for upload-sarif"
+        !action.contains("uses: github/codeql-action/upload-sarif@v3")
+            && !action.contains("uses: github/codeql-action/upload-sarif@v4"),
+        "action.yml must not use floating @v3/@v4 tag for upload-sarif"
     );
     assert!(
         action.contains(
-            "uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063"
+            "uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c"
         ),
-        "action.yml must SHA-pin github/codeql-action/upload-sarif"
+        "action.yml must SHA-pin github/codeql-action/upload-sarif to v4.39.7"
     );
 
     Ok(())

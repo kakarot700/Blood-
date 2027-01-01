@@ -200,7 +200,7 @@ pub enum DaemonCommand {
 pub enum BundleCommand {
     /// Export a session's steps and VCR exchanges into a BLAKE3-framed `.blood.zst` bundle.
     #[command(
-        after_help = "Examples:\n  blood bundle export --output session.blood.zst\n  blood bundle export --output session.blood.zst --allow-secrets"
+        after_help = "Examples:\n  blood bundle export --output session.blood.zst\n  blood bundle export --output session.blood.zst --signing-key /path/to/key\n  blood bundle export --output session.blood.zst --no-sign --allow-secrets"
     )]
     Export {
         /// Optional session ID to export (defaults to active session).
@@ -214,15 +214,35 @@ pub enum BundleCommand {
         /// Allow exporting even if the secret scanner detects potential secrets.
         #[arg(long)]
         allow_secrets: bool,
+
+        /// Path to a 32-byte signing key file for keyed BLAKE3-256 origin signing (defaults to `BLOOD_SIGNING_KEY` or `.blood/signing.key`).
+        #[arg(long, value_name = "PATH", conflicts_with = "no_sign")]
+        signing_key: Option<PathBuf>,
+
+        /// Export an unsigned bundle (unkeyed BLAKE3 integrity and attestation only).
+        #[arg(long, conflicts_with = "signing_key")]
+        no_sign: bool,
     },
 
     /// Verify BLAKE3 integrity and replay/inspect a `.blood.zst` bundle offline ($0 API cost).
     #[command(
-        after_help = "Examples:\n  blood bundle replay session.blood.zst\n  blood --json bundle replay session.blood.zst"
+        after_help = "Examples:\n  blood bundle replay session.blood.zst\n  blood bundle replay session.blood.zst --verify-signature\n  blood --json bundle replay session.blood.zst --signing-key /path/to/key"
     )]
     Replay {
         /// Path to the `.blood.zst` archive.
         path: PathBuf,
+
+        /// Require and verify a keyed BLAKE3-256 origin signature on the bundle.
+        #[arg(long, conflicts_with = "no_verify_signature")]
+        verify_signature: bool,
+
+        /// Skip keyed signature verification even when a local signing key is available.
+        #[arg(long, conflicts_with = "verify_signature")]
+        no_verify_signature: bool,
+
+        /// Path to a 32-byte signing key file (or set `BLOOD_SIGNING_KEY`, or defaults to `.blood/signing.key`).
+        #[arg(long, value_name = "PATH")]
+        signing_key: Option<PathBuf>,
     },
 }
 
