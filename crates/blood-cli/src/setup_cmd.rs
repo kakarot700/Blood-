@@ -100,8 +100,13 @@ pub fn execute_setup(
                 });
             } else {
                 for t in hook_out.targets {
+                    let component = if t.target.starts_with("mcp:") {
+                        t.target
+                    } else {
+                        format!("hook:{}", t.target)
+                    };
                     steps.push(SetupStepReport {
-                        component: format!("hook:{}", t.target),
+                        component,
                         status: t.status,
                         details: t.path,
                     });
@@ -364,6 +369,88 @@ mod tests {
         let zsh_reverted = fs::read_to_string(&zshrc)?;
         assert!(!zsh_reverted.contains(SHELL_BEGIN_MARKER));
         assert!(zsh_reverted.contains("export PATH"));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_registers_and_uninstalls_mcp_for_all_seven_detected_agents() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work)?;
+        for rel in [
+            ".claude",
+            ".cursor",
+            ".codex",
+            ".config/opencode",
+            ".codeium/windsurf",
+            ".gemini",
+            ".copilot",
+        ] {
+            fs::create_dir_all(home.join(rel))?;
+        }
+
+        let env_ctx = EnvContext::detect_from(|_| None, false, false, false, None);
+        let opts = SetupOptions {
+            no_shell: true,
+            no_git_hook: true,
+            no_skill: true,
+            ..SetupOptions::default()
+        };
+
+        let applied = execute_setup(&work, &home, &env_ctx, &opts)?;
+        assert!(
+            applied.warnings.is_empty(),
+            "warnings: {:?}",
+            applied.warnings
+        );
+        for mcp_component in [
+            "mcp:claude",
+            "mcp:cursor",
+            "mcp:codex",
+            "mcp:opencode",
+            "mcp:windsurf",
+            "mcp:gemini",
+            "mcp:copilot",
+        ] {
+            assert!(
+                applied
+                    .steps
+                    .iter()
+                    .any(|s| s.component == mcp_component && s.status == "installed"),
+                "expected installed step for {mcp_component}, got: {:?}",
+                applied.steps
+            );
+        }
+
+        let uninst = execute_setup(
+            &work,
+            &home,
+            &env_ctx,
+            &SetupOptions {
+                uninstall: true,
+                ..opts
+            },
+        )?;
+        assert!(uninst.warnings.is_empty());
+        for mcp_component in [
+            "mcp:claude",
+            "mcp:cursor",
+            "mcp:codex",
+            "mcp:opencode",
+            "mcp:windsurf",
+            "mcp:gemini",
+            "mcp:copilot",
+        ] {
+            assert!(
+                uninst
+                    .steps
+                    .iter()
+                    .any(|s| s.component == mcp_component && s.status == "uninstalled"),
+                "expected uninstalled step for {mcp_component}, got: {:?}",
+                uninst.steps
+            );
+        }
         Ok(())
     }
 }
