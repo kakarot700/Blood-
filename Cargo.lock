@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "blood-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "blood-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "blood-exec"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blood-core",
  "blood-proxy",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "blood-mcp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "blood-core",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "blood-proxy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "blood-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "blood-core",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "blood-verify"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "blood-core",
