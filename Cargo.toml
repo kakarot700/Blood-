@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -30,12 +30,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-blood-core = { version = "0.2.4", path = "crates/blood-core" }
-blood-store = { version = "0.2.4", path = "crates/blood-store" }
-blood-proxy = { version = "0.2.4", path = "crates/blood-proxy" }
-blood-mcp = { version = "0.2.4", path = "crates/blood-mcp" }
-blood-exec = { version = "0.2.4", path = "crates/blood-exec" }
-blood-verify = { version = "0.2.4", path = "crates/blood-verify" }
+blood-core = { version = "0.2.5", path = "crates/blood-core" }
+blood-store = { version = "0.2.5", path = "crates/blood-store" }
+blood-proxy = { version = "0.2.5", path = "crates/blood-proxy" }
+blood-mcp = { version = "0.2.5", path = "crates/blood-mcp" }
+blood-exec = { version = "0.2.5", path = "crates/blood-exec" }
+blood-verify = { version = "0.2.5", path = "crates/blood-verify" }
 
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 blake3 = "1.8.9"
@@ -59,6 +59,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 ring = "0.17"
 webpki-roots = "1.0"
+rustls-native-certs = "0.8"
 webpki-root-certs = "1.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 flate2 = "1.0"

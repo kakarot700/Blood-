@@ -599,13 +599,32 @@ async fn send_http_request(
         .context("HTTP request failed")
 }
 
+/// Builds the TLS root store for self-update downloads: Mozilla webpki roots
+/// plus the operating system's native trust store.
+///
+/// webpki-only roots fail closed behind corporate TLS-inspecting proxies and
+/// in any environment with a locally installed CA (the native store covers
+/// those); the native load is best-effort so a platform without an accessible
+/// store still gets the webpki baseline.
+fn build_root_store() -> rustls::RootCertStore {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    if let Some(err) = native.errors.first() {
+        eprintln!(
+            "warning: failed to load some native TLS roots ({err}); falling back to webpki roots for the rest"
+        );
+    }
+    let _ = root_store.add_parsable_certificates(native.certs);
+    root_store
+}
+
 async fn send_https_request(
     host: &str,
     port: u16,
     req: Request<Empty<Bytes>>,
 ) -> Result<hyper::Response<hyper::body::Incoming>> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let root_store = build_root_store();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         blood_proxy::ca::ring_crypto_provider(),
     ))
@@ -622,7 +641,7 @@ async fn send_https_request(
     let tls = TlsConnector::from(Arc::new(config))
         .connect(server_name, tcp)
         .await
-        .with_context(|| format!("TLS handshake failed with {host}:{port}"))?;
+        .map_err(|err| anyhow!("TLS handshake failed with {host}:{port}: {err}"))?;
 
     let io = TokioIo::new(tls);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
@@ -1048,6 +1067,20 @@ mod tests {
         tar.extend_from_slice(content);
         let pad = (512 - (content.len() % 512)) % 512;
         tar.extend(std::iter::repeat_n(0_u8, pad));
+    }
+
+    #[test]
+    fn root_store_includes_webpki_and_native_roots() {
+        let store = build_root_store();
+        let webpki_count = webpki_roots::TLS_SERVER_ROOTS.len();
+        // Native roots are merged on top of the webpki baseline; the store
+        // must never end up smaller than webpki alone (which would mean the
+        // merge silently dropped the baseline).
+        assert!(
+            store.roots.len() >= webpki_count,
+            "root store has {} roots, webpki baseline is {webpki_count}",
+            store.roots.len()
+        );
     }
 
     fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>> {

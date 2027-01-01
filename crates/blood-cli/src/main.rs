@@ -120,10 +120,10 @@ fn main() {
                 if let Ok(serialized) = serde_json::to_string_pretty(&payload) {
                     eprintln!("{serialized}");
                 } else {
-                    eprintln!("error: {err}");
+                    eprintln!("error: {err:#}");
                 }
             } else {
-                eprintln!("error: {err}");
+                eprintln!("error: {err:#}");
             }
             process::exit(exit_code);
         }
@@ -139,7 +139,7 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
             _ => None,
         };
         return ErrorOutput {
-            error: err.to_string(),
+            error: format!("{err:#}"),
             exit_code: blood_err.exit_code(),
             code_kind: Some("blood_error"),
             rule: None,
@@ -150,21 +150,21 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
     if let Some(exec_err) = err.downcast_ref::<ExecError>() {
         return match exec_err {
             ExecError::PolicyDenied { rule, .. } => ErrorOutput {
-                error: err.to_string(),
+                error: format!("{err:#}"),
                 exit_code: ExitCode::POLICY_DENIED,
                 code_kind: Some("policy_denied"),
                 rule: Some(rule.clone()),
                 conflicting_paths: None,
             },
             ExecError::CircuitBreakerTripped { .. } => ErrorOutput {
-                error: err.to_string(),
+                error: format!("{err:#}"),
                 exit_code: ExitCode::CIRCUIT_BREAKER,
                 code_kind: Some("circuit_breaker_tripped"),
                 rule: None,
                 conflicting_paths: None,
             },
             _ => ErrorOutput {
-                error: err.to_string(),
+                error: format!("{err:#}"),
                 exit_code: ExitCode::ERROR,
                 code_kind: Some("exec_error"),
                 rule: None,
@@ -174,7 +174,7 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
     }
 
     ErrorOutput {
-        error: err.to_string(),
+        error: format!("{err:#}"),
         exit_code: ExitCode::ERROR,
         code_kind: None,
         rule: None,
@@ -184,7 +184,13 @@ fn classify_error(err: &anyhow::Error) -> ErrorOutput {
 
 fn resolve_dir(dir: Option<PathBuf>, walk_up_for_blood: bool) -> Result<PathBuf> {
     if let Some(path) = dir {
-        return Ok(path);
+        // Anchor a relative `--dir` (e.g. `--dir .`) at the process cwd.
+        // Returning it verbatim let the policy guard's workspace root
+        // degenerate to `/`, disabling symlink/taint checks for that run.
+        if path.is_absolute() {
+            return Ok(path);
+        }
+        return Ok(std::env::current_dir()?.join(path));
     }
     let cwd = std::env::current_dir()?;
     if !walk_up_for_blood {
