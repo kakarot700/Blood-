@@ -13,7 +13,10 @@ use blood_core::{Session, Step, now_ms};
 use blood_mcp::{MCP_ARTIFACT_KIND, McpExchange};
 use blood_proxy::{VCR_ARTIFACT_KIND, VcrExchange};
 use blood_store::BloodStore;
-use blood_verify::{ChangedLines, Finding, scan_secrets};
+use blood_verify::{
+    AttestationMode, ChangedLines, Finding, PROOF_SIGNATURE_ALGORITHM, resolve_signing_key,
+    scan_secrets,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -32,6 +35,18 @@ const BUNDLE_HEADER_LEN: usize = 8 + 32;
 /// Maximum decompressed `.blood.zst` bundle size (64 MiB) to guard against zstd decompression bombs.
 pub const MAX_BUNDLE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Canonical JSON payload hashed with keyed BLAKE3-256 to produce `signature`.
+#[derive(Debug, Serialize)]
+struct CanonicalBundleSigningPayload<'a> {
+    schema_version: &'a str,
+    exported_at_ms: i64,
+    session: &'a Session,
+    steps: &'a [Step],
+    http_exchanges: &'a [VcrExchange],
+    mcp_exchanges: &'a [McpExchange],
+    attestation_blake3: &'a str,
+}
+
 /// Deterministic JSON payload stored inside a `.blood.zst` bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VcrBundlePayload {
@@ -42,6 +57,115 @@ pub struct VcrBundlePayload {
     pub http_exchanges: Vec<VcrExchange>,
     pub mcp_exchanges: Vec<McpExchange>,
     pub attestation_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_algorithm: Option<String>,
+}
+
+impl VcrBundlePayload {
+    fn canonical_signing_bytes(&self) -> Result<Vec<u8>> {
+        let canonical = CanonicalBundleSigningPayload {
+            schema_version: &self.schema_version,
+            exported_at_ms: self.exported_at_ms,
+            session: &self.session,
+            steps: &self.steps,
+            http_exchanges: &self.http_exchanges,
+            mcp_exchanges: &self.mcp_exchanges,
+            attestation_blake3: &self.attestation_blake3,
+        };
+        Ok(serde_json::to_vec(&canonical)?)
+    }
+
+    /// Computes the keyed BLAKE3-256 MAC hex digest over the canonical bundle payload.
+    pub fn compute_keyed_signature(&self, key: &[u8; 32]) -> Result<String> {
+        let canonical = self.canonical_signing_bytes()?;
+        Ok(blake3::keyed_hash(key, &canonical).to_hex().to_string())
+    }
+
+    /// Attaches a keyed BLAKE3-256 origin signature to this bundle payload.
+    pub fn sign_with_key(&mut self, key: &[u8; 32]) -> Result<()> {
+        self.signature = Some(self.compute_keyed_signature(key)?);
+        self.signature_algorithm = Some(PROOF_SIGNATURE_ALGORITHM.to_owned());
+        Ok(())
+    }
+
+    /// Returns `true` if this bundle carries a keyed origin signature.
+    #[must_use]
+    pub const fn has_signature(&self) -> bool {
+        self.signature.is_some()
+    }
+
+    /// Validates the schema and format of `signature` and `signature_algorithm` whenever either
+    /// field is present (even when cryptographic key verification is not performed).
+    pub fn validate_signature_schema(&self) -> std::result::Result<(), String> {
+        match (
+            self.signature.as_deref(),
+            self.signature_algorithm.as_deref(),
+        ) {
+            (None, None) => Ok(()),
+            (Some(_), None) => {
+                Err("bundle has 'signature' without 'signature_algorithm'".to_owned())
+            }
+            (None, Some(_)) => {
+                Err("bundle has 'signature_algorithm' without 'signature'".to_owned())
+            }
+            (Some(sig), Some(algo)) => {
+                if algo != PROOF_SIGNATURE_ALGORITHM {
+                    return Err(format!(
+                        "unsupported signature_algorithm '{algo}' (expected '{PROOF_SIGNATURE_ALGORITHM}')"
+                    ));
+                }
+                if sig.is_empty() {
+                    return Err("bundle 'signature' is empty".to_owned());
+                }
+                if sig.len() != 64
+                    || !sig.bytes().all(|b| b.is_ascii_hexdigit())
+                    || blake3::Hash::from_hex(sig).is_err()
+                {
+                    return Err(
+                        "bundle 'signature' must be a valid 64-character hex BLAKE3-256 digest"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Verifies the keyed BLAKE3-256 MAC `signature` using constant-time `blake3::Hash` equality.
+    pub fn verify_signature(&self, key: &[u8; 32]) -> Result<bool> {
+        if self.signature_algorithm.as_deref() != Some(PROOF_SIGNATURE_ALGORITHM) {
+            return Ok(false);
+        }
+        let Some(sig_hex) = self.signature.as_deref() else {
+            return Ok(false);
+        };
+        let Ok(actual) = blake3::Hash::from_hex(sig_hex) else {
+            return Ok(false);
+        };
+        let canonical = self.canonical_signing_bytes()?;
+        let expected = blake3::keyed_hash(key, &canonical);
+        Ok(expected == actual)
+    }
+}
+
+/// Options for `blood bundle export`.
+#[derive(Debug, Clone, Default)]
+pub struct BundleExportOptions<'a> {
+    pub session_filter: Option<&'a str>,
+    pub allow_secrets: bool,
+    pub signing_key: Option<&'a Path>,
+    pub no_sign: bool,
+}
+
+/// Options for `blood bundle replay`.
+#[derive(Debug, Clone, Default)]
+pub struct BundleReplayOptions<'a> {
+    pub verify_signature: bool,
+    pub no_verify_signature: bool,
+    pub signing_key: Option<&'a Path>,
+    pub project_root: Option<&'a Path>,
 }
 
 /// Result of `blood bundle export`.
@@ -55,6 +179,8 @@ pub struct BundleExportOutput {
     pub mcp_exchanges_count: usize,
     pub compressed_bytes: usize,
     pub blake3_digest: String,
+    pub attestation_mode: AttestationMode,
+    pub signature_present: bool,
     pub secret_findings: Vec<Finding>,
 }
 
@@ -71,19 +197,23 @@ pub struct BundleReplayOutput {
     pub estimated_api_cost_usd: f64,
     pub blake3_digest: String,
     pub attestation_blake3: String,
+    pub attestation_mode: AttestationMode,
+    pub signature_present: bool,
+    pub signature_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Exports a session's steps and VCR exchanges into a secret-gated, BLAKE3-framed `.blood.zst` bundle.
 pub fn execute_bundle_export(
     root: &Path,
-    session_filter: Option<&str>,
     output_path: &Path,
-    allow_secrets: bool,
+    opts: BundleExportOptions<'_>,
 ) -> Result<BundleExportOutput> {
     let store = BloodStore::open(root)?;
     let session = store.active_session()?;
 
-    if let Some(requested) = session_filter
+    if let Some(requested) = opts.session_filter
         && requested != session.id.as_str()
     {
         bail!(
@@ -119,7 +249,7 @@ pub fn execute_bundle_export(
     let attestation_blake3 =
         compute_payload_attestation(&session, &steps, &http_exchanges, &mcp_exchanges)?;
 
-    let payload = VcrBundlePayload {
+    let mut payload = VcrBundlePayload {
         schema_version: BUNDLE_SCHEMA_VERSION.to_owned(),
         exported_at_ms: now_ms(),
         session: session.clone(),
@@ -127,12 +257,14 @@ pub fn execute_bundle_export(
         http_exchanges,
         mcp_exchanges,
         attestation_blake3,
+        signature: None,
+        signature_algorithm: None,
     };
 
     // Scan raw unescaped exchange headers/bodies and step metadata with blood-verify's secret scanner.
     let secret_findings = scan_bundle_payload_for_secrets(&payload);
 
-    if !secret_findings.is_empty() && !allow_secrets {
+    if !secret_findings.is_empty() && !opts.allow_secrets {
         return Ok(BundleExportOutput {
             exported: false,
             output_path: output_path.display().to_string(),
@@ -142,9 +274,24 @@ pub fn execute_bundle_export(
             mcp_exchanges_count: payload.mcp_exchanges.len(),
             compressed_bytes: 0,
             blake3_digest: String::new(),
+            attestation_mode: AttestationMode::Unkeyed,
+            signature_present: false,
             secret_findings,
         });
     }
+
+    let attestation_mode = if opts.no_sign {
+        AttestationMode::Unkeyed
+    } else if let Some(key) = resolve_signing_key(opts.signing_key, Some(root), true)? {
+        payload.sign_with_key(&key)?;
+        if !payload.verify_signature(&key)? {
+            bail!("bundle keyed BLAKE3-256 signature verification failed");
+        }
+        AttestationMode::KeyedVerified
+    } else {
+        AttestationMode::Unkeyed
+    };
+    let signature_present = payload.has_signature();
 
     let canonical_bytes = serde_json::to_vec(&payload)?;
     let compressed = zstd::encode_all(canonical_bytes.as_slice(), 3)
@@ -174,12 +321,18 @@ pub fn execute_bundle_export(
         mcp_exchanges_count: payload.mcp_exchanges.len(),
         compressed_bytes: framed.len(),
         blake3_digest: digest.to_hex().to_string(),
+        attestation_mode,
+        signature_present,
         secret_findings,
     })
 }
 
-/// Verifies BLAKE3 integrity BEFORE decompressing and replays/validates a `.blood.zst` bundle offline ($0 cost).
-pub fn execute_bundle_replay(bundle_path: &Path) -> Result<BundleReplayOutput> {
+/// Verifies BLAKE3 integrity BEFORE decompressing, checks optional/required keyed origin
+/// signature, and replays/validates a `.blood.zst` bundle offline ($0 cost).
+pub fn execute_bundle_replay(
+    bundle_path: &Path,
+    opts: BundleReplayOptions<'_>,
+) -> Result<BundleReplayOutput> {
     let raw = fs::read(bundle_path)
         .with_context(|| format!("failed to read bundle {}", bundle_path.display()))?;
 
@@ -236,6 +389,84 @@ pub fn execute_bundle_replay(bundle_path: &Path) -> Result<BundleReplayOutput> {
         );
     }
 
+    // Always validate signature/signature_algorithm schema & format whenever either field is
+    // present, regardless of whether a signing key is available or `--no-verify-signature` is set.
+    if let Err(schema_err) = payload.validate_signature_schema() {
+        bail!(
+            "invalid bundle signature schema for {}: {schema_err}",
+            bundle_path.display()
+        );
+    }
+
+    let sig_present = payload.has_signature();
+    let (attestation_mode, signature_verified, warning) = if opts.verify_signature {
+        if !sig_present {
+            bail!(
+                "bundle {} is unsigned (missing signature); keyed signature required by --verify-signature",
+                bundle_path.display()
+            );
+        }
+        let key = match resolve_signing_key(opts.signing_key, opts.project_root, false) {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                bail!(
+                    "no signing key found (pass --signing-key <PATH>, set BLOOD_SIGNING_KEY, or provide .blood/signing.key)"
+                );
+            }
+            Err(err) => {
+                bail!("failed to load signing key: {err}");
+            }
+        };
+        if !payload.verify_signature(&key)? {
+            bail!(
+                "keyed BLAKE3-256 signature verification failed for {} (wrong key or tampered bundle)",
+                bundle_path.display()
+            );
+        }
+        (AttestationMode::KeyedVerified, Some(true), None)
+    } else if opts.no_verify_signature {
+        (
+            AttestationMode::Unkeyed,
+            None,
+            Some(
+                "WARNING: Signature verification skipped via --no-verify-signature; only unkeyed BLAKE3 integrity and attestation were checked."
+                    .to_owned(),
+            ),
+        )
+    } else if sig_present {
+        match resolve_signing_key(opts.signing_key, opts.project_root, false) {
+            Ok(Some(key)) => {
+                if !payload.verify_signature(&key)? {
+                    bail!(
+                        "keyed BLAKE3-256 signature verification failed for {} (wrong key or tampered bundle)",
+                        bundle_path.display()
+                    );
+                }
+                (AttestationMode::KeyedVerified, Some(true), None)
+            }
+            Ok(None) => (
+                AttestationMode::Unkeyed,
+                None,
+                Some(
+                    "WARNING: Bundle contains a signature, but no local signing key was found; signature was NOT cryptographically verified (pass --signing-key <PATH>, set BLOOD_SIGNING_KEY, or use --verify-signature to fail closed)."
+                        .to_owned(),
+                ),
+            ),
+            Err(err) => {
+                bail!("failed to load signing key: {err}");
+            }
+        }
+    } else {
+        (
+            AttestationMode::Unkeyed,
+            None,
+            Some(
+                "WARNING: Bundle is unsigned (unkeyed BLAKE3 integrity and attestation only; pass --verify-signature to require a keyed signature)."
+                    .to_owned(),
+            ),
+        )
+    };
+
     Ok(BundleReplayOutput {
         verified: true,
         bundle_path: bundle_path.display().to_string(),
@@ -247,6 +478,10 @@ pub fn execute_bundle_replay(bundle_path: &Path) -> Result<BundleReplayOutput> {
         estimated_api_cost_usd: 0.0,
         blake3_digest: actual_digest.to_hex().to_string(),
         attestation_blake3: payload.attestation_blake3,
+        attestation_mode,
+        signature_present: sig_present,
+        signature_verified,
+        warning,
     })
 }
 
@@ -445,6 +680,8 @@ mod tests {
             http_exchanges: vec![http_ex],
             mcp_exchanges: vec![mcp_ex],
             attestation_blake3: String::new(),
+            signature: None,
+            signature_algorithm: None,
         };
 
         let findings = scan_bundle_payload_for_secrets(&payload);

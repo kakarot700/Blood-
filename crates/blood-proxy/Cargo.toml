@@ -25,6 +25,7 @@ bytes.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
+webpki-root-certs.workspace = true
 rcgen.workspace = true
 flate2.workspace = true
 brotli-decompressor.workspace = true

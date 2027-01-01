@@ -116,12 +116,17 @@ fn dirty_path_snapshot_rejects_symlinks_respects_gitignore_and_scans_dirs() -> R
     fs::write(root.join("ignored.log"), "secret log")?;
     fs::create_dir_all(root.join("newdir"))?;
     fs::write(root.join("newdir/nested.txt"), "nested content")?;
-    let mut dirty = vec![PathBuf::from("ignored.log"), PathBuf::from("newdir")];
     #[cfg(unix)]
-    {
+    let dirty = {
         std::os::unix::fs::symlink(root.join("a.txt"), root.join("link.txt"))?;
-        dirty.push(PathBuf::from("link.txt"));
-    }
+        vec![
+            PathBuf::from("ignored.log"),
+            PathBuf::from("newdir"),
+            PathBuf::from("link.txt"),
+        ]
+    };
+    #[cfg(not(unix))]
+    let dirty = vec![PathBuf::from("ignored.log"), PathBuf::from("newdir")];
 
     let snap2 = capture_snapshot(root, &cas, Some(&snap1.manifest), Some(&dirty), &cfg)?;
     assert!(!snap2.manifest.entries.contains_key("ignored.log"));

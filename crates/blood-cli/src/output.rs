@@ -837,7 +837,7 @@ pub fn format_bundle_export(res: &BundleExportOutput, ctx: &RenderContext) -> St
         return out;
     }
     format!(
-        "{} {} (session={}, steps={}, http_vcr={}, mcp_vcr={}, bytes={}, blake3={})\n",
+        "{} {} (session={}, steps={}, http_vcr={}, mcp_vcr={}, bytes={}, mode={}, blake3={})\n",
         ctx.green("Exported bundle"),
         escape_controls(&res.output_path),
         res.session_id,
@@ -845,6 +845,7 @@ pub fn format_bundle_export(res: &BundleExportOutput, ctx: &RenderContext) -> St
         res.http_exchanges_count,
         res.mcp_exchanges_count,
         res.compressed_bytes,
+        res.attestation_mode.as_str(),
         res.blake3_digest
     )
 }
@@ -852,18 +853,23 @@ pub fn format_bundle_export(res: &BundleExportOutput, ctx: &RenderContext) -> St
 /// Renders `blood bundle replay` output.
 #[must_use]
 pub fn format_bundle_replay(res: &BundleReplayOutput, ctx: &RenderContext) -> String {
-    format!(
-        "{} {} (schema={}, session={}, steps={}, http_vcr={}, mcp_vcr={}, cost=${:.2}, blake3={})\n",
+    let mut out = format!(
+        "{} {} (schema={}, mode={}, session={}, steps={}, http_vcr={}, mcp_vcr={}, cost=${:.2}, blake3={})\n",
         ctx.green("Verified offline bundle"),
         escape_controls(&res.bundle_path),
         res.schema_version,
+        res.attestation_mode.as_str(),
         res.session_id,
         res.steps_count,
         res.http_exchanges_count,
         res.mcp_exchanges_count,
         res.estimated_api_cost_usd,
         res.blake3_digest
-    )
+    );
+    if let Some(ref warning) = res.warning {
+        out.push_str(&format!("{}\n", ctx.yellow(&escape_controls(warning))));
+    }
+    out
 }
 
 /// Renders `blood self update` output.

@@ -732,12 +732,18 @@ fn run(cli: Cli) -> Result<i32> {
                 session,
                 output: output_path,
                 allow_secrets,
+                signing_key,
+                no_sign,
             } => {
                 let res = bundle_cmd::execute_bundle_export(
                     &root,
-                    session.as_deref(),
                     &output_path,
-                    allow_secrets,
+                    bundle_cmd::BundleExportOptions {
+                        session_filter: session.as_deref(),
+                        allow_secrets,
+                        signing_key: signing_key.as_deref(),
+                        no_sign,
+                    },
                 )?;
                 let code = if res.exported {
                     ExitCode::OK
@@ -747,8 +753,21 @@ fn run(cli: Cli) -> Result<i32> {
                 output::emit(&rctx, &res, output::format_bundle_export)?;
                 Ok(code)
             }
-            BundleCommand::Replay { path } => {
-                let res = bundle_cmd::execute_bundle_replay(&path)?;
+            BundleCommand::Replay {
+                path,
+                verify_signature,
+                no_verify_signature,
+                signing_key,
+            } => {
+                let res = bundle_cmd::execute_bundle_replay(
+                    &path,
+                    bundle_cmd::BundleReplayOptions {
+                        verify_signature,
+                        no_verify_signature,
+                        signing_key: signing_key.as_deref(),
+                        project_root: Some(&root),
+                    },
+                )?;
                 output::emit(&rctx, &res, output::format_bundle_replay)?;
                 Ok(ExitCode::OK)
             }

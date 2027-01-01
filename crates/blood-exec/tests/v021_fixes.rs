@@ -3,14 +3,16 @@
 //! - Fix 2: Hard-protected `.git` / `.blood` denylist in `destructive_rm` and recursive `chmod` lockout rules
 //! - Fix 4: PTY mode seccomp degradation reporting vs Piped mode seccomp enforcement
 
-use blood_exec::{
-    CommandPolicyGuard, CommandSupervisor, ExecMode, ExecRequest, IsolationTier, PolicyConfig,
-    PolicyDecision, probe_capabilities,
-};
+use blood_exec::{CommandPolicyGuard, PolicyConfig, PolicyDecision};
+#[cfg(unix)]
+use blood_exec::{CommandSupervisor, ExecMode, ExecRequest, IsolationTier, probe_capabilities};
+#[cfg(unix)]
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
 use tempfile::tempdir;
 
+#[cfg(unix)]
 #[test]
 fn bash_c_redirect_creates_file_in_pty_and_piped_modes() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
@@ -146,6 +148,7 @@ fn policy_blocks_recursive_chmod_lockout_modes() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn pty_reports_seccomp_degradation_while_piped_enforces_seccomp()
 -> Result<(), Box<dyn std::error::Error>> {

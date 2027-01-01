@@ -216,7 +216,7 @@ Global flags: `--json`, `--dir <PATH>`, `-q`/`--quiet`, `--color <auto|always|ne
 | `blood export [--format json\|markdown] [-o <PATH>] [--signing-key <PATH>] [--strict]` | Generate a BLAKE3-attested (optionally keyed-MAC signed) `blood.proof.v1` PR Proof Bundle. |
 | `blood mcp-server` / `blood mcp stdio\|http [--auth-token <TOKEN>]` | Run the native stdio MCP server or proxy external MCP servers with bearer-token auth (`BLOOD_MCP_AUTH_TOKEN` / auto-generated 32-byte CSPRNG token), policy gating & VCR. |
 | `blood daemon start\|stop\|status` | Manage the local background MITM proxy & Phantom Secret Vault daemon. |
-| `blood bundle export\|replay` | Export (secret-gated) and offline-replay `$0` BLAKE3-framed `.blood.zst` VCR bundles. |
+| `blood bundle export\|replay [--signing-key <PATH>] [--no-sign] [--verify-signature \| --no-verify-signature]` | Export (secret-gated, keyed BLAKE3-256 signed by default) and offline-replay `$0` BLAKE3-framed `.blood.zst` VCR bundles. |
 | `blood hook install\|uninstall` | Manage `.git/hooks/pre-commit` running `blood verify --staged`. |
 | `blood install-hooks` / `blood hook-event <AGENT>` | Manage and process hooks across Claude Code, Cursor, Codex, OpenCode, Windsurf, Gemini CLI, and Copilot. |
 | `blood activate zsh\|bash\|fish` / `blood skill install` | Print zero-latency shell wrappers or install embedded `SKILL.md`. |
@@ -245,12 +245,12 @@ Blood uses sub-second local Rust AST analysis (`tree-sitter`) and BLAKE3/zstd CA
 ./scripts/bench.sh
 ```
 
-Measured on `blood 0.2.0` (`x86_64-unknown-linux-gnu` release build, synthetic 4-language fixture across Rust, TypeScript, Python, and Go, 5 runs with tracked file mutations between `checkpoint` and `rewind` iterations):
+Measured on `blood 0.2.3` (`x86_64-unknown-linux-gnu` release build, synthetic 4-language fixture across Rust, TypeScript, Python, and Go, 5 runs with tracked file mutations between `checkpoint` and `rewind` iterations):
 
 ```text
-blood verify --git-diff    5 runs  total=280ms  avg=56ms
-blood checkpoint           5 runs  total=169ms  avg=33ms
-blood rewind               5 runs  total=155ms  avg=31ms
+blood verify --git-diff    5 runs  total=291ms  avg=58ms
+blood checkpoint           5 runs  total=172ms  avg=34ms
+blood rewind               5 runs  total=168ms  avg=33ms
 ```
 
 Uses `hyperfine` when installed (with a POSIX `date` / `perl` `Time::HiRes` fallback).

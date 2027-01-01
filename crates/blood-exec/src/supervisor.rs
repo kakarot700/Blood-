@@ -709,11 +709,37 @@ impl CommandSupervisor {
 }
 
 fn is_safe_inherited_env_key(key: &str) -> bool {
-    matches!(
-        key,
-        "PATH" | "HOME" | "TERM" | "COLORTERM" | "LANG" | "TMPDIR" | "SHELL"
-    ) || key.starts_with("LC_")
-        || key.starts_with("XDG_")
+    #[cfg(windows)]
+    {
+        let upper = key.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USERPROFILE"
+                | "TERM"
+                | "COLORTERM"
+                | "LANG"
+                | "TMPDIR"
+                | "TEMP"
+                | "TMP"
+                | "SHELL"
+                | "SYSTEMROOT"
+                | "COMSPEC"
+                | "WINDIR"
+                | "PATHEXT"
+                | "SYSTEMDRIVE"
+        ) || upper.starts_with("LC_")
+            || upper.starts_with("XDG_")
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(
+            key,
+            "PATH" | "HOME" | "TERM" | "COLORTERM" | "LANG" | "TMPDIR" | "SHELL"
+        ) || key.starts_with("LC_")
+            || key.starts_with("XDG_")
+    }
 }
 
 fn build_pty_command(request: &ExecRequest) -> CommandBuilder {

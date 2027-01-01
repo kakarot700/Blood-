@@ -4,6 +4,8 @@
 //! - Live per-turn `LlmResponse` + `FsSnapshot` + live `--max-cost` circuit breaker cancellation
 //! - `--no-proxy`, `--no-shims`, and parent `NO_PROXY` merging
 
+#![cfg(unix)]
+
 use anyhow::Result;
 use blood_core::{ExitCode, StepKind};
 use blood_store::BloodStore;
@@ -30,7 +32,6 @@ fn init_workspace(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn child_command_shim_blocks_nested_destructive_command_and_allows_benign() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -97,7 +98,6 @@ fn child_command_shim_blocks_nested_destructive_command_and_allows_benign() -> R
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn live_llm_turn_records_step_snapshot_and_trips_max_cost_breaker_mid_run() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

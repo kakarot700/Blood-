@@ -19,7 +19,9 @@ use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use tempfile::{NamedTempFile, TempDir};
 
 /// Environment variable storing the active `blood` PATH shim directory.
@@ -35,6 +37,7 @@ const MAX_SHIM_DEPTH: u32 = 8;
 const BLOOD_SHIM_MARKER: &str = "# blood-shim-v1";
 
 /// Commands shimmed in `PATH` when `shim_child_commands` is enabled.
+#[cfg(unix)]
 const SHIMMED_COMMANDS: &[&str] = &["sh", "bash", "rm", "git", "curl", "wget", "dd", "chmod"];
 
 /// Options for `blood run`.
@@ -400,6 +403,7 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
 
     // Set up interactive PTY forwarding, live stdout, raw mode, and SIGWINCH resize listener.
     let mut _raw_mode_guard: Option<RawModeGuard> = None;
+    #[cfg(unix)]
     let mut sigwinch_task: Option<tokio::task::JoinHandle<()>> = None;
     if interactive {
         request.forward_stdin = true;
@@ -569,6 +573,7 @@ pub fn execute_run(root: &Path, opts: RunOptions) -> Result<RunOutput> {
 
     // Restore terminal mode and stop resize listener before printing summary.
     drop(_raw_mode_guard);
+    #[cfg(unix)]
     if let Some(task) = sigwinch_task {
         task.abort();
     }

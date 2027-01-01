@@ -37,6 +37,7 @@ fn combined_ca_bundle_tls_env_vars_and_wildcard_no_proxy() -> Result<()> {
         cert_count >= 2,
         "expected ephemeral CA + system/webpki roots in ca_bundle_pem, got {cert_count} certs"
     );
+    assert!(!bundle.contains("BEGIN PUBLIC KEY"));
     assert!(bundle.contains(ca.ca_cert_pem()));
 
     let env = build_child_proxy_env_with_bundle(
