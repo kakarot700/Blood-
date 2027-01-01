@@ -1571,7 +1571,9 @@ impl VirtualCwd {
         self.current = next;
         if !trusted || outside_workspace {
             self.tainted = true;
-        } else if target.is_some_and(|p| Path::new(p).is_absolute() || p.starts_with("~/")) {
+        } else if target.is_some_and(|p| {
+            is_anchored_for_workspace(Path::new(p), &self.workspace_root) || p.starts_with("~/")
+        }) {
             // An unambiguous absolute `cd` into a verified path inside `workspace_root`
             // cleanly re-enters the workspace and clears taint.
             self.tainted = false;
@@ -1626,7 +1628,7 @@ impl VirtualCwd {
         if let Some(rest) = expanded_str.strip_prefix("~/") {
             return (resolve_path_symlinks(&self.home_dir.join(rest)), true);
         }
-        if Path::new(&expanded_str).is_absolute() {
+        if is_anchored_for_workspace(Path::new(&expanded_str), &self.workspace_root) {
             return (resolve_path_symlinks(Path::new(&expanded_str)), true);
         }
         if self.tainted {
@@ -1777,6 +1779,24 @@ fn is_rooted(path: &Path) -> bool {
         .is_some_and(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
 }
 
+/// Whether `path` carries a Windows drive or UNC prefix (`C:\...`, `\\server\share\...`).
+fn has_prefix(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::Prefix(_)))
+}
+
+/// Whether `path` is unambiguously anchored relative to `workspace_root`.
+///
+/// On Unix this is equivalent to `Path::is_absolute()`. On Windows, `Path::is_absolute()`
+/// requires both a drive/UNC prefix and a root separator, so POSIX-style rooted paths like
+/// `/workspace/sub` return `false`. When `workspace_root` itself has a Windows prefix
+/// (`C:\repo`), a drive-relative rooted path like `\repo\sub` remains ambiguous (depends on
+/// the current drive) and returns `false` (failing closed). When `workspace_root` has no
+/// prefix (e.g. POSIX-style virtual roots like `/workspace`), any rooted path (`/workspace/sub`)
+/// is anchored at the same root and returns `true`.
+fn is_anchored_for_workspace(path: &Path, workspace_root: &Path) -> bool {
+    path.is_absolute() || (!has_prefix(workspace_root) && is_rooted(path))
+}
+
 /// Root to reset to when a symlink target is rooted: the target's own
 /// prefix when it carries one (`D:\\other`), otherwise the root of the
 /// prefix we are currently resolving under, so a root-relative target such
@@ -1784,10 +1804,7 @@ fn is_rooted(path: &Path) -> bool {
 /// (which would merge `C:\repo` and `D:\repo` into one root-relative path
 /// and could read a cross-drive target as inside the workspace).
 fn rooted_reset_root(target: &Path, current: &Path) -> PathBuf {
-    if target
-        .components()
-        .any(|c| matches!(c, Component::Prefix(_)))
-    {
+    if has_prefix(target) {
         return path_root(target);
     }
     path_root(current)
@@ -2848,6 +2865,32 @@ mod tests {
             resolve_path_symlinks(Path::new(r"C:\repo\..\victim")),
             PathBuf::from(r"C:\victim")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_virtual_cwd_reentry_respects_drive_prefix_and_posix_root() -> Result<()> {
+        // Drive-prefixed workspace: drive-relative rooted re-entry fails closed, full drive re-entry succeeds.
+        let win_guard = CommandPolicyGuard::new(r"C:\repo", PolicyConfig::default());
+        assert!(
+            !win_guard
+                .evaluate("cd D:/other; cd /repo/sub; rm -rf ./build")?
+                .is_allowed()
+        );
+        assert!(
+            win_guard
+                .evaluate("cd D:/other; cd C:/repo/sub; rm -rf ./build")?
+                .is_allowed()
+        );
+
+        // POSIX-style virtual workspace root without drive prefix: rooted re-entry clears taint.
+        let posix_guard = CommandPolicyGuard::new("/workspace", PolicyConfig::default());
+        assert!(
+            posix_guard
+                .evaluate("cd /tmp; cd /workspace/sub; rm -rf ./build")?
+                .is_allowed()
+        );
+        Ok(())
     }
 
     #[test]
