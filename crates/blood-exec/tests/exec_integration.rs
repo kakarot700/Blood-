@@ -5,20 +5,28 @@
 //! - Real `portable-pty` supervisor with `StreamOutputMask` redaction, `BloodStore` recording,
 //!   and full process-group (`PGID`) cleanup of background grandchildren on timeout
 
+#[cfg(unix)]
 use blood_core::StepKind;
 #[cfg(target_os = "linux")]
 use blood_exec::ExecMode;
 use blood_exec::{
-    BreakerKind, CircuitBreakerConfig, CircuitBreakerState, CommandPolicyGuard, CommandSupervisor,
-    ExecError, ExecRequest, IsolationTier, PolicyConfig, PolicyDecision, probe_capabilities,
-    process_alive,
+    BreakerKind, CircuitBreakerConfig, CircuitBreakerState, CommandPolicyGuard, ExecError,
+    IsolationTier, PolicyConfig, PolicyDecision, probe_capabilities,
 };
+#[cfg(unix)]
+use blood_exec::{CommandSupervisor, ExecRequest, process_alive};
+#[cfg(unix)]
 use blood_proxy::PhantomVault;
+#[cfg(unix)]
 use blood_store::BloodStore;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use tempfile::TempDir;
 
 #[test]
@@ -201,6 +209,7 @@ fn isolation_probe_and_seccomp_bpf_compilation() -> blood_exec::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn pty_supervisor_runs_command_redacts_secrets_and_records_step() -> blood_exec::Result<()> {
     let dir = TempDir::new()?;
@@ -268,6 +277,7 @@ fn pty_supervisor_runs_command_redacts_secrets_and_records_step() -> blood_exec:
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn pty_supervisor_timeout_cleans_up_entire_process_group_including_grandchild()
 -> blood_exec::Result<()> {

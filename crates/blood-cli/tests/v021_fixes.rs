@@ -15,6 +15,7 @@ fn blood_bin() -> &'static str {
     env!("CARGO_BIN_EXE_blood")
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_bash_c_creates_file_in_default_piped_and_pty_modes() -> Result<(), Box<dyn std::error::Error>>
 {

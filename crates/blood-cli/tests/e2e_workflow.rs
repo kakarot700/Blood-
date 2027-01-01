@@ -4,6 +4,8 @@
 //! (fails on injected reward-hack, passes after fix) -> `export` (`json` & `markdown`,
 //! verifying `blood.proof.v1` schema & BLAKE3 attestation) -> `gc` -> `doctor`.
 
+#![cfg(unix)]
+
 use blood_core::{ExitCode, LineProvenance, Step};
 use blood_store::{GcReport, RewindResult, StepDetails, WorkspaceStatus};
 use blood_verify::{PROOF_SCHEMA_VERSION, ProofBundle};

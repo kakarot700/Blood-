@@ -1,10 +1,14 @@
 use blood_core::{PolicyEffect, PolicyRule};
+#[cfg(unix)]
+use blood_exec::IsolationTier;
 use blood_exec::{
     BLOCKED_SYSCALL_NAMES, BreakerKind, CircuitBreakerConfig, CircuitBreakerState,
-    CommandPolicyGuard, CommandSupervisor, ExecError, ExecMode, ExecRequest, IsolationTier,
-    PolicyConfig, PolicyDecision, Result,
+    CommandPolicyGuard, CommandSupervisor, ExecError, ExecMode, ExecRequest, PolicyConfig,
+    PolicyDecision, Result,
 };
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::tempdir;
@@ -175,39 +179,42 @@ fn supervisor_enforces_policy_on_direct_argv_reports_honest_tier_and_cancellatio
         "expected PolicyDenied for direct argv rm -rf /, got {err:?}"
     );
 
-    // Honest IsolationTier reporting: never claim FullNamespaceSeccomp.
-    let mut ok_req = ExecRequest::shell("echo hello", dir.path());
-    ok_req.mode = ExecMode::Piped;
-    let out = supervisor.run(&ok_req, None, None)?;
-    assert_ne!(out.isolation_tier, IsolationTier::FullNamespaceSeccomp);
-    if cfg!(target_os = "linux") {
-        assert_eq!(out.isolation_tier, IsolationTier::SeccompOnly);
-    } else {
-        assert_eq!(out.isolation_tier, IsolationTier::ProcessGroupOnly);
+    #[cfg(unix)]
+    {
+        // Honest IsolationTier reporting: never claim FullNamespaceSeccomp.
+        let mut ok_req = ExecRequest::shell("echo hello", dir.path());
+        ok_req.mode = ExecMode::Piped;
+        let out = supervisor.run(&ok_req, None, None)?;
+        assert_ne!(out.isolation_tier, IsolationTier::FullNamespaceSeccomp);
+        if cfg!(target_os = "linux") {
+            assert_eq!(out.isolation_tier, IsolationTier::SeccompOnly);
+        } else {
+            assert_eq!(out.isolation_tier, IsolationTier::ProcessGroupOnly);
+        }
+
+        // PTY mode reports ProcessGroupOnly (since seccomp is only applied in Piped mode).
+        let pty_req = ExecRequest::shell("echo pty_ok", dir.path());
+        let pty_out = supervisor.run(&pty_req, None, None)?;
+        assert_eq!(pty_out.isolation_tier, IsolationTier::ProcessGroupOnly);
+
+        // Cancellation token returns ExecError::Cancelled (not CircuitBreakerTripped).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_clone.store(true, Ordering::Relaxed);
+        });
+        let mut slow_req = ExecRequest::shell("sleep 5", dir.path());
+        slow_req.mode = ExecMode::Piped;
+        slow_req.timeout_ms = Some(5_000);
+        slow_req.cancel_flag = Some(cancel);
+        let sup_cancel = CommandSupervisor::new(dir.path());
+        let cancel_res = sup_cancel.run(&slow_req, None, None);
+        assert!(
+            matches!(cancel_res, Err(ExecError::Cancelled)),
+            "expected ExecError::Cancelled, got {cancel_res:?}"
+        );
     }
-
-    // PTY mode reports ProcessGroupOnly (since seccomp is only applied in Piped mode).
-    let pty_req = ExecRequest::shell("echo pty_ok", dir.path());
-    let pty_out = supervisor.run(&pty_req, None, None)?;
-    assert_eq!(pty_out.isolation_tier, IsolationTier::ProcessGroupOnly);
-
-    // Cancellation token returns ExecError::Cancelled (not CircuitBreakerTripped).
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_clone = Arc::clone(&cancel);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
-        cancel_clone.store(true, Ordering::Relaxed);
-    });
-    let mut slow_req = ExecRequest::shell("sleep 5", dir.path());
-    slow_req.mode = ExecMode::Piped;
-    slow_req.timeout_ms = Some(5_000);
-    slow_req.cancel_flag = Some(cancel);
-    let sup_cancel = CommandSupervisor::new(dir.path());
-    let cancel_res = sup_cancel.run(&slow_req, None, None);
-    assert!(
-        matches!(cancel_res, Err(ExecError::Cancelled)),
-        "expected ExecError::Cancelled, got {cancel_res:?}"
-    );
 
     // Verify expanded seccomp blocked syscall list.
     for required in [

@@ -6,6 +6,7 @@ use crate::agent_hooks::resolve_blood_home;
 use crate::exec_cmd::{parse_secret_env_spec, parse_secret_spec};
 use anyhow::{Context, Result, bail};
 use blood_core::{StepId, now_ms};
+#[cfg(unix)]
 use blood_exec::process_alive;
 use blood_proxy::{EphemeralCa, MitmProxy, PhantomVault, ProxyConfig, VcrCassette, VcrMode};
 use serde::{Deserialize, Serialize};
@@ -102,11 +103,25 @@ pub fn inspect_daemon_state(blood_home: &Path) -> Result<(Option<DaemonState>, b
         }
     };
 
-    if process_alive(state.pid) && verify_daemon_healthz(&state) {
+    if daemon_is_alive(&state) {
         Ok((Some(state), false))
     } else {
         cleanup_daemon_files(blood_home, Some(&state));
         Ok((None, true))
+    }
+}
+
+/// Returns `true` when the recorded daemon is alive and answering `/healthz` with its matching
+/// PID and per-instance nonce. On Unix, also short-circuits via `process_alive(pid)` before
+/// opening a TCP connection.
+fn daemon_is_alive(state: &DaemonState) -> bool {
+    #[cfg(unix)]
+    {
+        process_alive(state.pid) && verify_daemon_healthz(state)
+    }
+    #[cfg(not(unix))]
+    {
+        verify_daemon_healthz(state)
     }
 }
 
@@ -301,10 +316,10 @@ pub fn execute_daemon_stop() -> Result<DaemonOutput> {
     terminate_pid(state.pid)?;
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && process_alive(state.pid) {
+    while Instant::now() < deadline && daemon_is_alive(&state) {
         thread::sleep(Duration::from_millis(50));
     }
-    if process_alive(state.pid) {
+    if daemon_is_alive(&state) {
         force_kill_pid(state.pid);
     }
 

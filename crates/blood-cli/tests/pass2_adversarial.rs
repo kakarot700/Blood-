@@ -9,8 +9,10 @@
 //! 8. `blood doctor` in an uninitialized directory + `blood --json <invalid-flag>` JSON error
 
 use blood_core::{ExitCode, Step, StepKind};
+#[cfg(unix)]
 use blood_proxy::{VcrCassette, VcrExchange, VcrRequestKey};
 use blood_store::BloodStore;
+#[cfg(unix)]
 use hyper::HeaderMap;
 use serde_json::Value;
 use std::fs;
@@ -157,6 +159,7 @@ enabled = true
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn run_max_repeats_trips_exit_4_and_secret_env_masks_without_argv_leak()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -254,6 +257,7 @@ fn run_max_repeats_trips_exit_4_and_secret_env_masks_without_argv_leak()
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn replay_reports_real_replayed_exchanges_and_denies_destructive_commands()
 -> Result<(), Box<dyn std::error::Error>> {

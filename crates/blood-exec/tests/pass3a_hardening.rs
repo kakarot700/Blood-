@@ -3,6 +3,8 @@
 //! - Interactive PTY stdin forwarding and dynamic resize channel
 //! - Partial captured output preservation on cancellation (`ExecError::Cancelled`)
 
+#![cfg(unix)]
+
 #[cfg(target_os = "linux")]
 use blood_exec::SeccompProfile;
 use blood_exec::{CommandSupervisor, ExecError, ExecMode, ExecRequest, Result};
