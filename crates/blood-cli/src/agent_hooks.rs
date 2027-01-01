@@ -106,6 +106,34 @@ impl HookAgent {
         }
     }
 
+    /// Relative MCP client config file path under `$HOME`.
+    #[must_use]
+    pub const fn mcp_config_path_rel(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude.json",
+            Self::Cursor => ".cursor/mcp.json",
+            Self::Codex => ".codex/config.toml",
+            Self::OpenCode => ".config/opencode/opencode.json",
+            Self::Windsurf => ".codeium/windsurf/mcp_config.json",
+            Self::Gemini => ".gemini/settings.json",
+            Self::Copilot => ".copilot/mcp-config.json",
+        }
+    }
+
+    /// Target label reported for this agent's MCP config.
+    #[must_use]
+    pub const fn mcp_target_label(self) -> &'static str {
+        match self {
+            Self::Claude => "mcp:claude",
+            Self::Cursor => "mcp:cursor",
+            Self::Codex => "mcp:codex",
+            Self::OpenCode => "mcp:opencode",
+            Self::Windsurf => "mcp:windsurf",
+            Self::Gemini => "mcp:gemini",
+            Self::Copilot => "mcp:copilot",
+        }
+    }
+
     /// Relative JS plugin path installed for agents that load plugins instead
     /// of a JSON hook config. OpenCode v2 never reads Claude-style
     /// `hooks.json`, so `blood setup` / `install-hooks` installs a plugin for
@@ -237,22 +265,22 @@ pub fn execute_install_hooks(
     }
 
     if opts.mcp {
-        let mcp_files: [(&str, PathBuf); 2] = [
-            ("mcp:claude", home_dir.join(".claude.json")),
-            ("mcp:cursor", home_dir.join(".cursor").join("mcp.json")),
-        ];
-        for (label, path) in mcp_files {
-            if opts.only_detected {
-                let parent_exists = path.parent().is_some_and(|p| p == home_dir || p.is_dir());
-                let is_claude_detected =
-                    label == "mcp:claude" && (home_dir.join(".claude").is_dir() || path.exists());
-                let is_cursor_detected =
-                    label == "mcp:cursor" && (home_dir.join(".cursor").is_dir() || path.exists());
-                if !parent_exists || (!is_claude_detected && !is_cursor_detected) {
-                    continue;
-                }
-            }
-            match apply_mcp_client_file(label, &path, opts.dry_run, opts.uninstall) {
+        let mcp_agents: Vec<HookAgent> = match &opts.agents {
+            Some(list) => list.clone(),
+            None if opts.only_detected => HookAgent::ALL
+                .iter()
+                .copied()
+                .filter(|a| {
+                    home_dir.join(a.detect_dir_rel()).is_dir()
+                        || home_dir.join(a.mcp_config_path_rel()).exists()
+                })
+                .collect(),
+            None => HookAgent::ALL.to_vec(),
+        };
+        for agent in mcp_agents {
+            let label = agent.mcp_target_label();
+            let path = home_dir.join(agent.mcp_config_path_rel());
+            match apply_mcp_config_for_agent(agent, &path, opts.dry_run, opts.uninstall) {
                 Ok(res) => targets.push(res),
                 Err(err) => warnings.push(format!("{label}: {err}")),
             }
@@ -448,12 +476,14 @@ export const BloodHook = async (ctx) => {
       out = (res.stdout || "").trim();
     } catch { return; }
     if (eventName.toLowerCase().includes("pre") && out) {
+      let denyMsg = null;
       try {
         const j = JSON.parse(out);
         if (j.decision === "block" || j?.hookSpecificOutput?.permissionDecision === "deny") {
-          throw new Error(j.reason || j?.hookSpecificOutput?.permissionDecisionReason || "Blocked by Blood policy");
+          denyMsg = j.reason || j?.hookSpecificOutput?.permissionDecisionReason || "Blocked by Blood policy";
         }
-      } catch (e) { if (String(e?.message || "").includes("Blood")) throw e; }
+      } catch {}
+      if (denyMsg) throw new Error(denyMsg);
     }
   }
   try {
@@ -706,9 +736,49 @@ fn apply_agent_hook_file(
     })
 }
 
-fn apply_mcp_client_file(
+fn apply_mcp_config_for_agent(
+    agent: HookAgent,
+    path: &Path,
+    dry_run: bool,
+    uninstall: bool,
+) -> Result<HookTargetResult> {
+    let label = agent.mcp_target_label();
+    match agent {
+        HookAgent::Codex => apply_codex_mcp_toml_file(label, path, dry_run, uninstall),
+        HookAgent::OpenCode => apply_json_mcp_client_file(
+            label,
+            path,
+            "mcp",
+            json!({
+                "type": "local",
+                "command": ["blood", "mcp-server"]
+            }),
+            dry_run,
+            uninstall,
+        ),
+        HookAgent::Claude
+        | HookAgent::Cursor
+        | HookAgent::Windsurf
+        | HookAgent::Gemini
+        | HookAgent::Copilot => apply_json_mcp_client_file(
+            label,
+            path,
+            "mcpServers",
+            json!({
+                "command": "blood",
+                "args": ["mcp-server"]
+            }),
+            dry_run,
+            uninstall,
+        ),
+    }
+}
+
+fn apply_json_mcp_client_file(
     label: &str,
     path: &Path,
+    section_key: &str,
+    desired: Value,
     dry_run: bool,
     uninstall: bool,
 ) -> Result<HookTargetResult> {
@@ -743,24 +813,21 @@ fn apply_mcp_client_file(
     let mut changed = false;
 
     if uninstall {
-        if let Some(servers) = root_obj
-            .get_mut("mcpServers")
-            .and_then(Value::as_object_mut)
+        if let Some(servers) = root_obj.get_mut(section_key).and_then(Value::as_object_mut)
             && servers.remove("blood").is_some()
         {
             changed = true;
+            if servers.is_empty() {
+                root_obj.remove(section_key);
+            }
         }
     } else {
         let servers_val = root_obj
-            .entry("mcpServers".to_owned())
+            .entry(section_key.to_owned())
             .or_insert_with(|| Value::Object(Map::new()));
         let Some(servers) = servers_val.as_object_mut() else {
-            bail!("'mcpServers' in {} is not a JSON object", path.display());
+            bail!("'{section_key}' in {} is not a JSON object", path.display());
         };
-        let desired = json!({
-            "command": "blood",
-            "args": ["mcp-server"]
-        });
         if servers.get("blood") != Some(&desired) {
             servers.insert("blood".to_owned(), desired);
             changed = true;
@@ -779,6 +846,267 @@ fn apply_mcp_client_file(
 
     let mut rendered = serde_json::to_string_pretty(&root_val)?;
     rendered.push('\n');
+
+    if dry_run {
+        return Ok(HookTargetResult {
+            target: label.to_owned(),
+            path: path.display().to_string(),
+            status: if uninstall {
+                "would_uninstall".to_owned()
+            } else {
+                "would_install".to_owned()
+            },
+            backup_path: None,
+            preview: Some(unified_preview(path, &original_str, &rendered)),
+        });
+    }
+
+    let backup_path = atomic_write_with_backup(path, &original_str, existed, &rendered)?;
+
+    Ok(HookTargetResult {
+        target: label.to_owned(),
+        path: path.display().to_string(),
+        status: if uninstall {
+            "uninstalled".to_owned()
+        } else {
+            "installed".to_owned()
+        },
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        preview: None,
+    })
+}
+
+const CODEX_MCP_BLOOD_BLOCK: &str =
+    "[mcp_servers.blood]\ncommand = \"blood\"\nargs = [\"mcp-server\"]\n";
+
+fn desired_codex_blood_toml_table() -> toml::Table {
+    let mut blood = toml::Table::new();
+    blood.insert(
+        "command".to_owned(),
+        toml::Value::String("blood".to_owned()),
+    );
+    blood.insert(
+        "args".to_owned(),
+        toml::Value::Array(vec![toml::Value::String("mcp-server".to_owned())]),
+    );
+    blood
+}
+
+fn parse_toml_table_header(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let without_comment = trimmed.split('#').next().unwrap_or("").trim();
+    let inner = without_comment.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let normalized = inner
+        .split('.')
+        .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+        .collect::<Vec<_>>()
+        .join(".");
+    Some(normalized)
+}
+
+fn strip_codex_blood_toml_section(content: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut pending_leading: Vec<&str> = Vec::new();
+    let mut in_blood_section = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(header) = parse_toml_table_header(trimmed) {
+            if header == "mcp_servers.blood" || header.starts_with("mcp_servers.blood.") {
+                in_blood_section = true;
+                pending_leading.clear();
+                continue;
+            }
+            if in_blood_section {
+                in_blood_section = false;
+                if !out.is_empty() && !out.last().is_some_and(|l| l.trim().is_empty()) {
+                    out.push("");
+                }
+                for pending in pending_leading.drain(..) {
+                    if !pending.trim().is_empty() {
+                        out.push(pending);
+                    }
+                }
+            }
+            out.push(line);
+            continue;
+        }
+        if in_blood_section {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                pending_leading.push(line);
+            } else {
+                pending_leading.clear();
+            }
+            continue;
+        }
+        out.push(line);
+    }
+
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        let _ = out.pop();
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        let mut joined = out.join("\n");
+        joined.push('\n');
+        joined
+    }
+}
+
+fn append_codex_blood_toml_block(base: &str) -> String {
+    let trimmed_end = base.trim_end_matches(['\r', '\n']);
+    if trimmed_end.is_empty() {
+        CODEX_MCP_BLOOD_BLOCK.to_owned()
+    } else {
+        format!("{trimmed_end}\n\n{CODEX_MCP_BLOOD_BLOCK}")
+    }
+}
+
+fn toml_has_codex_blood(root: &toml::Table) -> bool {
+    root.get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("blood"))
+        .is_some()
+}
+
+fn apply_codex_mcp_toml_file(
+    label: &str,
+    path: &Path,
+    dry_run: bool,
+    uninstall: bool,
+) -> Result<HookTargetResult> {
+    let existed = path.exists();
+    if uninstall && !existed {
+        return Ok(HookTargetResult {
+            target: label.to_owned(),
+            path: path.display().to_string(),
+            status: "not_found".to_owned(),
+            backup_path: None,
+            preview: None,
+        });
+    }
+
+    let original_str = if existed {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
+    } else {
+        String::new()
+    };
+
+    let mut root_table: toml::Table = if original_str.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(&original_str)
+            .with_context(|| format!("failed to parse TOML in {}", path.display()))?
+    };
+
+    let desired = toml::Value::Table(desired_codex_blood_toml_table());
+    let rendered = if uninstall {
+        if !toml_has_codex_blood(&root_table) {
+            return Ok(HookTargetResult {
+                target: label.to_owned(),
+                path: path.display().to_string(),
+                status: "unchanged".to_owned(),
+                backup_path: None,
+                preview: None,
+            });
+        }
+        let surgical = strip_codex_blood_toml_section(&original_str);
+        let surgical_valid = toml::from_str::<toml::Table>(&surgical)
+            .ok()
+            .is_some_and(|t| !toml_has_codex_blood(&t));
+        if surgical_valid {
+            surgical
+        } else {
+            if let Some(servers) = root_table
+                .get_mut("mcp_servers")
+                .and_then(toml::Value::as_table_mut)
+            {
+                let _ = servers.remove("blood");
+                if servers.is_empty() {
+                    let _ = root_table.remove("mcp_servers");
+                }
+            }
+            if root_table.is_empty() {
+                String::new()
+            } else {
+                let mut s = toml::to_string_pretty(&root_table)?;
+                if !s.ends_with('\n') {
+                    s.push('\n');
+                }
+                s
+            }
+        }
+    } else {
+        if let Some(existing_servers) = root_table.get("mcp_servers") {
+            let Some(servers_tbl) = existing_servers.as_table() else {
+                bail!("'mcp_servers' in {} is not a TOML table", path.display());
+            };
+            if servers_tbl.get("blood") == Some(&desired) {
+                return Ok(HookTargetResult {
+                    target: label.to_owned(),
+                    path: path.display().to_string(),
+                    status: "unchanged".to_owned(),
+                    backup_path: None,
+                    preview: None,
+                });
+            }
+        }
+        let base = if toml_has_codex_blood(&root_table) {
+            let stripped = strip_codex_blood_toml_section(&original_str);
+            let stripped_valid = toml::from_str::<toml::Table>(&stripped)
+                .ok()
+                .is_some_and(|t| !toml_has_codex_blood(&t));
+            if stripped_valid { Some(stripped) } else { None }
+        } else {
+            Some(original_str.clone())
+        };
+
+        if let Some(base_str) = base {
+            let candidate = append_codex_blood_toml_block(&base_str);
+            if toml::from_str::<toml::Table>(&candidate)
+                .ok()
+                .and_then(|t| {
+                    t.get("mcp_servers")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|m| m.get("blood"))
+                        .cloned()
+                })
+                == Some(desired.clone())
+            {
+                candidate
+            } else {
+                let servers = root_table
+                    .entry("mcp_servers".to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                let Some(servers_tbl) = servers.as_table_mut() else {
+                    bail!("'mcp_servers' in {} is not a TOML table", path.display());
+                };
+                servers_tbl.insert("blood".to_owned(), desired);
+                let mut s = toml::to_string_pretty(&root_table)?;
+                if !s.ends_with('\n') {
+                    s.push('\n');
+                }
+                s
+            }
+        } else {
+            let servers = root_table
+                .entry("mcp_servers".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(servers_tbl) = servers.as_table_mut() else {
+                bail!("'mcp_servers' in {} is not a TOML table", path.display());
+            };
+            servers_tbl.insert("blood".to_owned(), desired);
+            let mut s = toml::to_string_pretty(&root_table)?;
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s
+        }
+    };
 
     if dry_run {
         return Ok(HookTargetResult {
@@ -946,14 +1274,18 @@ pub fn process_hook_event_detailed(
     let payload: Value = serde_json::from_str(trimmed).context("invalid hook event JSON")?;
     let event_name = payload
         .get("hook_event_name")
+        .or_else(|| payload.get("hookEventName"))
         .or_else(|| payload.get("event"))
         .or_else(|| payload.get("hookEvent"))
+        .or_else(|| payload.get("agent_action_name"))
         .and_then(Value::as_str)
         .unwrap_or("");
 
     let cwd = payload
         .get("cwd")
         .or_else(|| payload.get("workspace"))
+        .or_else(|| payload.get("tool_info").and_then(|v| v.get("cwd")))
+        .or_else(|| payload.get("toolInfo").and_then(|v| v.get("cwd")))
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_hint.to_path_buf());
@@ -1099,20 +1431,43 @@ fn is_post_or_stop_event(event_name: &str) -> bool {
         || lower.contains("session_end")
 }
 
-fn extract_shell_command(payload: &Value) -> Option<String> {
-    if let Some(cmd) = payload.get("command").and_then(Value::as_str)
-        && !cmd.trim().is_empty()
-    {
-        return Some(cmd.to_owned());
-    }
-    for container in ["tool_input", "input", "arguments", "args", "toolInput"] {
-        if let Some(cmd) = payload
-            .get(container)
-            .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
-            .and_then(Value::as_str)
+fn extract_command_from_value(val: &Value) -> Option<String> {
+    for key in ["command", "cmd", "command_line", "commandLine"] {
+        if let Some(cmd) = val.get(key).and_then(Value::as_str)
             && !cmd.trim().is_empty()
         {
             return Some(cmd.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_shell_command(payload: &Value) -> Option<String> {
+    if let Some(cmd) = extract_command_from_value(payload) {
+        return Some(cmd);
+    }
+    for container in [
+        "tool_input",
+        "input",
+        "arguments",
+        "args",
+        "toolInput",
+        "toolArgs",
+        "tool_args",
+        "tool_info",
+        "toolInfo",
+    ] {
+        let Some(val) = payload.get(container) else {
+            continue;
+        };
+        if let Some(raw) = val.as_str() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                && let Some(cmd) = extract_command_from_value(&parsed)
+            {
+                return Some(cmd);
+            }
+        } else if let Some(cmd) = extract_command_from_value(val) {
+            return Some(cmd);
         }
     }
     None
@@ -1263,6 +1618,315 @@ enabled = true
         )?;
         assert_eq!(windsurf_out.exit_code, 2);
         assert!(windsurf_out.output.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn hook_event_copilot_real_stringified_tool_args_blocks_destructive_and_allows_safe()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let cwd_str = tmp.path().display().to_string();
+
+        // Real GitHub Copilot CLI preToolUse payload with JSON-encoded toolArgs string.
+        let destructive_payload = json!({
+            "hook_event_name": "preToolUse",
+            "toolName": "bash",
+            "toolArgs": "{\"command\": \"git clean -fd\"}",
+            "cwd": cwd_str,
+        })
+        .to_string();
+        let deny = process_hook_event_detailed("copilot", &destructive_payload, tmp.path())?;
+        assert_eq!(deny.exit_code, 0);
+        let deny_json: Value = serde_json::from_str(
+            deny.output
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("expected copilot deny JSON"))?,
+        )?;
+        assert_eq!(deny_json["decision"], "block");
+        assert_eq!(
+            deny_json["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // Also verify camelCase hookEventName and snake_case tool_args.
+        let camel_payload = json!({
+            "hookEventName": "preToolUse",
+            "toolName": "bash",
+            "tool_args": "{\"command\": \"rm -rf /\"}",
+            "cwd": cwd_str,
+        })
+        .to_string();
+        let camel_deny = process_hook_event_detailed("copilot", &camel_payload, tmp.path())?;
+        assert!(camel_deny.output.is_some());
+
+        // Safe command must be allowed.
+        let safe_payload = json!({
+            "hook_event_name": "preToolUse",
+            "toolName": "bash",
+            "toolArgs": "{\"command\": \"git status\"}",
+            "cwd": cwd_str,
+        })
+        .to_string();
+        let allow = process_hook_event_detailed("copilot", &safe_payload, tmp.path())?;
+        assert_eq!(allow.exit_code, 0);
+        assert!(allow.output.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn hook_event_windsurf_real_cascade_payload_blocks_with_rc2_and_allows_safe() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fallback_dir = tmp.path().join("fallback");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&fallback_dir)?;
+        fs::create_dir_all(&repo_dir)?;
+        fs::write(
+            repo_dir.join(".blood.toml"),
+            r#"
+[policy]
+[[policy.rules]]
+id = "deny-custom-windsurf"
+description = "Block custom windsurf command"
+pattern = "nuke-staging"
+effect = "deny"
+enabled = true
+"#,
+        )?;
+
+        // Real Windsurf Cascade Hooks payload with destructive built-in command.
+        let destructive_payload = json!({
+            "agent_action_name": "pre_run_command",
+            "tool_info": {
+                "command_line": "git clean -fd",
+                "cwd": repo_dir.display().to_string(),
+            }
+        })
+        .to_string();
+        let deny = process_hook_event_detailed("windsurf", &destructive_payload, &fallback_dir)?;
+        assert_eq!(deny.exit_code, 2);
+        let msg = deny
+            .output
+            .ok_or_else(|| anyhow::anyhow!("expected windsurf deny message"))?;
+        assert!(msg.contains("blocked command"));
+
+        // Verify tool_info.cwd is used to load .blood.toml custom policy rules.
+        let custom_payload = json!({
+            "agent_action_name": "pre_run_command",
+            "tool_info": {
+                "command_line": "nuke-staging --force",
+                "cwd": repo_dir.display().to_string(),
+            }
+        })
+        .to_string();
+        let custom_deny = process_hook_event_detailed("windsurf", &custom_payload, &fallback_dir)?;
+        assert_eq!(custom_deny.exit_code, 2);
+        assert!(
+            custom_deny
+                .output
+                .as_deref()
+                .is_some_and(|m| m.contains("deny-custom-windsurf"))
+        );
+
+        // Safe command must return rc=0 with no output.
+        let safe_payload = json!({
+            "agent_action_name": "pre_run_command",
+            "tool_info": {
+                "command_line": "git status",
+                "cwd": repo_dir.display().to_string(),
+            }
+        })
+        .to_string();
+        let allow = process_hook_event_detailed("windsurf", &safe_payload, &fallback_dir)?;
+        assert_eq!(allow.exit_code, 0);
+        assert!(allow.output.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn install_hooks_mcp_all_seven_agents_idempotent_preserves_existing_and_uninstalls()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+
+        // Pre-populate existing user configs across all 7 agents to verify preservation.
+        fs::write(
+            home.join(".claude.json"),
+            "{\"theme\":\"dark\",\"mcpServers\":{\"other\":{\"command\":\"other-mcp\"}}}\n",
+        )?;
+        fs::create_dir_all(home.join(".cursor"))?;
+        fs::write(
+            home.join(".cursor/mcp.json"),
+            "{\"mcpServers\":{\"other\":{\"command\":\"cursor-other\"}}}\n",
+        )?;
+        fs::create_dir_all(home.join(".codex"))?;
+        fs::write(
+            home.join(".codex/config.toml"),
+            "# Top user comment\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"other-codex\"\n",
+        )?;
+        fs::create_dir_all(home.join(".config/opencode"))?;
+        fs::write(
+            home.join(".config/opencode/opencode.json"),
+            "{\"model\":\"claude\",\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"other\"]}}}\n",
+        )?;
+        fs::create_dir_all(home.join(".codeium/windsurf"))?;
+        fs::write(
+            home.join(".codeium/windsurf/mcp_config.json"),
+            "{\"mcpServers\":{\"other\":{\"command\":\"windsurf-other\"}}}\n",
+        )?;
+        fs::create_dir_all(home.join(".gemini"))?;
+        fs::write(
+            home.join(".gemini/settings.json"),
+            "{\"theme\":\"default\",\"mcpServers\":{\"other\":{\"command\":\"gemini-other\"}}}\n",
+        )?;
+        fs::create_dir_all(home.join(".copilot"))?;
+        fs::write(
+            home.join(".copilot/mcp-config.json"),
+            "{\"mcpServers\":{\"other\":{\"command\":\"copilot-other\"}}}\n",
+        )?;
+
+        let opts = InstallHooksOptions {
+            dry_run: false,
+            uninstall: false,
+            mcp: true,
+            agents: None,
+            only_detected: false,
+        };
+
+        // 1. Install all 7 hooks + all 7 MCP configs.
+        let out1 = execute_install_hooks(home, &opts)?;
+        assert!(out1.warnings.is_empty(), "warnings: {:?}", out1.warnings);
+        assert_eq!(out1.targets.len(), 14);
+
+        // Verify JSON mcpServers agents.
+        for rel in [
+            ".claude.json",
+            ".cursor/mcp.json",
+            ".codeium/windsurf/mcp_config.json",
+            ".gemini/settings.json",
+            ".copilot/mcp-config.json",
+        ] {
+            let val: Value = serde_json::from_str(&fs::read_to_string(home.join(rel))?)?;
+            assert_eq!(
+                val["mcpServers"]["blood"],
+                json!({"command": "blood", "args": ["mcp-server"]}),
+                "mismatch for {rel}"
+            );
+            assert!(
+                val["mcpServers"]["other"].is_object(),
+                "existing mcpServers.other lost in {rel}"
+            );
+        }
+        // Verify Gemini shared settings.json preserved both hooks and theme alongside mcpServers.
+        let gemini_val: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".gemini/settings.json"))?)?;
+        assert_eq!(gemini_val["theme"], "default");
+        assert!(gemini_val["hooks"]["BeforeTool"].is_array());
+
+        // Verify OpenCode opencode.json.
+        let oc_val: Value = serde_json::from_str(&fs::read_to_string(
+            home.join(".config/opencode/opencode.json"),
+        )?)?;
+        assert_eq!(oc_val["model"], "claude");
+        assert_eq!(
+            oc_val["mcp"]["blood"],
+            json!({"type": "local", "command": ["blood", "mcp-server"]})
+        );
+        assert!(oc_val["mcp"]["other"].is_object());
+
+        // Verify Codex config.toml preserved comment, model, and mcp_servers.other.
+        let codex_raw = fs::read_to_string(home.join(".codex/config.toml"))?;
+        assert!(codex_raw.contains("# Top user comment"));
+        let codex_val: toml::Table = toml::from_str(&codex_raw)?;
+        assert_eq!(codex_val["model"].as_str(), Some("o3"));
+        assert_eq!(
+            codex_val["mcp_servers"]["other"]["command"].as_str(),
+            Some("other-codex")
+        );
+        assert_eq!(
+            codex_val["mcp_servers"]["blood"]["command"].as_str(),
+            Some("blood")
+        );
+        assert_eq!(
+            codex_val["mcp_servers"]["blood"]["args"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(toml::Value::as_str),
+            Some("mcp-server")
+        );
+
+        // 2. Second run is completely idempotent across all 14 targets.
+        let out2 = execute_install_hooks(home, &opts)?;
+        assert!(out2.warnings.is_empty());
+        assert!(
+            out2.targets.iter().all(|t| t.status == "unchanged"),
+            "expected all unchanged on second run, got: {:?}",
+            out2.targets
+        );
+
+        // 3. Uninstall cleanly removes blood MCP entries while preserving existing config & comments.
+        let uninst_opts = InstallHooksOptions {
+            uninstall: true,
+            ..opts
+        };
+        let out3 = execute_install_hooks(home, &uninst_opts)?;
+        assert!(out3.warnings.is_empty());
+
+        for rel in [
+            ".claude.json",
+            ".cursor/mcp.json",
+            ".codeium/windsurf/mcp_config.json",
+            ".gemini/settings.json",
+            ".copilot/mcp-config.json",
+        ] {
+            let val: Value = serde_json::from_str(&fs::read_to_string(home.join(rel))?)?;
+            assert!(
+                val["mcpServers"].get("blood").is_none(),
+                "blood not removed from {rel}"
+            );
+            assert!(
+                val["mcpServers"]["other"].is_object(),
+                "existing mcpServers.other lost on uninstall in {rel}"
+            );
+        }
+
+        let oc_after: Value = serde_json::from_str(&fs::read_to_string(
+            home.join(".config/opencode/opencode.json"),
+        )?)?;
+        assert!(oc_after["mcp"].get("blood").is_none());
+        assert!(oc_after["mcp"]["other"].is_object());
+        assert_eq!(oc_after["model"], "claude");
+
+        let codex_after_raw = fs::read_to_string(home.join(".codex/config.toml"))?;
+        assert!(codex_after_raw.contains("# Top user comment"));
+        let codex_after: toml::Table = toml::from_str(&codex_after_raw)?;
+        assert_eq!(codex_after["model"].as_str(), Some("o3"));
+        assert!(codex_after["mcp_servers"].get("blood").is_none());
+        assert_eq!(
+            codex_after["mcp_servers"]["other"]["command"].as_str(),
+            Some("other-codex")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_plugin_throws_custom_deny_reason_without_blood_substring() -> Result<()> {
+        let rendered = opencode_plugin_content();
+        assert!(rendered.contains("let denyMsg = null;"));
+        assert!(rendered.contains("if (denyMsg) throw new Error(denyMsg);"));
+        assert!(
+            !rendered.contains(".includes(\"Blood\")"),
+            "plugin must not filter rethrown deny errors by the 'Blood' substring"
+        );
+        let catch_pos = rendered
+            .find("} catch {}")
+            .ok_or_else(|| anyhow::anyhow!("missing empty catch block around JSON.parse"))?;
+        let throw_pos = rendered
+            .find("if (denyMsg) throw new Error(denyMsg);")
+            .ok_or_else(|| anyhow::anyhow!("missing post-try/catch deny throw"))?;
+        assert!(
+            throw_pos > catch_pos,
+            "deny throw must execute after try/catch so custom reasons are never swallowed"
+        );
         Ok(())
     }
 }

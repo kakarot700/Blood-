@@ -105,11 +105,12 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     // 2. Real install across all 7 agents + MCP.
     let inst = Command::new(blood_bin())
         .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
         .args(["--json", "install-hooks", "--mcp"])
         .output()?;
     assert_eq!(inst.status.code(), Some(ExitCode::OK));
     let inst_val: Value = serde_json::from_slice(&inst.stdout)?;
-    assert_eq!(inst_val["targets"].as_array().map(Vec::len), Some(9)); // 7 agents + 2 MCP configs
+    assert_eq!(inst_val["targets"].as_array().map(Vec::len), Some(14)); // 7 agents + 7 MCP configs
     assert!(fake_home.join(".claude/settings.json.bak").is_file());
     assert!(fake_home.join(".cursor/hooks.json").is_file());
     assert!(fake_home.join(".codex/hooks.json").is_file());
@@ -148,10 +149,19 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     assert!(fake_home.join(".copilot/hooks.json").is_file());
     assert!(fake_home.join(".claude.json").is_file());
     assert!(fake_home.join(".cursor/mcp.json").is_file());
+    assert!(fake_home.join(".codex/config.toml").is_file());
+    assert!(fake_home.join(".config/opencode/opencode.json").is_file());
+    assert!(
+        fake_home
+            .join(".codeium/windsurf/mcp_config.json")
+            .is_file()
+    );
+    assert!(fake_home.join(".copilot/mcp-config.json").is_file());
 
     // 3. Uninstall removes only blood entries, preserving existing user hook.
     let uninst = Command::new(blood_bin())
         .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
         .args(["install-hooks", "--uninstall", "--mcp"])
         .output()?;
     assert_eq!(uninst.status.code(), Some(ExitCode::OK));
@@ -161,7 +171,7 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     // Uninstall removes Blood's OpenCode plugin file.
     assert!(!fake_home.join(".config/opencode/plugins/blood.js").exists());
 
-    // 4. `blood hook-event` AST block on destructive command.
+    // 4. `blood hook-event` AST block on destructive command (Claude, Copilot, Windsurf).
     let mut child = Command::new(blood_bin())
         .current_dir(&workspace)
         .env("BLOOD_HOME", &blood_home)
@@ -179,6 +189,44 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     assert_eq!(deny_out.status.code(), Some(ExitCode::OK));
     let deny_val: Value = serde_json::from_slice(&deny_out.stdout)?;
     assert_eq!(deny_val["decision"], "block");
+
+    // 4b. `blood hook-event copilot` blocks real stringified toolArgs payload.
+    let mut copilot_child = Command::new(blood_bin())
+        .current_dir(&workspace)
+        .env("BLOOD_HOME", &blood_home)
+        .args(["hook-event", "copilot"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = copilot_child.stdin.take() {
+        stdin.write_all(
+            br#"{"hook_event_name":"preToolUse","toolName":"bash","toolArgs":"{\"command\": \"git clean -fd\"}"}"#,
+        )?;
+    }
+    let copilot_out = copilot_child.wait_with_output()?;
+    assert_eq!(copilot_out.status.code(), Some(ExitCode::OK));
+    let copilot_val: Value = serde_json::from_slice(&copilot_out.stdout)?;
+    assert_eq!(copilot_val["decision"], "block");
+
+    // 4c. `blood hook-event windsurf` blocks real Cascade payload with rc=2 + stderr.
+    let mut windsurf_child = Command::new(blood_bin())
+        .current_dir(&workspace)
+        .env("BLOOD_HOME", &blood_home)
+        .args(["hook-event", "windsurf"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = windsurf_child.stdin.take() {
+        stdin.write_all(
+            br#"{"agent_action_name":"pre_run_command","tool_info":{"command_line":"git clean -fd"}}"#,
+        )?;
+    }
+    let windsurf_out = windsurf_child.wait_with_output()?;
+    assert_eq!(windsurf_out.status.code(), Some(2));
+    assert!(windsurf_out.stdout.is_empty());
+    assert!(!windsurf_out.stderr.is_empty());
 
     // 5. `BLOOD_BYPASS=1` exits 0 with 0 bytes output even for destructive command.
     let mut bypass_child = Command::new(blood_bin())

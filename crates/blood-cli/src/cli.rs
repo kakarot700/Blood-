@@ -585,7 +585,7 @@ pub enum Command {
         #[arg(long)]
         uninstall: bool,
 
-        /// Also register `blood mcp-server` in MCP client configs (`~/.claude.json`, `~/.cursor/mcp.json`).
+        /// Also register `blood mcp-server` in MCP client configs for all configured agents.
         #[arg(long)]
         mcp: bool,
 
