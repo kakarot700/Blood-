@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2027-01-01
+
+### Fixed
+- **Relative `--dir` policy bypass (`blood-exec`, `blood-cli`)**: `blood run --dir .` (and any relative workspace root) made the exec guard's workspace root degenerate to `/`, so symlink-alias writes into `.blood` and cd-outside-taint cases were allowed. `resolve_dir` and `CommandPolicyGuard::new` now absolutize relative roots against the process cwd, and lexical normalization of `.` yields `.` instead of `/`.
+- **`blood self update` in custom-CA environments (`blood-cli`)**: downloads now trust the OS native root store in addition to webpki roots, so updates work behind corporate TLS-inspecting proxies and with locally installed CAs. TLS handshake failures and CLI errors now show the underlying cause chain instead of only the top-level context message.
+
 ### Added
 - **Adaptive CI & Diagnostic Renderers (`blood-verify`, `blood-cli`)**:
   - Extended `blood verify --format` to `auto|human|concise|text|json|sarif|github|gitlab` (default `auto`).

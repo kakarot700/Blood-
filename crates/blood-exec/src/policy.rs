@@ -96,10 +96,14 @@ impl CommandPolicyGuard {
     /// Creates a new policy guard rooted at `workspace_root` with the given `config`.
     #[must_use]
     pub fn new(workspace_root: impl Into<PathBuf>, config: PolicyConfig) -> Self {
-        let workspace_root = resolve_path_symlinks(&workspace_root.into());
+        // Absolutize first: a relative root such as `.` (from `blood run --dir .`)
+        // must anchor at the process cwd, never degenerate to `/` (see
+        // `normalize_lexical`), which made every path read as "inside" the
+        // workspace and silently disabled symlink/taint checks.
+        let workspace_root = resolve_path_symlinks(&absolutize(workspace_root.into()));
         let home_dir = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|p| resolve_path_symlinks(&p))
+            .map(|p| resolve_path_symlinks(&absolutize(p)))
             .unwrap_or_else(|| PathBuf::from("/root"));
         Self {
             workspace_root,
@@ -111,7 +115,7 @@ impl CommandPolicyGuard {
     /// Overrides the home directory used when resolving `~` / `$HOME` paths (useful for deterministic tests).
     #[must_use]
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
-        self.home_dir = resolve_path_symlinks(&home_dir.into());
+        self.home_dir = resolve_path_symlinks(&absolutize(home_dir.into()));
         self
     }
 
@@ -1734,17 +1738,41 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(Component::RootDir.as_os_str());
+                // For (only ever relative) inputs reaching this normalizer, a
+                // `..` with nothing normal to pop stays as a leading `..`
+                // segment instead of collapsing to `/`.
+                let last_is_parent =
+                    matches!(out.components().next_back(), Some(Component::ParentDir));
+                if out.as_os_str().is_empty() || last_is_parent || !out.pop() {
+                    out.push(Component::ParentDir.as_os_str());
                 }
             }
             Component::Normal(seg) => out.push(seg),
         }
     }
     if out.as_os_str().is_empty() {
-        PathBuf::from("/")
+        // `.` (or an empty path) normalizes to the current directory, not
+        // `/`: collapsing it to the filesystem root made a relative
+        // workspace root match every absolute path as "inside".
+        PathBuf::from(".")
     } else {
         out
+    }
+}
+
+/// Anchors a plain relative `path` at the process current directory.
+///
+/// Absolute, rooted (`/…`), and prefix-carrying (`C:\…`, UNC) paths are
+/// returned unchanged: on Windows a rooted path without a drive prefix is
+/// deliberately *not* anchored (see `is_anchored_for_workspace`), and
+/// virtual POSIX roots like `/workspace` used in tests must stay virtual.
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_absolute() || is_rooted(&path) || has_prefix(&path) {
+        return path;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path,
     }
 }
 
@@ -2845,6 +2873,43 @@ mod tests {
         // Benign workspace paths stay allowed.
         assert!(guard.evaluate("echo ok > notes.txt")?.is_allowed());
         assert!(guard.evaluate("echo ok > sub/notes.txt")?.is_allowed());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_workspace_root_is_absolutized_not_filesystem_root() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".blood"))?;
+        fs::write(root.join(".blood/blood.db"), "db")?;
+        std::os::unix::fs::symlink(root.join(".blood/blood.db"), root.join("alias.db"))?;
+
+        // Construct guards from relative roots while cwd is the workspace,
+        // then restore cwd immediately (other tests use absolute roots).
+        let prev_cwd = std::env::current_dir()?;
+        std::env::set_current_dir(root)?;
+        let guard = CommandPolicyGuard::new(".", PolicyConfig::default());
+        let sub_guard = CommandPolicyGuard::new("sub", PolicyConfig::default());
+        std::env::set_current_dir(&prev_cwd)?;
+
+        assert_eq!(guard.workspace_root(), resolve_path_symlinks(root));
+        assert_eq!(
+            sub_guard.workspace_root(),
+            resolve_path_symlinks(&root.join("sub"))
+        );
+        // With the root anchored at the real workspace (not `/`), the
+        // protected-path, symlink-alias, and cd-taint checks all fire;
+        // they silently passed when `.` degenerated to `/`.
+        assert!(!guard.evaluate("echo x >> alias.db")?.is_allowed());
+        assert!(!guard.evaluate("echo x > .blood/blood.db")?.is_allowed());
+        assert!(
+            !guard
+                .evaluate("cd /tmp/blood-elsewhere && rm -rf ./build")?
+                .is_allowed()
+        );
+        assert!(guard.evaluate("echo ok > notes.txt")?.is_allowed());
         Ok(())
     }
 
