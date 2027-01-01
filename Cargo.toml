@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -30,12 +30,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-blood-core = { version = "0.2.2", path = "crates/blood-core" }
-blood-store = { version = "0.2.2", path = "crates/blood-store" }
-blood-proxy = { version = "0.2.2", path = "crates/blood-proxy" }
-blood-mcp = { version = "0.2.2", path = "crates/blood-mcp" }
-blood-exec = { version = "0.2.2", path = "crates/blood-exec" }
-blood-verify = { version = "0.2.2", path = "crates/blood-verify" }
+blood-core = { version = "0.2.3", path = "crates/blood-core" }
+blood-store = { version = "0.2.3", path = "crates/blood-store" }
+blood-proxy = { version = "0.2.3", path = "crates/blood-proxy" }
+blood-mcp = { version = "0.2.3", path = "crates/blood-mcp" }
+blood-exec = { version = "0.2.3", path = "crates/blood-exec" }
+blood-verify = { version = "0.2.3", path = "crates/blood-verify" }
 
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 blake3 = "1.8.9"

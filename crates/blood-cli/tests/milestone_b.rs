@@ -121,6 +121,27 @@ fn install_hooks_all_seven_agents_and_hook_event_fail_open_and_ast_block() -> Re
     assert!(oc_content.contains("blood.hook"));
     assert!(oc_content.contains("ctx.tool.transform"));
     assert!(oc_content.contains("hook-event"));
+    // Codex #17 P1 regression guard: the workspace must come from the
+    // active execution/session context, never from the plugin's load
+    // location first. For a globally installed plugin
+    // `ctx.location.directory` is the config dir, so it may only appear
+    // as a last-resort candidate after per-call and session resolution.
+    assert!(oc_content.contains("await ctx.session.get"));
+    assert!(oc_content.contains("bloodRootFor"));
+    assert!(oc_content.contains("callCtx?.directory,"));
+    assert!(oc_content.contains("await ctx.session.get"));
+    assert!(oc_content.contains("ctx?.location?.directory,"));
+    let call_ctx_at = oc_content.find("callCtx?.directory,").unwrap_or(usize::MAX);
+    let session_at = oc_content
+        .find("await ctx.session.get")
+        .unwrap_or(usize::MAX);
+    let load_loc_at = oc_content
+        .find("ctx?.location?.directory,")
+        .unwrap_or(usize::MAX);
+    assert!(
+        call_ctx_at < session_at && session_at < load_loc_at,
+        "workspace resolution must try execution/session context before the plugin load location"
+    );
     assert!(!fake_home.join(".config/opencode/hooks.json").exists());
     assert!(fake_home.join(".codeium/windsurf/hooks.json").is_file());
     assert!(fake_home.join(".gemini/settings.json").is_file());

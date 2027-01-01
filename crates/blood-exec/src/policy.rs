@@ -1752,6 +1752,47 @@ enum PathSeg {
     Parent,
 }
 
+/// The anchored root of `path`: its Windows prefix (`C:`, a UNC share, ...)
+/// and/or root directory. On Unix this is just `/` for absolute paths.
+fn path_root(path: &Path) -> PathBuf {
+    let mut root = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(comp.as_os_str()),
+            _ => {}
+        }
+    }
+    if root.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        root
+    }
+}
+
+/// Whether `path` is anchored at a root (starts with a prefix and/or `/`/`\`).
+fn is_rooted(path: &Path) -> bool {
+    path.components()
+        .next()
+        .is_some_and(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
+/// Root to reset to when a symlink target is rooted: the target's own
+/// prefix when it carries one (`D:\\other`), otherwise the root of the
+/// prefix we are currently resolving under, so a root-relative target such
+/// as `\other` stays on the current drive instead of collapsing to `/`
+/// (which would merge `C:\repo` and `D:\repo` into one root-relative path
+/// and could read a cross-drive target as inside the workspace).
+fn rooted_reset_root(target: &Path, current: &Path) -> PathBuf {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return path_root(target);
+    }
+    path_root(current)
+}
+
 fn path_segs(path: &Path) -> VecDeque<PathSeg> {
     let mut queue = VecDeque::new();
     for comp in path.components() {
@@ -1773,12 +1814,14 @@ fn path_segs(path: &Path) -> VecDeque<PathSeg> {
 /// encountered, so `alias` resolves to the real `.blood` directory before any
 /// protected-path or outside-workspace comparison runs. Symlink loops stop
 /// expanding after 40 hops and keep the unresolved remainder lexically.
+/// Windows drive/UNC prefixes are preserved throughout, so different
+/// drives never collapse into one root-relative path.
 fn resolve_path_symlinks(path: &Path) -> PathBuf {
     if !path.is_absolute() {
         return normalize_lexical(path);
     }
     let mut queue = path_segs(path);
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = path_root(path);
     let mut expansions = 0usize;
     while let Some(seg) = queue.pop_front() {
         match seg {
@@ -1798,8 +1841,8 @@ fn resolve_path_symlinks(path: &Path) -> PathBuf {
                 if let Some(target) = link_target {
                     expansions += 1;
                     let mut front = path_segs(&target);
-                    if target.is_absolute() {
-                        resolved = PathBuf::from("/");
+                    if is_rooted(&target) {
+                        resolved = rooted_reset_root(&target, &resolved);
                     }
                     front.extend(queue);
                     queue = front;
@@ -2786,6 +2829,25 @@ mod tests {
         assert!(guard.evaluate("echo ok > notes.txt")?.is_allowed());
         assert!(guard.evaluate("echo ok > sub/notes.txt")?.is_allowed());
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_prefixes_stay_distinct_in_symlink_resolution() {
+        let workspace_c = resolve_path_symlinks(Path::new(r"C:\repo"));
+        let victim_d = resolve_path_symlinks(Path::new(r"D:\repo\victim"));
+        assert_eq!(victim_d, PathBuf::from(r"D:\repo\victim"));
+        assert!(victim_d.starts_with(Path::new(r"D:\repo")));
+        assert!(!victim_d.starts_with(&workspace_c));
+        // `..` collapses within the same drive only.
+        assert_eq!(
+            resolve_path_symlinks(Path::new(r"C:\repo\sub\..\victim")),
+            PathBuf::from(r"C:\repo\victim")
+        );
+        assert_eq!(
+            resolve_path_symlinks(Path::new(r"C:\repo\..\victim")),
+            PathBuf::from(r"C:\victim")
+        );
     }
 
     #[test]

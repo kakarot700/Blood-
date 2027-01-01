@@ -328,7 +328,7 @@ const OPENCODE_PLUGIN_TEMPLATE: &str = r#"// blood-opencode-plugin: installed by
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const SETUP_BLOOD_BIN = __BLOOD_SETUP_BIN__;
 
@@ -347,19 +347,97 @@ function resolveBloodBin() {
 }
 
 export const BloodHook = async (ctx) => {
-  const cands = [
-    ctx?.location?.directory,
-    typeof ctx?.worktree === "string" ? ctx.worktree : null,
-    ctx?.worktree?.directory,
-    ctx?.worktree?.path,
-    ctx?.directory,
-    process.cwd(),
-  ];
-  const dir = cands.find((c) => typeof c === "string" && c.length > 0) || process.cwd();
-  async function send(eventName, toolId, args) {
-    let hasBlood = false;
-    try { hasBlood = existsSync(join(dir, ".blood", "blood.db")); } catch {}
-    if (!hasBlood) return;
+  // `ctx.location` is where THIS plugin instance loaded (for the global
+  // plugin: the OpenCode config dir), not the active session's workspace.
+  // Picking it first made Blood silently no-op in every real project.
+  // Resolve the workspace per tool call instead: per-call context fields
+  // when a runtime provides them, then the active session record
+  // (`ctx.session.get(sessionID).location.directory` on OpenCode v2), then
+  // the tool's own workdir, and only then instance/process fallbacks.
+  // A candidate only wins if it (or an ancestor) actually has
+  // `.blood/blood.db`, so a non-Blood fallback can never shadow the project.
+  function isStr(v) { return typeof v === "string" && v.length > 0; }
+  function bloodRootFor(start) {
+    if (!isStr(start)) return null;
+    let cur = start;
+    for (let i = 0; i < 32; i++) {
+      try { if (existsSync(join(cur, ".blood", "blood.db"))) return cur; } catch {}
+      let parent = null;
+      try { parent = dirname(cur); } catch { return null; }
+      if (!isStr(parent) || parent === cur) return null;
+      cur = parent;
+    }
+    return null;
+  }
+  function sessionCandidates(sess) {
+    if (!sess || typeof sess !== "object") return [];
+    return [
+      sess.location?.directory,
+      sess.directory,
+      typeof sess.worktree === "string" ? sess.worktree : null,
+      sess.worktree?.directory,
+      sess.worktree?.path,
+      sess.worktree?.location?.directory,
+      sess.path,
+      sess.cwd,
+      sess.project?.canonical,
+      sess.project?.directory,
+    ];
+  }
+  async function workspaceCandidates(callCtx, args) {
+    const authoritative = [
+      callCtx?.directory,
+      typeof callCtx?.worktree === "string" ? callCtx.worktree : null,
+      callCtx?.worktree?.directory,
+      callCtx?.worktree?.path,
+      callCtx?.cwd,
+    ];
+    // No sessionID cache: a session can move projects mid-flight, so a
+    // cached directory would go stale. Re-reading per call is correct and
+    // cheap next to the hook-event spawn below.
+    try {
+      const sessionID = callCtx?.sessionID;
+      if (isStr(sessionID) && ctx?.session?.get) {
+        const sess = await ctx.session.get({ sessionID });
+        authoritative.push(...sessionCandidates(sess));
+      }
+    } catch {}
+    // When the execution/session context answered, it is authoritative:
+    // never fall through to instance/process locations afterwards, or a
+    // plain session sharing one global plugin instance with a Blood
+    // project would checkpoint into that other project.
+    if (authoritative.some(isStr)) return authoritative;
+    // No authoritative workspace (a runtime without session lookup): only
+    // then fall back to the tool's workdir and instance locations, with
+    // the plugin load location last.
+    return [
+      args?.workdir,
+      args?.cwd,
+      ctx?.location?.project?.canonical,
+      ctx?.location?.project?.directory,
+      typeof ctx?.worktree === "string" ? ctx.worktree : null,
+      ctx?.worktree?.directory,
+      ctx?.worktree?.path,
+      ctx?.directory,
+      process.cwd(),
+      // Load location LAST: for a globally installed plugin this is the
+      // config directory, never the active session's project.
+      ctx?.location?.directory,
+    ];
+  }
+  async function resolveWorkspace(callCtx, args) {
+    const seen = new Set();
+    for (const cand of await workspaceCandidates(callCtx, args)) {
+      if (!isStr(cand) || seen.has(cand)) continue;
+      seen.add(cand);
+      const root = bloodRootFor(cand);
+      if (root) return root;
+    }
+    return null;
+  }
+  async function send(eventName, toolId, args, callCtx) {
+    const dir = await resolveWorkspace(callCtx, args);
+    if (!dir) return;
     const payload = JSON.stringify({ hook_event_name: eventName, cwd: dir, tool_name: toolId, tool_input: args ?? {} });
     const env = { ...process.env };
     delete env.BLOOD_BYPASS;
@@ -387,9 +465,9 @@ export const BloodHook = async (ctx) => {
           registry.update(toolId, (draft) => {
             const orig = draft.execute;
             draft.execute = async (args, callCtx) => {
-              await send("PreToolUse", toolId, args);
+              await send("PreToolUse", toolId, args, callCtx);
               const result = await orig(args, callCtx);
-              await send("PostToolUse", toolId, args);
+              await send("PostToolUse", toolId, args, callCtx);
               return result;
             };
           });
